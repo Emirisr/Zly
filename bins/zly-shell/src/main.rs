@@ -2302,7 +2302,7 @@ impl AppState {
                     fw * s,
                     th * s,
                     3.0 * s,
-                    srgb_rgba(0x52, 0x52, 0x5B, 1.0),
+                    srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.85),
                     [0.0; 4],
                     0.0,
                     0.0,
@@ -2317,9 +2317,9 @@ impl AppState {
                 thumb_sz * s,
                 thumb_sz * s,
                 6.0 * s,
-                srgb_rgba(0xA1, 0xA1, 0xAA, 1.0),
-                srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], 1.0),
-                1.0 * s,
+                srgb_rgba(0xF4, 0xF4, 0xF8, 1.0),
+                srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.90),
+                1.2 * s,
                 0.0,
             ));
             hit_boxes.push((
@@ -2390,11 +2390,15 @@ impl AppState {
                     16.0 * s,
                     4.0 * s,
                     if *checked {
-                        srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], 1.0)
+                        srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.34)
                     } else {
                         srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 1.0)
                     },
-                    srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
+                    if *checked {
+                        srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.85)
+                    } else {
+                        srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
+                    },
                     1.0 * s,
                     0.0,
                 ));
@@ -3240,6 +3244,8 @@ struct ZlyApp {
     notif_dirty: bool,
     wpn_watcher: WpnNotificationWatcher,
     last_notif_poll: Instant,
+    last_toast_hide_poll: Instant,
+    bottom_appbar_reserve: u32,
     last_indexed_count: usize,
     last_fg_hwnd: isize,
     last_external_fg_hwnd: isize,
@@ -3786,6 +3792,8 @@ impl ZlyApp {
             w.set_shown(false);
         }
         if let Some(w) = &mut self.dock {
+            Win32Shell::unregister_appbar(w.hwnd_raw);
+            self.guard.track_bottom_appbar(0);
             w.set_shown(false);
         }
         if let Some(w) = &mut self.dock_menu {
@@ -3872,45 +3880,49 @@ impl ZlyApp {
     /// - Top edge reserved cleanly for Zly's 28px Top Menu Bar (when visible)
     /// - Bottom edge reclaimed 100% all the way to the monitor bottom when native taskbar is hidden
     ///   (eliminating the invisible 48px Windows taskbar dead zone so maximized apps fill the screen!)
-    fn sync_desktop_work_area(&self) {
+    /// Synchronizes Windows Desktop Work Area cleanly using official Win32 `ABE_BOTTOM` AppBar
+    /// registration (ZERO `SPI_SETWORKAREA` polling loop -> ZERO bouncing maximized windows!).
+    fn sync_desktop_work_area(&mut self) {
         if self.game_yield_active {
             return;
         }
         let metrics = Win32Shell::primary_monitor_metrics();
-        let sf = self
-            .dock
-            .as_ref()
-            .or(self.topbar.as_ref())
-            .map(|w| w.window.scale_factor() as f32)
-            .unwrap_or(1.5);
-        let top_reserve = if self.state.settings.show_topbar {
-            self.topbar.as_ref().map(|t| t.size_phys[1] as i32).unwrap_or(0)
-        } else {
-            0
+        let Some(dk) = &self.dock else {
+            return;
         };
-        // Optional macOS-style work area: maximized windows stop cleanly ABOVE the Dock capsule!
-        let bottom_reserve =
-            if self.state.settings.reserve_dock_work_area && self.state.settings.show_dock {
-                ((self.state.settings.dock_capsule_height as f32 + 22.0) * sf).round() as i32
+        let sf = dk.window.scale_factor() as f32;
+        let want_reserve: u32 = if self.state.settings.hide_native_taskbar
+            && self.state.settings.reserve_dock_work_area
+            && self.state.settings.show_dock
+        {
+                ((self.state.settings.dock_capsule_height as f32 + 22.0) * sf)
+                    .round()
+                    .max(40.0) as u32
             } else {
                 0
             };
 
-        if self.state.settings.hide_native_taskbar || bottom_reserve > 0 {
-            let want_l = metrics.mon_x;
-            let want_t = metrics.mon_y + top_reserve;
-            let want_r = metrics.mon_x + metrics.mon_w as i32;
-            let want_b = metrics.mon_y + metrics.mon_h as i32 - bottom_reserve;
-            let cur_r = metrics.work_x + metrics.work_w as i32;
-            let cur_b = metrics.work_y + metrics.work_h as i32;
-            if metrics.work_x != want_l
-                || metrics.work_y != want_t
-                || cur_r != want_r
-                || cur_b != want_b
-            {
-                Win32Shell::set_work_area(want_l, want_t, want_r, want_b);
-            }
+        if want_reserve == self.bottom_appbar_reserve {
+            return;
         }
+        let dock_hwnd = dk.hwnd_raw;
+        if want_reserve > 0 {
+            Win32Shell::register_bottom_appbar(
+                dock_hwnd,
+                metrics.mon_x,
+                metrics.mon_y,
+                metrics.mon_w,
+                metrics.mon_h,
+                want_reserve,
+            );
+            self.guard.track_bottom_appbar(dock_hwnd);
+        } else {
+            Win32Shell::unregister_appbar(dock_hwnd);
+            self.guard.track_bottom_appbar(0);
+        }
+        self.bottom_appbar_reserve = want_reserve;
+        // Keep Dock anchored flush at the monitor bottom after AppBar registration!
+        self.reposition_dock();
     }
 
     fn sync_shell_visibility(&mut self) {
@@ -4492,25 +4504,28 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             );
             self.guard.track_appbar(tb_hwnd);
         }
-        if self.state.settings.hide_native_taskbar || self.state.settings.reserve_dock_work_area {
-            let top_reserve = if self.state.settings.show_topbar {
-                tb_h_phys as i32
-            } else {
-                0
-            };
-            let bottom_reserve =
-                if self.state.settings.reserve_dock_work_area && self.state.settings.show_dock {
-                    ((self.state.settings.dock_capsule_height as f32 + 22.0) * sf).round() as i32
-                } else {
-                    0
-                };
-            Win32Shell::set_work_area(
+        let mut init_bottom_reserve = 0u32;
+        if self.state.settings.reserve_dock_work_area && self.state.settings.show_dock {
+            let reserve_h = ((self.state.settings.dock_capsule_height as f32 + 22.0) * sf)
+                .round()
+                .max(40.0) as u32;
+            Win32Shell::register_bottom_appbar(
+                dock_hwnd,
                 metrics.mon_x,
-                metrics.mon_y + top_reserve,
-                metrics.mon_x + metrics.mon_w as i32,
-                metrics.mon_y + metrics.mon_h as i32 - bottom_reserve,
+                metrics.mon_y,
+                metrics.mon_w,
+                metrics.mon_h,
+                reserve_h,
             );
+            self.guard.track_bottom_appbar(dock_hwnd);
+            init_bottom_reserve = reserve_h;
+            // Re-anchor Dock flush at monitor bottom after AppBar registration
+            dock_bundle
+                .window
+                .set_outer_position(PhysicalPosition::new(dock_x, dock_y));
+            dock_bundle.pos_phys = [dock_x, dock_y];
         }
+        self.bottom_appbar_reserve = init_bottom_reserve;
         if self.state.settings.style_external_windows {
             let pal = self.state.settings.palette();
             Win32Shell::apply_macos_dwm_style_to_apps(&zly_hwnds, pal.surface, pal.border);
@@ -4635,17 +4650,21 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             }
         }
 
-        // 0e. Real-Time Windows 11 Notification WAL Watcher (~120ms):
-        //     Reads newly delivered Windows notifications from `wpndatabase.db-wal` with ZERO DWM edits,
-        //     cleanly hides any duplicate Windows toast (`SW_HIDE`), and slides in Zly's Liquid Glass Banner!
-        if !self.game_yield_active
-            && self.state.settings.enable_zly_notifications
-            && self.last_notif_poll.elapsed() >= Duration::from_millis(120)
-        {
-            self.last_notif_poll = Instant::now();
-            Win32Shell::hide_visible_windows_toast_cleanly();
-            if let Some(captured) = self.wpn_watcher.poll_new() {
-                self.push_zly_notification(captured);
+        // 0e. Real-Time Windows 11 Notification WAL Watcher + Fast 35ms Duplicate Toast Hider:
+        //     - Hides any bottom-right Windows 11 toast (including 150%-DPI tall Snipping Tool cards!)
+        //       via pure `SW_HIDE` (ZERO DWM mutation!)
+        //     - Reads newly delivered Windows notifications from `wpndatabase.db-wal` and slides in
+        //       Zly's own Liquid Glass macOS Notification Banner!
+        if !self.game_yield_active && self.state.settings.enable_zly_notifications {
+            if self.last_toast_hide_poll.elapsed() >= Duration::from_millis(35) {
+                self.last_toast_hide_poll = Instant::now();
+                Win32Shell::hide_visible_windows_toast_cleanly();
+            }
+            if self.last_notif_poll.elapsed() >= Duration::from_millis(110) {
+                self.last_notif_poll = Instant::now();
+                if let Some(captured) = self.wpn_watcher.poll_new() {
+                    self.push_zly_notification(captured);
+                }
             }
         }
         // 0d. Synchronize floating macOS Traffic-Light window controls onto the active external app!
@@ -4702,11 +4721,6 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             }
 
             if !self.game_yield_active {
-                // Keep Desktop Work Area locked cleanly if explorer tries to re-reserve hidden taskbar space
-                if self.state.settings.hide_native_taskbar {
-                    self.sync_desktop_work_area();
-                }
-
                 let fg_name = Win32Shell::foreground_app_name(&hwnds);
                 let sys_st = Win32Shell::system_status();
                 let (vol, muted) = Win32Shell::get_master_volume();
@@ -5569,6 +5583,43 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                     self.switcher_state.selected = 0;
                                 }
                                 self.switcher_dirty = true;
+                            }
+                            SwitcherAction::TileAllBsp => {
+                                let sf = self
+                                    .switcher
+                                    .as_ref()
+                                    .map(|s| s.window.scale_factor() as f32)
+                                    .unwrap_or(1.5);
+                                if let Some(sw) = &mut self.switcher {
+                                    sw.set_shown(false);
+                                }
+                                let hwnds = self.all_zly_hwnds();
+                                Win32Shell::tile_windows_bsp(&hwnds, (10.0 * sf).round() as i32);
+                            }
+                            SwitcherAction::SnapSelected(mode) => {
+                                let sf = self
+                                    .switcher
+                                    .as_ref()
+                                    .map(|s| s.window.scale_factor() as f32)
+                                    .unwrap_or(1.5);
+                                let target = self
+                                    .switcher_state
+                                    .selected_hwnd()
+                                    .or((self.last_external_fg_hwnd != 0)
+                                        .then_some(self.last_external_fg_hwnd));
+                                if let Some(sw) = &mut self.switcher {
+                                    sw.set_shown(false);
+                                }
+                                if let Some(hwnd) = target {
+                                    Win32Shell::snap_window(hwnd, mode, (10.0 * sf).round() as i32);
+                                }
+                            }
+                            SwitcherAction::MinimizeAll => {
+                                if let Some(sw) = &mut self.switcher {
+                                    sw.set_shown(false);
+                                }
+                                let hwnds = self.all_zly_hwnds();
+                                Win32Shell::minimize_all_user_windows(&hwnds);
                             }
                         }
                     }
@@ -6864,6 +6915,7 @@ fn main() {
     let mut glass_override: Option<GlassMode> = None;
     let mut liquid_override: Option<u8> = None;
     let mut mag_override: Option<u8> = None;
+    let mut theme_override: Option<SurfaceTheme> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -6928,6 +6980,12 @@ fn main() {
                 }
                 i += 2;
             }
+            "--theme" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse::<u8>() {
+                    theme_override = Some(SurfaceTheme::from_u8(v));
+                }
+                i += 2;
+            }
             "--settings" => {
                 open_settings = true;
                 i += 1;
@@ -6976,6 +7034,10 @@ fn main() {
     }
     if let Some(m) = mag_override {
         settings.dock_magnification = m;
+    }
+    if let Some(th) = theme_override {
+        settings.surface_theme = th;
+        settings.dock_theme = th;
     }
     let places = load_places();
     let platform = Win32Platform;
@@ -7447,6 +7509,8 @@ fn main() {
         notif_dirty: false,
         wpn_watcher: WpnNotificationWatcher::new(),
         last_notif_poll: Instant::now(),
+        last_toast_hide_poll: Instant::now(),
+        bottom_appbar_reserve: 0,
         last_indexed_count: 0,
         last_fg_hwnd: 0,
         last_external_fg_hwnd: 0,

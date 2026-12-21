@@ -47,7 +47,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     UnregisterHotKey, VK_OEM_3, VK_Q, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{
-    ABE_TOP, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABM_SETSTATE,
+    ABE_BOTTOM, ABE_TOP, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABM_SETSTATE,
     ABS_AUTOHIDE, APPBARDATA, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT,
     IFolderView, IShellBrowser, IShellWindows, QUNS_RUNNING_D3D_FULL_SCREEN,
     SEE_MASK_INVOKEIDLIST, SHAppBarMessage, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify,
@@ -105,6 +105,17 @@ pub struct CapturedNotification {
     pub app_name: String,
     pub title: String,
     pub body: String,
+}
+
+/// Loop / GlazeWM-inspired quick snap target for Zly's Hybrid Window Manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowSnapMode {
+    LeftHalf,
+    RightHalf,
+    TopHalf,
+    BottomHalf,
+    Center75,
+    Maximize,
 }
 
 /// Live local time and hardware battery telemetry for the macOS Top Menu Bar.
@@ -345,6 +356,45 @@ impl Win32Shell {
                 bar_h as i32,
                 SWP_NOACTIVATE,
             );
+        }
+    }
+
+    /// Registers a real Win32 `ABE_BOTTOM` AppBar reservation for Zly's Floating Dock so
+    /// Windows `explorer.exe` ITSELF reserves the exact bottom strip cleanly (ZERO `SPI_SETWORKAREA`
+    /// tug-of-war / ZERO bouncing maximized windows!).
+    pub fn register_bottom_appbar(
+        hwnd_raw: isize,
+        mon_x: i32,
+        mon_y: i32,
+        mon_w: u32,
+        mon_h: u32,
+        reserve_h: u32,
+    ) {
+        if hwnd_raw == 0 || reserve_h == 0 {
+            return;
+        }
+        Self::unregister_appbar(hwnd_raw);
+        let hwnd = HWND(hwnd_raw as *mut _);
+        let bottom = mon_y + mon_h as i32;
+        let top = (bottom - reserve_h as i32).max(mon_y + 120);
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: hwnd,
+            uEdge: ABE_BOTTOM,
+            rc: RECT {
+                left: mon_x,
+                top,
+                right: mon_x + mon_w as i32,
+                bottom,
+            },
+            ..Default::default()
+        };
+        unsafe {
+            let _ = SHAppBarMessage(ABM_NEW, &mut abd);
+            let _ = SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+            abd.rc.bottom = bottom;
+            abd.rc.top = top;
+            let _ = SHAppBarMessage(ABM_SETPOS, &mut abd);
         }
     }
 
@@ -1229,6 +1279,138 @@ impl Win32Shell {
         }
     }
 
+    /// Hybrid Window Manager (GlazeWM / Komorebi / Loop style):
+    /// Snaps a single window cleanly inside the live monitor work area with macOS breathing gaps!
+    pub fn snap_window(hwnd_raw: isize, mode: WindowSnapMode, gap_px: i32) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_raw as *mut _);
+        let m = Self::primary_monitor_metrics();
+        let wx = m.work_x;
+        let wy = m.work_y;
+        let ww = m.work_w as i32;
+        let wh = m.work_h as i32;
+        let g = gap_px.max(0);
+
+        unsafe {
+            if mode == WindowSnapMode::Maximize {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                let _ = SetForegroundWindow(hwnd);
+                return;
+            }
+            if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let (x, y, w, h) = match mode {
+                WindowSnapMode::LeftHalf => {
+                    (wx + g, wy + g, (ww - g * 3) / 2, wh - g * 2)
+                }
+                WindowSnapMode::RightHalf => {
+                    let half = (ww - g * 3) / 2;
+                    (wx + g * 2 + half, wy + g, ww - g * 3 - half, wh - g * 2)
+                }
+                WindowSnapMode::TopHalf => {
+                    (wx + g, wy + g, ww - g * 2, (wh - g * 3) / 2)
+                }
+                WindowSnapMode::BottomHalf => {
+                    let half = (wh - g * 3) / 2;
+                    (wx + g, wy + g * 2 + half, ww - g * 2, wh - g * 3 - half)
+                }
+                WindowSnapMode::Center75 => {
+                    let cw = (ww * 3) / 4;
+                    let ch = (wh * 4) / 5;
+                    (wx + (ww - cw) / 2, wy + (wh - ch) / 2, cw, ch)
+                }
+                WindowSnapMode::Maximize => unreachable!(),
+            };
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                x,
+                y,
+                w.max(320),
+                h.max(240),
+                SWP_NOZORDER | SWP_FRAMECHANGED,
+            );
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+
+    /// Hybrid BSP Auto-Tiler (GlazeWM / Komorebi master-stack layout):
+    /// Cleanly tiles all visible non-minimized user windows inside the monitor work area with
+    /// macOS-style `gap_px` spacing (Master 52% left, stacked right 48%).
+    pub fn tile_windows_bsp(exclude_hwnds: &[isize], gap_px: i32) -> usize {
+        let apps: Vec<RunningAppInfo> = Self::list_running_apps(exclude_hwnds)
+            .into_iter()
+            .filter(|a| !a.is_minimized)
+            .take(5)
+            .collect();
+        let n = apps.len();
+        if n == 0 {
+            return 0;
+        }
+        let m = Self::primary_monitor_metrics();
+        let wx = m.work_x;
+        let wy = m.work_y;
+        let ww = m.work_w as i32;
+        let wh = m.work_h as i32;
+        let g = gap_px.max(0);
+
+        if n == 1 {
+            Self::snap_window(apps[0].hwnd, WindowSnapMode::Center75, g);
+            return 1;
+        }
+
+        let master_w = ((ww - g * 3) as f32 * 0.52).round() as i32;
+        let stack_w = ww - g * 3 - master_w;
+        let stack_count = (n - 1) as i32;
+        let stack_h = (wh - g * (stack_count + 1)) / stack_count;
+
+        for (i, app) in apps.iter().enumerate() {
+            let hwnd = HWND(app.hwnd as *mut _);
+            unsafe {
+                if IsZoomed(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let (x, y, w, h) = if i == 0 {
+                    (wx + g, wy + g, master_w, wh - g * 2)
+                } else {
+                    let si = (i - 1) as i32;
+                    let sy = wy + g + si * (stack_h + g);
+                    let sh = if si == stack_count - 1 {
+                        (wy + wh - g) - sy
+                    } else {
+                        stack_h
+                    };
+                    (wx + g * 2 + master_w, sy, stack_w, sh)
+                };
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    x,
+                    y,
+                    w.max(300),
+                    h.max(200),
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+        n
+    }
+
+    /// Cleanly minimizes all open user application windows (Show Desktop).
+    pub fn minimize_all_user_windows(exclude_hwnds: &[isize]) {
+        for app in Self::list_running_apps(exclude_hwnds) {
+            if !app.is_minimized {
+                Self::minimize_window_instant(app.hwnd);
+            }
+        }
+    }
+
     /// Restores and focuses an external application window.
     pub fn restore_and_focus_window(hwnd_raw: isize) {
         if hwnd_raw == 0 {
@@ -1501,10 +1683,11 @@ impl Win32Shell {
             let w = r.right - r.left;
             let h = r.bottom - r.top;
             let is_toast_title = title.contains("bildirim") || title.contains("notification");
+            // Account for 150%-200% HiDPI scaling (e.g. Snipping Tool image toasts reach ~620px tall!)
             let is_bottom_right = w > 160
-                && w < 760
+                && w < 1150
                 && h > 60
-                && h < 460
+                && h < 920
                 && r.right > ctx.mon_x + ctx.mon_w / 2
                 && r.bottom > ctx.mon_y + ctx.mon_h / 2;
             if is_toast_title || is_bottom_right {

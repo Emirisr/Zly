@@ -486,7 +486,7 @@ impl ControlCenterState {
                 fill_w * s,
                 th * s,
                 3.0 * s,
-                srgb_rgba(0x52, 0x52, 0x5B, 1.0),
+                srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.85),
                 [0.0; 4],
                 0.0,
                 0.0,
@@ -502,9 +502,9 @@ impl ControlCenterState {
             thumb_sz * s,
             thumb_sz * s,
             6.0 * s,
-            srgb_rgba(0xA1, 0xA1, 0xAA, 1.0),
-            srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], 1.0),
-            1.0 * s,
+            srgb_rgba(0xF4, 0xF4, 0xF8, 1.0),
+            srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.90),
+            1.2 * s,
             0.0,
         ));
 

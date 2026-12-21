@@ -865,20 +865,15 @@ impl DockState {
             } else {
                 // Sleek macOS-style brushed glass squircle icons for Spotlight & Settings
                 // (clean translucent tile + subtle crisp glass rim, ZERO pillowy bevel crease!)
-                let (bg_rgb, bdr_a) = if matches!(item.kind, DockItemKind::Spotlight) {
-                    ([0x28, 0x2A, 0x33], 0.22)
-                } else {
-                    ([0x30, 0x32, 0x3C], 0.22)
-                };
-                let tile_alpha = if dock_mix > 0.15 { 0.70 } else { 0.95 };
+                let tile_alpha = if dock_mix > 0.15 { 0.72 } else { 0.96 };
                 scene.quads.push(UiQuad::squircle(
                     ix * s,
                     iy * s,
                     sz * s,
                     sz * s,
                     tile_rad * s,
-                    srgb_rgba(bg_rgb[0], bg_rgb[1], bg_rgb[2], tile_alpha),
-                    srgb_rgba(0xFF, 0xFF, 0xFF, bdr_a),
+                    srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], tile_alpha),
+                    srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.34),
                     1.0 * s,
                     0.0,
                 ));
@@ -903,7 +898,7 @@ impl DockState {
                     3.2 * s,
                     1.6 * s,
                     if item.is_focused {
-                        srgb_rgba(0xFF, 0xFF, 0xFF, 0.98)
+                        srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 1.0)
                     } else {
                         srgb_rgba(0xC4, 0xC4, 0xCC, 0.85)
                     },
@@ -1033,8 +1028,10 @@ fn discover_default_pinned_apps() -> Vec<(String, String)> {
                     .cmp(&rank(&b.0))
                     .then_with(|| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()))
             });
-            // Also append pinned Microsoft Store / UWP apps (WhatsApp, Minecraft, etc.)
-            // directly from Windows 11's `Taskband\Favorites` registry!
+            // Automatically import EVERY pinned item from Windows 11 Taskbar directly:
+            // 1. All pinned `.lnk` shortcuts (`User Pinned\TaskBar`)
+            // 2. All pinned Microsoft Store / UWP apps (`Taskband\Favorites` -> WhatsApp, Minecraft, etc.)
+            // 3. File Explorer if pinned / present
             for (uwp_label, uwp_uri) in zly_win32::Win32Shell::discover_pinned_taskband_uwp_apps() {
                 if !entries
                     .iter()
@@ -1042,6 +1039,14 @@ fn discover_default_pinned_apps() -> Vec<(String, String)> {
                 {
                     entries.push((uwp_label, uwp_uri));
                 }
+            }
+            let explorer = r"C:\Windows\explorer.exe";
+            if Path::new(explorer).exists()
+                && !entries
+                    .iter()
+                    .any(|(l, _)| l.to_ascii_lowercase().contains("explorer"))
+            {
+                entries.insert(0, ("File Explorer".to_owned(), explorer.to_owned()));
             }
             if !entries.is_empty() {
                 return entries;

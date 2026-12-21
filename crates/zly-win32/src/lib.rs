@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 pub mod shell;
 pub use shell::{
     CapturedNotification, DesktopHitTarget, DesktopRightClickHook, GlobalHotkeyHandle,
-    MonitorMetrics, RunningAppInfo, SystemStatus, Win32Shell, WpnNotificationWatcher,
+    MonitorMetrics, RunningAppInfo, SystemStatus, Win32Shell, WindowSnapMode,
+    WpnNotificationWatcher,
 };
 
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, POINT, RECT, SIZE};
@@ -838,6 +839,7 @@ pub struct SafeRecoveryGuard {
     orig_toasts_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     toasts_saved: std::sync::Arc<std::sync::atomic::AtomicBool>,
     appbar_hwnd: std::sync::Arc<std::sync::atomic::AtomicIsize>,
+    bottom_appbar_hwnd: std::sync::Arc<std::sync::atomic::AtomicIsize>,
     orig_work_area: std::sync::Arc<std::sync::Mutex<Option<[i32; 4]>>>,
 }
 
@@ -851,6 +853,7 @@ impl SafeRecoveryGuard {
         let orig_toasts = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let toasts_sv = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ab_hwnd = std::sync::Arc::new(std::sync::atomic::AtomicIsize::new(0));
+        let bot_ab_hwnd = std::sync::Arc::new(std::sync::atomic::AtomicIsize::new(0));
         let orig_wa: std::sync::Arc<std::sync::Mutex<Option<[i32; 4]>>> =
             std::sync::Arc::new(std::sync::Mutex::new(None));
         let panic_flag = std::sync::Arc::clone(&flag);
@@ -861,12 +864,17 @@ impl SafeRecoveryGuard {
         let panic_toasts = std::sync::Arc::clone(&orig_toasts);
         let panic_toasts_saved = std::sync::Arc::clone(&toasts_sv);
         let panic_ab = std::sync::Arc::clone(&ab_hwnd);
+        let panic_bot_ab = std::sync::Arc::clone(&bot_ab_hwnd);
         let panic_wa = std::sync::Arc::clone(&orig_wa);
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             let h = panic_ab.swap(0, std::sync::atomic::Ordering::AcqRel);
             if h != 0 {
                 Win32Shell::unregister_appbar(h);
+            }
+            let bh = panic_bot_ab.swap(0, std::sync::atomic::Ordering::AcqRel);
+            if bh != 0 {
+                Win32Shell::unregister_appbar(bh);
             }
             if panic_flag.load(std::sync::atomic::Ordering::Acquire) {
                 if panic_ah_saved.load(std::sync::atomic::Ordering::Acquire) {
@@ -902,6 +910,7 @@ impl SafeRecoveryGuard {
             orig_toasts_enabled: orig_toasts,
             toasts_saved: toasts_sv,
             appbar_hwnd: ab_hwnd,
+            bottom_appbar_hwnd: bot_ab_hwnd,
             orig_work_area: orig_wa,
         }
     }
@@ -1006,6 +1015,12 @@ impl SafeRecoveryGuard {
         self.appbar_hwnd
             .store(hwnd_raw, std::sync::atomic::Ordering::Release);
     }
+
+    /// Registers the Dock bottom AppBar HWND so it is always removed cleanly on exit/panic.
+    pub fn track_bottom_appbar(&self, hwnd_raw: isize) {
+        self.bottom_appbar_hwnd
+            .store(hwnd_raw, std::sync::atomic::Ordering::Release);
+    }
 }
 
 impl Drop for SafeRecoveryGuard {
@@ -1013,6 +1028,10 @@ impl Drop for SafeRecoveryGuard {
         let h = self.appbar_hwnd.swap(0, std::sync::atomic::Ordering::AcqRel);
         if h != 0 {
             Win32Shell::unregister_appbar(h);
+        }
+        let bh = self.bottom_appbar_hwnd.swap(0, std::sync::atomic::Ordering::AcqRel);
+        if bh != 0 {
+            Win32Shell::unregister_appbar(bh);
         }
         if self.restore_taskbar.load(std::sync::atomic::Ordering::Acquire) {
             self.restore_taskbar_now();

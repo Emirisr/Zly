@@ -417,7 +417,7 @@ impl NotificationState {
             dnd_hit.h * s,
             12.0 * s,
             if self.do_not_disturb {
-                srgb_rgba(0x4C, 0x3A, 0x7A, 0.90)
+                srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.45)
             } else if dnd_hov {
                 srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], btn_a)
             } else {

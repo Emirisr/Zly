@@ -48,6 +48,7 @@ pub struct ThemePalette {
     pub pressed: [u8; 3],
     pub border: [u8; 3],
     pub border_hover: [u8; 3],
+    pub accent: [u8; 3],
 }
 
 /// Strictly Neutral Matte Carbon / Zinc / Charcoal Palettes (Linear / Vercel / AegisDL lineage).
@@ -88,88 +89,94 @@ impl SurfaceTheme {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::AegisCarbon => "Aegis",
-            Self::ObsidianPitch => "OLED",
-            Self::DeepCharcoal => "Espresso",
-            Self::DarkZinc => "Iron",
-            Self::MatteGraphite => "Pine",
+            Self::AegisCarbon => "Obsidian",
+            Self::ObsidianPitch => "Sapphire",
+            Self::DeepCharcoal => "Emerald",
+            Self::DarkZinc => "Amethyst",
+            Self::MatteGraphite => "Espresso",
             Self::SmokedAsh => "Titanium",
         }
     }
 
     pub fn palette(self) -> ThemePalette {
         match self {
-            // 1. Exact AegisDL Neutral Carbon Palette (#09090B / #111114 / #18181C / #1E1E23)
+            // 1. Pure Architectural Obsidian Carbon
             Self::AegisCarbon => ThemePalette {
-                canvas: [0x09, 0x09, 0x0B],
-                surface: [0x11, 0x11, 0x14],
-                card: [0x15, 0x15, 0x19],
-                elevated: [0x19, 0x19, 0x1E],
-                hover: [0x22, 0x22, 0x27],
-                pressed: [0x14, 0x14, 0x18],
-                border: [0x1E, 0x1E, 0x23],
-                border_hover: [0x2D, 0x2D, 0x34],
+                canvas: [0x09, 0x09, 0x0C],
+                surface: [0x11, 0x11, 0x15],
+                card: [0x17, 0x17, 0x1C],
+                elevated: [0x1E, 0x1E, 0x25],
+                hover: [0x27, 0x27, 0x30],
+                pressed: [0x14, 0x14, 0x19],
+                border: [0x24, 0x24, 0x2D],
+                border_hover: [0x3A, 0x3A, 0x47],
+                accent: [0x9A, 0x9A, 0xA8],
             },
-            // 2. Pure OLED Pitch Black
+            // 2. Deep Midnight Sapphire Blue
             Self::ObsidianPitch => ThemePalette {
-                canvas: [0x03, 0x03, 0x04],
-                surface: [0x07, 0x07, 0x09],
-                card: [0x0C, 0x0C, 0x0F],
-                elevated: [0x11, 0x11, 0x15],
-                hover: [0x1A, 0x1A, 0x20],
-                pressed: [0x0B, 0x0B, 0x0E],
-                border: [0x18, 0x18, 0x1E],
-                border_hover: [0x28, 0x28, 0x31],
+                canvas: [0x0A, 0x13, 0x24],
+                surface: [0x10, 0x1F, 0x3A],
+                card: [0x16, 0x29, 0x4C],
+                elevated: [0x1E, 0x36, 0x62],
+                hover: [0x26, 0x43, 0x78],
+                pressed: [0x12, 0x22, 0x40],
+                border: [0x29, 0x46, 0x7A],
+                border_hover: [0x42, 0x6C, 0xB8],
+                accent: [0x5E, 0xA4, 0xFF],
             },
-            // 3. Warm Architectural Espresso Charcoal (subtle warm umber, zero loudness)
+            // 3. Deep Botanical Emerald
             Self::DeepCharcoal => ThemePalette {
-                canvas: [0x0F, 0x0C, 0x0B],
-                surface: [0x17, 0x13, 0x11],
-                card: [0x1D, 0x18, 0x16],
-                elevated: [0x24, 0x1E, 0x1B],
-                hover: [0x2E, 0x27, 0x23],
-                pressed: [0x19, 0x15, 0x13],
-                border: [0x2A, 0x23, 0x20],
-                border_hover: [0x3D, 0x34, 0x2F],
+                canvas: [0x09, 0x19, 0x14],
+                surface: [0x0F, 0x28, 0x1F],
+                card: [0x15, 0x36, 0x2B],
+                elevated: [0x1D, 0x47, 0x38],
+                hover: [0x26, 0x58, 0x46],
+                pressed: [0x11, 0x2D, 0x23],
+                border: [0x25, 0x56, 0x44],
+                border_hover: [0x3A, 0x82, 0x68],
+                accent: [0x4A, 0xDE, 0x80],
             },
-            // 4. Matte Gunmetal Iron
+            // 4. Deep Cosmic Amethyst Purple
             Self::DarkZinc => ThemePalette {
-                canvas: [0x0D, 0x10, 0x14],
-                surface: [0x14, 0x18, 0x1D],
-                card: [0x1A, 0x1F, 0x25],
-                elevated: [0x20, 0x26, 0x2D],
-                hover: [0x2A, 0x31, 0x3A],
-                pressed: [0x16, 0x1A, 0x20],
-                border: [0x26, 0x2D, 0x36],
-                border_hover: [0x38, 0x41, 0x4E],
+                canvas: [0x14, 0x0C, 0x24],
+                surface: [0x20, 0x14, 0x38],
+                card: [0x2B, 0x1C, 0x4A],
+                elevated: [0x38, 0x25, 0x60],
+                hover: [0x46, 0x30, 0x76],
+                pressed: [0x24, 0x17, 0x3F],
+                border: [0x46, 0x30, 0x74],
+                border_hover: [0x6A, 0x4B, 0xAB],
+                accent: [0xB6, 0x8C, 0xFF],
             },
-            // 5. Deep Matte Obsidian-Pine (refined botanical charcoal)
+            // 5. Warm Architectural Espresso Bronze
             Self::MatteGraphite => ThemePalette {
-                canvas: [0x0B, 0x10, 0x0E],
-                surface: [0x11, 0x18, 0x15],
-                card: [0x16, 0x1F, 0x1B],
-                elevated: [0x1C, 0x27, 0x22],
-                hover: [0x25, 0x32, 0x2C],
-                pressed: [0x13, 0x1A, 0x17],
-                border: [0x22, 0x2F, 0x29],
-                border_hover: [0x32, 0x44, 0x3C],
+                canvas: [0x1A, 0x11, 0x0D],
+                surface: [0x29, 0x1B, 0x15],
+                card: [0x36, 0x24, 0x1C],
+                elevated: [0x45, 0x2F, 0x25],
+                hover: [0x54, 0x3A, 0x2E],
+                pressed: [0x2E, 0x1F, 0x18],
+                border: [0x54, 0x3A, 0x2E],
+                border_hover: [0x7D, 0x58, 0x46],
+                accent: [0xEA, 0xA8, 0x6E],
             },
-            // 6. Brushed Matte Titanium (lighter architectural neutral carbon)
+            // 6. Brushed Natural Silver Titanium
             Self::SmokedAsh => ThemePalette {
-                canvas: [0x19, 0x19, 0x1D],
-                surface: [0x22, 0x22, 0x27],
-                card: [0x28, 0x28, 0x2E],
-                elevated: [0x2F, 0x2F, 0x36],
-                hover: [0x39, 0x39, 0x41],
-                pressed: [0x24, 0x24, 0x2A],
-                border: [0x38, 0x38, 0x41],
-                border_hover: [0x4B, 0x4B, 0x56],
+                canvas: [0x1D, 0x1F, 0x25],
+                surface: [0x2A, 0x2D, 0x35],
+                card: [0x35, 0x39, 0x43],
+                elevated: [0x42, 0x47, 0x54],
+                hover: [0x4F, 0x55, 0x64],
+                pressed: [0x30, 0x33, 0x3C],
+                border: [0x52, 0x57, 0x66],
+                border_hover: [0x72, 0x79, 0x8C],
+                accent: [0xE4, 0xE4, 0xF0],
             },
         }
     }
 
     pub fn surface_rgb(self) -> [u8; 3] {
-        self.palette().surface
+        self.palette().elevated
     }
 }
 
