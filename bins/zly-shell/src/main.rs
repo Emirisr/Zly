@@ -6032,6 +6032,25 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                         }
                     }
                 }
+                WindowEvent::Moved(pos) => {
+                    // Windows shifts top-level windows upward when `ABE_BOTTOM` AppBar reserves
+                    // the bottom work area — immediately snap Dock right back to monitor bottom!
+                    let metrics = Win32Shell::primary_monitor_metrics();
+                    if let Some(dk) = &mut self.dock {
+                        let want_x =
+                            metrics.mon_x + ((metrics.mon_w as i32 - dk.size_phys[0] as i32) / 2);
+                        let want_y = if self.state.settings.hide_native_taskbar {
+                            metrics.mon_y + metrics.mon_h as i32 - dk.size_phys[1] as i32
+                        } else {
+                            metrics.work_y + metrics.work_h as i32 - dk.size_phys[1] as i32
+                        };
+                        if pos.x != want_x || pos.y != want_y {
+                            dk.window
+                                .set_outer_position(PhysicalPosition::new(want_x, want_y));
+                            dk.pos_phys = [want_x, want_y];
+                        }
+                    }
+                }
                 WindowEvent::Resized(new_size) => {
                     if let (Some(core), Some(dk)) = (&self.gpu_core, &mut self.dock) {
                         if dk.handle_resize(core, new_size) {
