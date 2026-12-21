@@ -1402,6 +1402,54 @@ impl Win32Shell {
         n
     }
 
+    /// Gently shifts any visible user app window whose top edge is trapped behind Zly's Top Menu
+    /// Bar (`rect.top < work_y`) cleanly down into the active Desktop Work Area!
+    /// Prevents already-open maximized or floating windows (Antigravity, Explorer, Chrome) from
+    /// ever having their titlebar or `File Edit` menu covered by the Top Bar!
+    pub fn clamp_windows_into_work_area(exclude_hwnds: &[isize]) {
+        let m = Self::primary_monitor_metrics();
+        let wx = m.work_x;
+        let wy = m.work_y;
+        let ww = m.work_w as i32;
+        let wh = m.work_h as i32;
+        if ww <= 0 || wh <= 0 {
+            return;
+        }
+        for app in Self::list_running_apps(exclude_hwnds) {
+            if app.is_minimized {
+                continue;
+            }
+            let hwnd = HWND(app.hwnd as *mut _);
+            let Some([ax, ay, aw, ah]) = Self::window_extended_frame_bounds(app.hwnd) else {
+                continue;
+            };
+            let is_max = unsafe { IsZoomed(hwnd).as_bool() };
+            if is_max {
+                if ay < wy - 2 || (ay + ah) > (wy + wh + 6) {
+                    unsafe {
+                        // Re-trigger clean maximize against the updated AppBar work area!
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                    }
+                }
+            } else if ay < wy {
+                let new_y = wy;
+                let new_h = ah.min(wh).max(200);
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        ax.max(wx),
+                        new_y,
+                        aw.min(ww).max(300),
+                        new_h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
+
     /// Cleanly minimizes all open user application windows (Show Desktop).
     pub fn minimize_all_user_windows(exclude_hwnds: &[isize]) {
         for app in Self::list_running_apps(exclude_hwnds) {

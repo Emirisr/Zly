@@ -3930,10 +3930,10 @@ impl ZlyApp {
         let show_dk = self.state.settings.show_dock && !self.game_yield_active;
         let metrics = Win32Shell::primary_monitor_metrics();
         if let Some(tb) = &mut self.topbar {
-            // Only register/unregister AppBar when the user actually toggles Top Bar setting
-            // (NEVER unregister during transient game-yield so desktop layout never jumps!)
+            let was_vis = tb.visible;
+            tb.set_shown(show_tb);
             if !self.game_yield_active {
-                if self.state.settings.show_topbar && !tb.visible {
+                if self.state.settings.show_topbar && !was_vis {
                     Win32Shell::register_top_appbar(
                         tb.hwnd_raw,
                         metrics.mon_x,
@@ -3942,12 +3942,11 @@ impl ZlyApp {
                         tb.size_phys[1],
                     );
                     self.guard.track_appbar(tb.hwnd_raw);
-                } else if !self.state.settings.show_topbar && tb.visible {
+                } else if !self.state.settings.show_topbar && was_vis {
                     Win32Shell::unregister_appbar(tb.hwnd_raw);
                     self.guard.track_appbar(0);
                 }
             }
-            tb.set_shown(show_tb);
             if show_tb {
                 self.topbar_dirty = true;
             }
@@ -4494,7 +4493,9 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             Win32Shell::set_native_taskbar_visible(false);
         }
         if self.state.settings.show_topbar {
-            // Step 2: Register Zly's Top Menu Bar as a real Win32 AppBar (ABE_TOP, 28px)
+            tb_bundle.set_shown(true);
+            // CRITICAL: Register `ABE_TOP` AppBar AFTER `tb_bundle` is VISIBLE (`IsWindowVisible == true`)
+            // so Windows 11 `explorer.exe` NEVER drops the top work-area reservation when `ABE_BOTTOM` registers!
             Win32Shell::register_top_appbar(
                 tb_hwnd,
                 metrics.mon_x,
@@ -4505,27 +4506,37 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             self.guard.track_appbar(tb_hwnd);
         }
         let mut init_bottom_reserve = 0u32;
-        if self.state.settings.reserve_dock_work_area && self.state.settings.show_dock {
-            let reserve_h = ((self.state.settings.dock_capsule_height as f32 + 22.0) * sf)
-                .round()
-                .max(40.0) as u32;
-            Win32Shell::register_bottom_appbar(
-                dock_hwnd,
-                metrics.mon_x,
-                metrics.mon_y,
-                metrics.mon_w,
-                metrics.mon_h,
-                reserve_h,
-            );
-            self.guard.track_bottom_appbar(dock_hwnd);
-            init_bottom_reserve = reserve_h;
-            // Re-anchor Dock flush at monitor bottom after AppBar registration
-            dock_bundle
-                .window
-                .set_outer_position(PhysicalPosition::new(dock_x, dock_y));
-            dock_bundle.pos_phys = [dock_x, dock_y];
+        if self.state.settings.show_dock {
+            dock_bundle.set_shown(true);
+            if self.state.settings.hide_native_taskbar && self.state.settings.reserve_dock_work_area
+            {
+                let reserve_h = ((self.state.settings.dock_capsule_height as f32 + 22.0) * sf)
+                    .round()
+                    .max(40.0) as u32;
+                Win32Shell::register_bottom_appbar(
+                    dock_hwnd,
+                    metrics.mon_x,
+                    metrics.mon_y,
+                    metrics.mon_w,
+                    metrics.mon_h,
+                    reserve_h,
+                );
+                self.guard.track_bottom_appbar(dock_hwnd);
+                init_bottom_reserve = reserve_h;
+                // Re-anchor Dock flush at monitor bottom after AppBar registration
+                dock_bundle
+                    .window
+                    .set_outer_position(PhysicalPosition::new(dock_x, dock_y));
+                dock_bundle.pos_phys = [dock_x, dock_y];
+            }
         }
         self.bottom_appbar_reserve = init_bottom_reserve;
+
+        // Immediately shift any already-open window whose titlebar was at `y = 0` cleanly below Top Bar!
+        if self.state.settings.show_topbar {
+            Win32Shell::clamp_windows_into_work_area(&zly_hwnds);
+        }
+
         if self.state.settings.style_external_windows {
             let pal = self.state.settings.palette();
             Win32Shell::apply_macos_dwm_style_to_apps(&zly_hwnds, pal.surface, pal.border);
@@ -4533,12 +4544,6 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             Win32Shell::reset_macos_dwm_style_on_apps(&zly_hwnds);
         }
 
-        if self.state.settings.show_topbar {
-            tb_bundle.set_shown(true);
-        }
-        if self.state.settings.show_dock {
-            dock_bundle.set_shown(true);
-        }
         if self.start_with_spotlight_open || !self.shell_mode_active() {
             spot_bundle.set_shown(true);
             spot_bundle.window.focus_window();
