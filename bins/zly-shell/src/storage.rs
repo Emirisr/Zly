@@ -1,4 +1,4 @@
-//! Lightweight, zero-dependency persistence for Zly user settings, full-UI ThemePalettes, and Places.
+//! Lightweight, zero-dependency persistence for Zly user settings, unified whole-UI ThemePalettes, and Places.
 
 use std::fs;
 use std::path::PathBuf;
@@ -35,9 +35,10 @@ impl GlassMode {
     }
 }
 
-/// Complete coherent matte color hierarchy derived from a single chosen theme.
-/// Every panel, sidebar, card, input, button, hover state, border, Top Bar, Dock,
-/// Control Center, Switcher, AND external app DWM border reads directly from this struct!
+/// Complete coherent color hierarchy derived from ONE single universal Zly theme.
+/// EVERY surface — Top Bar, Dock, Dock Menu, Settings, Spotlight, Control Center,
+/// Network/BT Popover, Audio Mixer Popover, System Health Popover, Notifications,
+/// Desktop Context Menu, Power Menu, Switcher, AND External App Windows — reads from here!
 #[derive(Debug, Clone, Copy)]
 pub struct ThemePalette {
     pub canvas: [u8; 3],
@@ -51,7 +52,7 @@ pub struct ThemePalette {
     pub accent: [u8; 3],
 }
 
-/// Strictly Neutral Matte Carbon / Zinc / Charcoal Palettes (Linear / Vercel / AegisDL lineage).
+/// 8 Refined Architectural Whole-UI Theme Palettes — unmistakably distinct, never cheap neon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SurfaceTheme {
     AegisCarbon = 0,
@@ -60,14 +61,18 @@ pub enum SurfaceTheme {
     DarkZinc = 3,
     MatteGraphite = 4,
     SmokedAsh = 5,
+    DeepCrimson = 6,
+    NordicTeal = 7,
 }
 
 impl SurfaceTheme {
-    pub const ALL: [SurfaceTheme; 6] = [
+    pub const ALL: [SurfaceTheme; 8] = [
         Self::AegisCarbon,
         Self::ObsidianPitch,
         Self::DeepCharcoal,
         Self::DarkZinc,
+        Self::DeepCrimson,
+        Self::NordicTeal,
         Self::MatteGraphite,
         Self::SmokedAsh,
     ];
@@ -79,6 +84,8 @@ impl SurfaceTheme {
             3 => Self::DarkZinc,
             4 => Self::MatteGraphite,
             5 => Self::SmokedAsh,
+            6 => Self::DeepCrimson,
+            7 => Self::NordicTeal,
             _ => Self::AegisCarbon,
         }
     }
@@ -93,6 +100,8 @@ impl SurfaceTheme {
             Self::ObsidianPitch => "Sapphire",
             Self::DeepCharcoal => "Emerald",
             Self::DarkZinc => "Amethyst",
+            Self::DeepCrimson => "Crimson",
+            Self::NordicTeal => "Teal",
             Self::MatteGraphite => "Espresso",
             Self::SmokedAsh => "Titanium",
         }
@@ -100,77 +109,101 @@ impl SurfaceTheme {
 
     pub fn palette(self) -> ThemePalette {
         match self {
-            // 1. Pure Architectural Obsidian Carbon
+            // 1. Pure Architectural Obsidian Carbon (Linear / Vercel / AegisDL default)
             Self::AegisCarbon => ThemePalette {
-                canvas: [0x09, 0x09, 0x0C],
+                canvas: [0x09, 0x09, 0x0B],
                 surface: [0x11, 0x11, 0x15],
-                card: [0x17, 0x17, 0x1C],
-                elevated: [0x1E, 0x1E, 0x25],
-                hover: [0x27, 0x27, 0x30],
+                card: [0x18, 0x18, 0x1D],
+                elevated: [0x20, 0x20, 0x27],
+                hover: [0x29, 0x29, 0x32],
                 pressed: [0x14, 0x14, 0x19],
-                border: [0x24, 0x24, 0x2D],
-                border_hover: [0x3A, 0x3A, 0x47],
-                accent: [0x9A, 0x9A, 0xA8],
+                border: [0x27, 0x27, 0x30],
+                border_hover: [0x3F, 0x3F, 0x4D],
+                accent: [0xA1, 0xA1, 0xAA],
             },
-            // 2. Deep Midnight Sapphire Blue
+            // 2. Deep Midnight Sapphire (unmistakable rich cobalt slate!)
             Self::ObsidianPitch => ThemePalette {
-                canvas: [0x0A, 0x13, 0x24],
-                surface: [0x10, 0x1F, 0x3A],
-                card: [0x16, 0x29, 0x4C],
-                elevated: [0x1E, 0x36, 0x62],
-                hover: [0x26, 0x43, 0x78],
-                pressed: [0x12, 0x22, 0x40],
-                border: [0x29, 0x46, 0x7A],
-                border_hover: [0x42, 0x6C, 0xB8],
-                accent: [0x5E, 0xA4, 0xFF],
+                canvas: [0x0D, 0x18, 0x2E],
+                surface: [0x13, 0x25, 0x47],
+                card: [0x1B, 0x33, 0x5E],
+                elevated: [0x24, 0x42, 0x76],
+                hover: [0x2E, 0x52, 0x8F],
+                pressed: [0x16, 0x2A, 0x50],
+                border: [0x32, 0x55, 0x8F],
+                border_hover: [0x4D, 0x7D, 0xC7],
+                accent: [0x60, 0xA5, 0xFA],
             },
-            // 3. Deep Botanical Emerald
+            // 3. Deep Botanical Emerald (unmistakable rich forest jade!)
             Self::DeepCharcoal => ThemePalette {
-                canvas: [0x09, 0x19, 0x14],
-                surface: [0x0F, 0x28, 0x1F],
-                card: [0x15, 0x36, 0x2B],
-                elevated: [0x1D, 0x47, 0x38],
-                hover: [0x26, 0x58, 0x46],
-                pressed: [0x11, 0x2D, 0x23],
-                border: [0x25, 0x56, 0x44],
-                border_hover: [0x3A, 0x82, 0x68],
-                accent: [0x4A, 0xDE, 0x80],
+                canvas: [0x0A, 0x1E, 0x17],
+                surface: [0x11, 0x31, 0x26],
+                card: [0x18, 0x42, 0x34],
+                elevated: [0x20, 0x55, 0x43],
+                hover: [0x29, 0x69, 0x54],
+                pressed: [0x13, 0x38, 0x2C],
+                border: [0x2B, 0x68, 0x54],
+                border_hover: [0x41, 0x99, 0x7B],
+                accent: [0x34, 0xD3, 0x99],
             },
-            // 4. Deep Cosmic Amethyst Purple
+            // 4. Deep Royal Amethyst (unmistakable cosmic plum!)
             Self::DarkZinc => ThemePalette {
-                canvas: [0x14, 0x0C, 0x24],
-                surface: [0x20, 0x14, 0x38],
-                card: [0x2B, 0x1C, 0x4A],
-                elevated: [0x38, 0x25, 0x60],
-                hover: [0x46, 0x30, 0x76],
-                pressed: [0x24, 0x17, 0x3F],
-                border: [0x46, 0x30, 0x74],
-                border_hover: [0x6A, 0x4B, 0xAB],
-                accent: [0xB6, 0x8C, 0xFF],
+                canvas: [0x19, 0x10, 0x2E],
+                surface: [0x26, 0x18, 0x45],
+                card: [0x34, 0x21, 0x5C],
+                elevated: [0x43, 0x2C, 0x73],
+                hover: [0x53, 0x37, 0x8C],
+                pressed: [0x2B, 0x1B, 0x4D],
+                border: [0x55, 0x3A, 0x8B],
+                border_hover: [0x7C, 0x59, 0xC2],
+                accent: [0xB4, 0x8E, 0xFF],
             },
-            // 5. Warm Architectural Espresso Bronze
+            // 5. Deep Oxblood Crimson (rich architectural burgundy!)
+            Self::DeepCrimson => ThemePalette {
+                canvas: [0x22, 0x0E, 0x13],
+                surface: [0x34, 0x16, 0x1E],
+                card: [0x46, 0x1E, 0x29],
+                elevated: [0x59, 0x27, 0x35],
+                hover: [0x6E, 0x31, 0x42],
+                pressed: [0x3C, 0x19, 0x22],
+                border: [0x6E, 0x31, 0x42],
+                border_hover: [0xA3, 0x4B, 0x62],
+                accent: [0xF8, 0x71, 0x71],
+            },
+            // 6. Nordic Deep Teal (crisp ocean cyan-slate!)
+            Self::NordicTeal => ThemePalette {
+                canvas: [0x0A, 0x1F, 0x26],
+                surface: [0x11, 0x32, 0x3D],
+                card: [0x18, 0x45, 0x54],
+                elevated: [0x20, 0x58, 0x6B],
+                hover: [0x29, 0x6C, 0x82],
+                pressed: [0x14, 0x39, 0x46],
+                border: [0x2B, 0x6B, 0x80],
+                border_hover: [0x41, 0x9B, 0xB8],
+                accent: [0x22, 0xD3, 0xEE],
+            },
+            // 7. Warm Architectural Espresso Bronze
             Self::MatteGraphite => ThemePalette {
-                canvas: [0x1A, 0x11, 0x0D],
-                surface: [0x29, 0x1B, 0x15],
-                card: [0x36, 0x24, 0x1C],
-                elevated: [0x45, 0x2F, 0x25],
-                hover: [0x54, 0x3A, 0x2E],
-                pressed: [0x2E, 0x1F, 0x18],
-                border: [0x54, 0x3A, 0x2E],
-                border_hover: [0x7D, 0x58, 0x46],
-                accent: [0xEA, 0xA8, 0x6E],
+                canvas: [0x20, 0x15, 0x10],
+                surface: [0x32, 0x21, 0x19],
+                card: [0x44, 0x2D, 0x22],
+                elevated: [0x57, 0x3B, 0x2D],
+                hover: [0x6B, 0x49, 0x38],
+                pressed: [0x3A, 0x26, 0x1D],
+                border: [0x6B, 0x49, 0x38],
+                border_hover: [0x9E, 0x6D, 0x54],
+                accent: [0xF5, 0xA9, 0x62],
             },
-            // 6. Brushed Natural Silver Titanium
+            // 8. Brushed Cool Titanium Silver
             Self::SmokedAsh => ThemePalette {
-                canvas: [0x1D, 0x1F, 0x25],
-                surface: [0x2A, 0x2D, 0x35],
-                card: [0x35, 0x39, 0x43],
-                elevated: [0x42, 0x47, 0x54],
-                hover: [0x4F, 0x55, 0x64],
-                pressed: [0x30, 0x33, 0x3C],
-                border: [0x52, 0x57, 0x66],
-                border_hover: [0x72, 0x79, 0x8C],
-                accent: [0xE4, 0xE4, 0xF0],
+                canvas: [0x21, 0x24, 0x2C],
+                surface: [0x2F, 0x33, 0x3E],
+                card: [0x3D, 0x42, 0x50],
+                elevated: [0x4B, 0x52, 0x63],
+                hover: [0x5A, 0x62, 0x76],
+                pressed: [0x36, 0x3B, 0x47],
+                border: [0x5D, 0x65, 0x78],
+                border_hover: [0x82, 0x8C, 0xA3],
+                accent: [0xE4, 0xE7, 0xF5],
             },
         }
     }
@@ -186,52 +219,64 @@ pub struct UserSettings {
     pub glass_mode: GlassMode,
     /// Global Liquid Glass percentage (`0..=100`, default `28`).
     pub liquid_percent: u8,
-    /// Independent Dock Liquid Glass percentage (`0..=100`, default `38`).
+    /// Independent Dock Liquid Glass percentage (`0..=100`, default `34`).
     pub dock_liquid_percent: u8,
-    /// Independent Liquid Glass percentage for Top Bar popovers (Window Switcher, Control Center)
-    /// & Desktop Right-Click Menu (`0..=100`, default `60`).
+    /// Independent Liquid Glass percentage for Top Bar popovers & Desktop Right-Click Menu (`0..=100`, default `52`).
     pub popover_glass_percent: u8,
-    /// Unified matte color palette applied across Spotlight, Top Bar, Control Center, Switcher & borders.
+    /// SINGLE unified Theme Color applied across EVERY Zly window, Top Bar, Dock, Popovers, Menus,
+    /// Notifications, AND external app DWM titlebars/borders!
     pub surface_theme: SurfaceTheme,
-    /// Dock matte tint palette (automatically synced when changing Shell theme, or customized independently).
+    /// Mirrors `surface_theme` (kept in sync for backwards compatibility with saved configs).
     pub dock_theme: SurfaceTheme,
-    /// Dock capsule bar height in logical px (`50..=108`, default `70`) — INDEPENDENT of icon size!
+    /// Full-Width edge-to-edge Taskbar Bar mode (`true`) vs compact Floating macOS Pill (`false`).
+    pub dock_full_width: bool,
+    /// Dock bar height in logical px (`42..=84`, default `54` — tight zero-gap proportion!).
     pub dock_capsule_height: u8,
-    /// Dock base icon size in logical px (`28..=68`, default `48`) — INDEPENDENT of Dock bar size!
+    /// Dock base icon size in logical px (`28..=64`, default `38`).
     pub dock_icon_size: u8,
     /// Master toggle for Dock hover magnification (`true` by default).
     pub dock_mag_enabled: bool,
-    /// Dock hover magnification strength (`0..=100`, default `65`).
+    /// Dock hover magnification strength (`0..=100`, default `55`).
     pub dock_magnification: u8,
-    /// Dock magnification wave spread (`10..=100`: Focused single icon -> Wide macOS wave, default `48`).
+    /// Dock magnification wave spread (`10..=100`, default `48`).
     pub dock_mag_spread: u8,
-    /// Dock hover icon lift height in logical px (`0..=20`, default `10`).
+    /// Dock hover icon lift height in logical px (`0..=20`, default `8`).
     pub dock_mag_lift: u8,
-    /// Whether the built-in Spotlight icon is shown in the Dock (removable!).
+    /// Spotlight Search icon on Dock (default `true` — Search lives on Taskbar!).
     pub show_dock_spotlight: bool,
-    /// Whether the built-in Settings icon is shown in the Dock (removable!).
+    /// Settings icon on Dock (default `false` — Settings lives on Top Bar, zero duplication!).
     pub show_dock_settings: bool,
     /// Show floating app name label pill above Dock icons on hover.
     pub show_dock_tooltips: bool,
-    /// Reserve desktop work-area space above the Dock (macOS style: maximized windows stop above Dock!).
+    /// Reserve desktop work-area space strictly above Dock (tight zero-gap height!).
     pub reserve_dock_work_area: bool,
     /// Lowercase labels/paths of pinned Dock apps hidden/removed by the user.
     pub hidden_pinned_apps: Vec<String>,
-    /// Dedicated calm Top Menu Bar glass translucency (`0..=100`, default `25` — zero white glare!).
+    /// Dedicated calm Top Menu Bar glass translucency (`0..=100`, default `24`).
     pub topbar_glass_percent: u8,
     pub show_topbar_battery: bool,
     pub show_topbar_date: bool,
+    /// Modular Top Bar widgets (ALL individually customizable in Zly Settings!):
+    pub show_topbar_health: bool,
+    pub show_topbar_net: bool,
+    pub show_topbar_media: bool,
+    pub show_topbar_mixer_icon: bool,
+    pub show_topbar_wifi: bool,
+    pub show_topbar_volume: bool,
+    pub show_topbar_switcher: bool,
+    pub show_topbar_search: bool,
+    pub show_topbar_dock_btn: bool,
+    pub caffeine_enabled: bool,
     pub show_hidden: bool,
     pub show_topbar: bool,
     pub show_dock: bool,
     pub hide_native_taskbar: bool,
     /// Blocks Windows 11's top-of-screen Snap Bar drop-down when dragging windows near Top Bar.
     pub block_windows_snap_bar: bool,
+    /// Applies unified Zly Theme Color to external captioned Windows apps' titlebars & borders (ZERO XAML popup touch!).
     pub style_external_windows: bool,
     /// Replaces Windows Desktop right-click with Zly's Liquid Glass Context Menu (Shift+RClick for Windows).
     pub enable_desktop_context_menu: bool,
-    /// Floats macOS Traffic-Light (`● ● ●`) window controls on the active app's top-left title bar.
-    pub enable_macos_window_chrome: bool,
     /// Plays real 12x24 curved macOS Genie minimize funnel into the Dock when minimizing windows.
     pub enable_genie_animation: bool,
     /// Intercepts Windows 11 Toast Notifications and renders Zly's own Liquid Glass macOS Banners.
@@ -244,32 +289,42 @@ impl Default for UserSettings {
             squircle_icons: false,
             glass_mode: GlassMode::CarbonGlass,
             liquid_percent: 28,
-            dock_liquid_percent: 38,
-            popover_glass_percent: 60,
+            dock_liquid_percent: 34,
+            popover_glass_percent: 52,
             surface_theme: SurfaceTheme::AegisCarbon,
             dock_theme: SurfaceTheme::AegisCarbon,
-            dock_capsule_height: 70,
-            dock_icon_size: 48,
+            dock_full_width: false,
+            dock_capsule_height: 54,
+            dock_icon_size: 38,
             dock_mag_enabled: true,
-            dock_magnification: 65,
+            dock_magnification: 55,
             dock_mag_spread: 48,
-            dock_mag_lift: 10,
+            dock_mag_lift: 8,
             show_dock_spotlight: true,
-            show_dock_settings: true,
+            show_dock_settings: false,
             show_dock_tooltips: true,
             reserve_dock_work_area: true,
             hidden_pinned_apps: Vec::new(),
-            topbar_glass_percent: 25,
+            topbar_glass_percent: 24,
             show_topbar_battery: true,
             show_topbar_date: true,
+            show_topbar_health: true,
+            show_topbar_net: false,
+            show_topbar_media: true,
+            show_topbar_mixer_icon: true,
+            show_topbar_wifi: true,
+            show_topbar_volume: true,
+            show_topbar_switcher: true,
+            show_topbar_search: false,
+            show_topbar_dock_btn: false,
+            caffeine_enabled: false,
             show_hidden: false,
             show_topbar: true,
             show_dock: true,
             hide_native_taskbar: true,
             block_windows_snap_bar: true,
-            style_external_windows: false,
+            style_external_windows: true,
             enable_desktop_context_menu: true,
-            enable_macos_window_chrome: false,
             enable_genie_animation: true,
             enable_zly_notifications: true,
         }
@@ -299,7 +354,10 @@ impl UserSettings {
 
     #[inline]
     pub fn any_live_glass(&self) -> bool {
-        self.liquid_percent > 0 || self.dock_liquid_percent > 0 || self.popover_glass_percent > 0
+        self.liquid_percent > 0
+            || self.dock_liquid_percent > 0
+            || self.popover_glass_percent > 0
+            || self.topbar_glass_percent > 0
     }
 
     #[inline]
@@ -352,33 +410,35 @@ pub fn load_settings() -> UserSettings {
                 "glass_mode" => s.glass_mode = GlassMode::from_str(v),
                 "liquid_percent" => s.liquid_percent = v.trim().parse::<u8>().unwrap_or(28).min(100),
                 "dock_liquid_percent" => {
-                    s.dock_liquid_percent = v.trim().parse::<u8>().unwrap_or(38).min(100)
+                    s.dock_liquid_percent = v.trim().parse::<u8>().unwrap_or(34).min(100)
                 }
                 "popover_glass_percent" => {
-                    s.popover_glass_percent = v.trim().parse::<u8>().unwrap_or(60).min(100)
+                    s.popover_glass_percent = v.trim().parse::<u8>().unwrap_or(52).min(100)
                 }
                 "surface_theme" => {
-                    s.surface_theme = SurfaceTheme::from_u8(v.trim().parse().unwrap_or(0))
+                    let th = SurfaceTheme::from_u8(v.trim().parse().unwrap_or(0));
+                    s.surface_theme = th;
+                    s.dock_theme = th;
                 }
-                "dock_theme" => s.dock_theme = SurfaceTheme::from_u8(v.trim().parse().unwrap_or(0)),
-                "dock_capsule_height" => {
-                    s.dock_capsule_height = v.trim().parse::<u8>().unwrap_or(70).clamp(50, 108)
+                "dock_full_width" => s.dock_full_width = b,
+                "dock_capsule_height" if version >= 9 => {
+                    s.dock_capsule_height = v.trim().parse::<u8>().unwrap_or(54).clamp(42, 84)
                 }
-                "dock_icon_size" => {
-                    s.dock_icon_size = v.trim().parse::<u8>().unwrap_or(48).clamp(28, 68)
+                "dock_icon_size" if version >= 9 => {
+                    s.dock_icon_size = v.trim().parse::<u8>().unwrap_or(38).clamp(28, 64)
                 }
                 "dock_mag_enabled" => s.dock_mag_enabled = b,
                 "dock_magnification" => {
-                    s.dock_magnification = v.trim().parse::<u8>().unwrap_or(65).min(100)
+                    s.dock_magnification = v.trim().parse::<u8>().unwrap_or(55).min(100)
                 }
                 "dock_mag_spread" => {
                     s.dock_mag_spread = v.trim().parse::<u8>().unwrap_or(48).clamp(10, 100)
                 }
                 "dock_mag_lift" => {
-                    s.dock_mag_lift = v.trim().parse::<u8>().unwrap_or(10).min(20)
+                    s.dock_mag_lift = v.trim().parse::<u8>().unwrap_or(8).min(20)
                 }
                 "show_dock_spotlight" => s.show_dock_spotlight = b,
-                "show_dock_settings" => s.show_dock_settings = b,
+                "show_dock_settings" if version >= 9 => s.show_dock_settings = b,
                 "show_dock_tooltips" => s.show_dock_tooltips = b,
                 "reserve_dock_work_area" => s.reserve_dock_work_area = b,
                 "hidden_pinned_apps" => {
@@ -389,18 +449,26 @@ pub fn load_settings() -> UserSettings {
                         .collect();
                 }
                 "topbar_glass_percent" => {
-                    s.topbar_glass_percent = v.trim().parse::<u8>().unwrap_or(25).min(100)
+                    s.topbar_glass_percent = v.trim().parse::<u8>().unwrap_or(24).min(100)
                 }
                 "show_topbar_battery" => s.show_topbar_battery = b,
                 "show_topbar_date" => s.show_topbar_date = b,
+                "show_topbar_health" => s.show_topbar_health = b,
+                "show_topbar_net" => s.show_topbar_net = b,
+                "show_topbar_media" => s.show_topbar_media = b,
+                "show_topbar_mixer_icon" => s.show_topbar_mixer_icon = b,
+                "show_topbar_wifi" => s.show_topbar_wifi = b,
+                "show_topbar_volume" => s.show_topbar_volume = b,
+                "show_topbar_switcher" => s.show_topbar_switcher = b,
+                "show_topbar_search" => s.show_topbar_search = b,
+                "show_topbar_dock_btn" => s.show_topbar_dock_btn = b,
                 "show_hidden" => s.show_hidden = b,
                 "show_topbar" => s.show_topbar = b,
                 "show_dock" => s.show_dock = b,
                 "hide_native_taskbar" if version >= 2 => s.hide_native_taskbar = b,
                 "block_windows_snap_bar" => s.block_windows_snap_bar = b,
-                "style_external_windows" if version >= 5 => s.style_external_windows = b,
+                "style_external_windows" if version >= 9 => s.style_external_windows = b,
                 "enable_desktop_context_menu" => s.enable_desktop_context_menu = b,
-                "enable_macos_window_chrome" => s.enable_macos_window_chrome = b,
                 "enable_genie_animation" => s.enable_genie_animation = b,
                 "enable_zly_notifications" => s.enable_zly_notifications = b,
                 _ => {}
@@ -414,39 +482,49 @@ pub fn save_settings(s: &UserSettings) {
     let dir = config_dir();
     let _ = fs::create_dir_all(&dir);
     let hidden_joined = s.hidden_pinned_apps.join("|");
+    let b = |v: bool| if v { 1 } else { 0 };
     let body = format!(
-        "settings_version=8\nsquircle_icons={}\nglass_mode={}\nliquid_percent={}\ndock_liquid_percent={}\npopover_glass_percent={}\nsurface_theme={}\ndock_theme={}\ndock_capsule_height={}\ndock_icon_size={}\ndock_mag_enabled={}\ndock_magnification={}\ndock_mag_spread={}\ndock_mag_lift={}\nshow_dock_spotlight={}\nshow_dock_settings={}\nshow_dock_tooltips={}\nreserve_dock_work_area={}\nhidden_pinned_apps={}\ntopbar_glass_percent={}\nshow_topbar_battery={}\nshow_topbar_date={}\nshow_hidden={}\nshow_topbar={}\nshow_dock={}\nhide_native_taskbar={}\nblock_windows_snap_bar={}\nstyle_external_windows={}\nenable_desktop_context_menu={}\nenable_macos_window_chrome={}\nenable_genie_animation={}\nenable_zly_notifications={}\n",
-        if s.squircle_icons { 1 } else { 0 },
+        "settings_version=9\nsquircle_icons={}\nglass_mode={}\nliquid_percent={}\ndock_liquid_percent={}\npopover_glass_percent={}\nsurface_theme={}\ndock_theme={}\ndock_full_width={}\ndock_capsule_height={}\ndock_icon_size={}\ndock_mag_enabled={}\ndock_magnification={}\ndock_mag_spread={}\ndock_mag_lift={}\nshow_dock_spotlight={}\nshow_dock_settings={}\nshow_dock_tooltips={}\nreserve_dock_work_area={}\nhidden_pinned_apps={}\ntopbar_glass_percent={}\nshow_topbar_battery={}\nshow_topbar_date={}\nshow_topbar_health={}\nshow_topbar_net={}\nshow_topbar_media={}\nshow_topbar_mixer_icon={}\nshow_topbar_wifi={}\nshow_topbar_volume={}\nshow_topbar_switcher={}\nshow_topbar_search={}\nshow_topbar_dock_btn={}\nshow_hidden={}\nshow_topbar={}\nshow_dock={}\nhide_native_taskbar={}\nblock_windows_snap_bar={}\nstyle_external_windows={}\nenable_desktop_context_menu={}\nenable_genie_animation={}\nenable_zly_notifications={}\n",
+        b(s.squircle_icons),
         s.glass_mode.as_u8(),
         s.liquid_percent,
         s.dock_liquid_percent,
         s.popover_glass_percent,
         s.surface_theme.as_u8(),
-        s.dock_theme.as_u8(),
+        s.surface_theme.as_u8(),
+        b(s.dock_full_width),
         s.dock_capsule_height,
         s.dock_icon_size,
-        if s.dock_mag_enabled { 1 } else { 0 },
+        b(s.dock_mag_enabled),
         s.dock_magnification,
         s.dock_mag_spread,
         s.dock_mag_lift,
-        if s.show_dock_spotlight { 1 } else { 0 },
-        if s.show_dock_settings { 1 } else { 0 },
-        if s.show_dock_tooltips { 1 } else { 0 },
-        if s.reserve_dock_work_area { 1 } else { 0 },
+        b(s.show_dock_spotlight),
+        b(s.show_dock_settings),
+        b(s.show_dock_tooltips),
+        b(s.reserve_dock_work_area),
         hidden_joined,
         s.topbar_glass_percent,
-        if s.show_topbar_battery { 1 } else { 0 },
-        if s.show_topbar_date { 1 } else { 0 },
-        if s.show_hidden { 1 } else { 0 },
-        if s.show_topbar { 1 } else { 0 },
-        if s.show_dock { 1 } else { 0 },
-        if s.hide_native_taskbar { 1 } else { 0 },
-        if s.block_windows_snap_bar { 1 } else { 0 },
-        if s.style_external_windows { 1 } else { 0 },
-        if s.enable_desktop_context_menu { 1 } else { 0 },
-        if s.enable_macos_window_chrome { 1 } else { 0 },
-        if s.enable_genie_animation { 1 } else { 0 },
-        if s.enable_zly_notifications { 1 } else { 0 },
+        b(s.show_topbar_battery),
+        b(s.show_topbar_date),
+        b(s.show_topbar_health),
+        b(s.show_topbar_net),
+        b(s.show_topbar_media),
+        b(s.show_topbar_mixer_icon),
+        b(s.show_topbar_wifi),
+        b(s.show_topbar_volume),
+        b(s.show_topbar_switcher),
+        b(s.show_topbar_search),
+        b(s.show_topbar_dock_btn),
+        b(s.show_hidden),
+        b(s.show_topbar),
+        b(s.show_dock),
+        b(s.hide_native_taskbar),
+        b(s.block_windows_snap_bar),
+        b(s.style_external_windows),
+        b(s.enable_desktop_context_menu),
+        b(s.enable_genie_animation),
+        b(s.enable_zly_notifications),
     );
     let _ = fs::write(dir.join("settings.txt"), body);
 }

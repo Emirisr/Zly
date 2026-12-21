@@ -50,11 +50,12 @@ use windows::Win32::UI::Shell::{
     ABE_BOTTOM, ABE_TOP, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABM_SETSTATE,
     ABS_AUTOHIDE, APPBARDATA, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT,
     IFolderView, IShellBrowser, IShellWindows, QUNS_RUNNING_D3D_FULL_SCREEN,
-    SEE_MASK_INVOKEIDLIST, SHAppBarMessage, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify,
-    SHEmptyRecycleBinW, SHELLEXECUTEINFOW, SHFILEOPSTRUCTW, SHFileOperationW, SHGetNameFromIDList,
-    SHQueryUserNotificationState, SID_STopLevelBrowser, SIGDN_DESKTOPABSOLUTEPARSING,
-    SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SVGIO_ALLVIEW, SWC_DESKTOP, SWFO_NEEDDISPATCH,
-    ShellExecuteExW, ShellExecuteW, ShellWindows,
+    SEE_MASK_INVOKEIDLIST, SHAppBarMessage, SHCNE_ASSOCCHANGED, SHCNE_CREATE, SHCNE_MKDIR,
+    SHCNF_FLUSH, SHCNF_IDLIST, SHCNF_PATHW, SHChangeNotify, SHEmptyRecycleBinW, SHELLEXECUTEINFOW,
+    SHFILEOPSTRUCTW, SHFileOperationW, SHGetNameFromIDList, SHQueryUserNotificationState,
+    SID_STopLevelBrowser, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
+    SVGIO_ALLVIEW, SVSI_DESELECTOTHERS, SVSI_ENSUREVISIBLE, SVSI_POSITIONITEM, SVSI_SELECT,
+    SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellExecuteExW, ShellExecuteW, ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, EnumWindows, FindWindowExW, FindWindowW, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE,
@@ -1757,6 +1758,49 @@ impl Win32Shell {
         }
     }
 
+    /// Immediately notifies Windows Explorer of a newly created Desktop file or folder AND
+    /// positions its Desktop icon at the EXACT physical screen coordinate `(screen_x, screen_y)`
+    /// where the user right-clicked (using official COM `IFolderView::SelectAndPositionItems`).
+    /// Runs asynchronously on a short-lived STA worker thread so Zly's UI never blocks!
+    pub fn notify_and_position_desktop_item(path: &Path, is_dir: bool, screen_x: i32, screen_y: i32) {
+        let mut wide: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().collect();
+        wide.push(0);
+        unsafe {
+            let event = if is_dir { SHCNE_MKDIR } else { SHCNE_CREATE };
+            SHChangeNotify(
+                event,
+                SHCNF_PATHW | SHCNF_FLUSH,
+                Some(wide.as_ptr() as *const _),
+                None,
+            );
+        }
+        let target_path = path.to_path_buf();
+        let target_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let target_norm = target_path.to_string_lossy().to_ascii_lowercase();
+
+        std::thread::spawn(move || {
+            use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            // Retry briefly while Explorer's Desktop view inserts the new shell item (~20ms-900ms)
+            for attempt in 0..24 {
+                if attempt > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(45));
+                }
+                if try_position_desktop_item(&target_norm, &target_name, screen_x, screen_y) {
+                    break;
+                }
+            }
+            unsafe {
+                CoUninitialize();
+            }
+        });
+    }
+
     /// Triggers a clean Windows Explorer desktop refresh (`SHChangeNotify` + F5 `SHELLDLL_DefView`).
     pub fn refresh_desktop() {
         unsafe {
@@ -2287,81 +2331,230 @@ fn find_desktop_listview_hwnd() -> Option<HWND> {
 }
 
 /// Real-time read-only watcher for Windows 11's live `wpndatabase.db-wal` notification journal!
-/// Reads newly delivered `<toast>...</toast>` payloads from ANY app (Snipping Tool, WhatsApp,
-/// Discord, Chrome, Windows System) in < 1ms with ZERO Admin, ZERO DLL injection, and ZERO DWM edits!
+/// Reads ONLY genuinely NEW `<toast>...</toast>` payloads from ANY app in < 1ms with ZERO Admin,
+/// ZERO DLL injection, and ZERO DWM edits!
+///
+/// Crucially tracks a `HashSet<u64>` seeded with ALL historical `<toast>` blocks in BOTH
+/// `wpndatabase.db` and `wpndatabase.db-wal` at startup so SQLite WAL ring-buffer page updates
+/// or checkpoints NEVER replay or ping-pong old notifications!
 pub struct WpnNotificationWatcher {
+    db_path: PathBuf,
     wal_path: PathBuf,
     last_mtime: Option<std::time::SystemTime>,
     last_len: u64,
-    last_toast_xml: String,
+    seen_hashes: std::collections::HashSet<u64>,
 }
 
 impl WpnNotificationWatcher {
     pub fn new() -> Self {
-        let wal_path = std::env::var("LOCALAPPDATA")
+        let base = std::env::var("LOCALAPPDATA")
             .map(|p| {
                 PathBuf::from(p)
                     .join("Microsoft")
                     .join("Windows")
                     .join("Notifications")
-                    .join("wpndatabase.db-wal")
             })
             .unwrap_or_default();
+        let db_path = base.join("wpndatabase.db");
+        let wal_path = base.join("wpndatabase.db-wal");
         let mut w = Self {
+            db_path,
             wal_path,
             last_mtime: None,
             last_len: 0,
-            last_toast_xml: String::new(),
+            seen_hashes: std::collections::HashSet::with_capacity(128),
         };
-        // Seed initial state so historical notifications are NOT replayed on startup!
+        // Seed initial metadata + ALL historical toast hashes from BOTH db & wal so old
+        // notifications (e.g. WhatsApp / Microsoft account) NEVER replay or ping-pong!
         if let Ok(meta) = std::fs::metadata(&w.wal_path) {
             w.last_mtime = meta.modified().ok();
             w.last_len = meta.len();
         }
-        if let Some(xml) = read_latest_toast_xml(&w.wal_path) {
-            w.last_toast_xml = xml;
+        for path in [&w.db_path, &w.wal_path] {
+            for xml in read_all_toast_xmls(path) {
+                w.seen_hashes.insert(hash_toast_identity(&xml));
+            }
         }
         w
     }
 
-    pub fn poll_new(&mut self) -> Option<CapturedNotification> {
-        let meta = std::fs::metadata(&self.wal_path).ok()?;
+    pub fn poll_new(&mut self) -> Vec<CapturedNotification> {
+        let Ok(meta) = std::fs::metadata(&self.wal_path) else {
+            return Vec::new();
+        };
         let mtime = meta.modified().ok();
         let len = meta.len();
         if mtime == self.last_mtime && len == self.last_len {
-            return None;
+            return Vec::new();
         }
         self.last_mtime = mtime;
         self.last_len = len;
-        let xml = read_latest_toast_xml(&self.wal_path)?;
-        if xml == self.last_toast_xml {
-            return None;
+
+        let mut fresh = Vec::new();
+        for xml in read_all_toast_xmls(&self.wal_path) {
+            let h = hash_toast_identity(&xml);
+            if self.seen_hashes.insert(h)
+                && let Some(parsed) = parse_toast_xml(&xml)
+            {
+                fresh.push(parsed);
+            }
         }
-        self.last_toast_xml = xml.clone();
-        parse_toast_xml(&xml)
+        fresh
     }
 }
 
-fn read_latest_toast_xml(path: &Path) -> Option<String> {
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn hash_toast_identity(xml: &str) -> u64 {
+    // Hash both normalized parsed content AND raw xml so duplicate/re-wrapped WAL frames dedup 100%!
+    if let Some(p) = parse_toast_xml(xml) {
+        let key = format!("{}|{}|{}", p.app_name, p.title, p.body);
+        fnv1a_64(key.as_bytes())
+    } else {
+        fnv1a_64(xml.as_bytes())
+    }
+}
+
+fn read_all_toast_xmls(path: &Path) -> Vec<String> {
     use std::io::Read;
     use std::os::windows::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new()
+    let Ok(mut f) = std::fs::OpenOptions::new()
         .read(true)
         .share_mode(0x1 | 0x2 | 0x4) // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
         .open(path)
-        .ok()?;
+    else {
+        return Vec::new();
+    };
     let mut buf = Vec::new();
-    f.read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf);
-    let end_idx = text.rfind("</toast>")?;
-    let before = &text[..end_idx];
-    let start_idx = before.rfind("<toast")?;
-    let slice = &text[start_idx..end_idx + 8];
-    if slice.len() > 24 && slice.len() < 8192 {
-        Some(slice.to_owned())
-    } else {
-        None
+    if f.read_to_end(&mut buf).is_err() {
+        return Vec::new();
     }
+    let text = String::from_utf8_lossy(&buf);
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel_start) = text[cursor..].find("<toast") {
+        let start = cursor + rel_start;
+        let search_end = (start + 8192).min(text.len());
+        if let Some(rel_end) = text[start..search_end].find("</toast>") {
+            let end = start + rel_end + 8;
+            let slice = &text[start..end];
+            if slice.len() > 24 && slice.len() < 8192 {
+                out.push(slice.to_owned());
+            }
+            cursor = end;
+        } else {
+            cursor = start + 6;
+        }
+    }
+    out
+}
+
+fn try_position_desktop_item(
+    target_norm: &str,
+    target_name: &str,
+    screen_x: i32,
+    screen_y: i32,
+) -> bool {
+    let mut client_pt = POINT {
+        x: screen_x,
+        y: screen_y,
+    };
+    if let Some(lv) = find_desktop_listview_hwnd() {
+        unsafe {
+            let _ = ScreenToClient(lv, &mut client_pt);
+        }
+    }
+    unsafe {
+        let Ok(sw): Result<IShellWindows, _> = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL)
+        else {
+            return false;
+        };
+        let mut desk_hwnd = 0i32;
+        let Ok(disp) = sw.FindWindowSW(
+            &Default::default(),
+            &Default::default(),
+            SWC_DESKTOP,
+            &mut desk_hwnd,
+            SWFO_NEEDDISPATCH,
+        ) else {
+            return false;
+        };
+        let Ok(sp): Result<IServiceProvider, _> = disp.cast() else {
+            return false;
+        };
+        let Ok(sb): Result<IShellBrowser, _> = sp.QueryService(&SID_STopLevelBrowser) else {
+            return false;
+        };
+        let Ok(sv) = sb.QueryActiveShellView() else {
+            return false;
+        };
+        let Ok(fv): Result<IFolderView, _> = sv.cast() else {
+            return false;
+        };
+
+        // Center the icon cell right around the user's right-click cursor!
+        let mut spacing = POINT { x: 100, y: 110 };
+        let _ = fv.GetSpacing(&mut spacing);
+        client_pt.x = (client_pt.x - spacing.x / 3).max(4);
+        client_pt.y = (client_pt.y - spacing.y / 3).max(4);
+
+        let Ok(count) = fv.ItemCount(SVGIO_ALLVIEW) else {
+            return false;
+        };
+        for i in 0..count {
+            let Ok(pidl) = fv.Item(i) else {
+                continue;
+            };
+            if pidl.is_null() {
+                continue;
+            }
+            let fs_path = SHGetNameFromIDList(pidl, SIGDN_FILESYSPATH)
+                .ok()
+                .and_then(|p| {
+                    let s = p.to_string().ok();
+                    CoTaskMemFree(Some(p.0 as *const _));
+                    s
+                })
+                .unwrap_or_default();
+            let disp_name = SHGetNameFromIDList(pidl, SIGDN_NORMALDISPLAY)
+                .ok()
+                .and_then(|p| {
+                    let s = p.to_string().ok();
+                    CoTaskMemFree(Some(p.0 as *const _));
+                    s
+                })
+                .unwrap_or_default();
+
+            let matched = (!fs_path.is_empty() && fs_path.to_ascii_lowercase() == target_norm)
+                || (!target_name.is_empty()
+                    && (disp_name.to_ascii_lowercase() == target_name
+                        || Path::new(&fs_path)
+                            .file_name()
+                            .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase() == target_name)));
+            if matched {
+                let items = [pidl as *const windows::Win32::UI::Shell::Common::ITEMIDLIST];
+                let pts = [client_pt];
+                let flags = (SVSI_POSITIONITEM.0
+                    | SVSI_SELECT.0
+                    | SVSI_DESELECTOTHERS.0
+                    | SVSI_ENSUREVISIBLE.0) as u32;
+                let ok = fv
+                    .SelectAndPositionItems(1, items.as_ptr(), Some(pts.as_ptr()), flags)
+                    .is_ok();
+                CoTaskMemFree(Some(pidl as *const _));
+                return ok;
+            }
+            CoTaskMemFree(Some(pidl as *const _));
+        }
+    }
+    false
 }
 
 fn decode_xml_entities(s: &str) -> String {
@@ -2394,12 +2587,23 @@ fn parse_toast_xml(xml: &str) -> Option<CapturedNotification> {
     if texts.is_empty() {
         return None;
     }
-    let app_name = if xml.contains("ScreenSketch") || xml.contains("Snipping") || xml.contains("Ekran") {
+    let low = xml.to_ascii_lowercase();
+    let app_name = if low.contains("screensketch") || low.contains("snipping") || low.contains("ekran") {
         "Snipping Tool".to_owned()
-    } else if xml.contains("WhatsApp") {
+    } else if low.contains("whatsapp") {
         "WhatsApp".to_owned()
-    } else if xml.contains("Discord") {
+    } else if low.contains("discord") {
         "Discord".to_owned()
+    } else if low.contains("telegram") {
+        "Telegram".to_owned()
+    } else if low.contains("chrome") {
+        "Chrome".to_owned()
+    } else if low.contains("spotify") {
+        "Spotify".to_owned()
+    } else if low.contains("steam") {
+        "Steam".to_owned()
+    } else if low.contains("microsoft") || low.contains("windows") || low.contains("security") {
+        "Windows".to_owned()
     } else {
         "Notification".to_owned()
     };

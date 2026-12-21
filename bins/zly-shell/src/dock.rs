@@ -16,10 +16,10 @@ use zly_win32::RunningAppInfo;
 use crate::icons::AsyncIconLoader;
 use crate::storage::UserSettings;
 
-const ICON_GAP: f32 = 10.0;
-const PILL_BOTTOM_MARGIN: f32 = 16.0; // Room for soft 3D floating ambient drop shadow!
+const ICON_GAP: f32 = 8.0;
+const PILL_BOTTOM_MARGIN_FLOATING: f32 = 6.0; // Razor-tight macOS floating air gap (zero wasted space!)
 const TOOLTIP_H: f32 = 24.0;
-const TOOLTIP_GAP: f32 = 12.0;
+const TOOLTIP_GAP: f32 = 10.0;
 
 pub const DOCK_MENU_W_LOGICAL: f32 = 224.0;
 pub const DOCK_MENU_H_LOGICAL: f32 = 178.0;
@@ -43,14 +43,19 @@ pub fn dock_max_boost(settings: &UserSettings) -> f32 {
 /// Computes a STABLE Dock logical window height based on BOTH `dock_capsule_height` and `dock_icon_size`.
 /// All transparent pixels above/beside the visible Dock pill are 100% excluded via kernel `SetWindowRgn`!
 pub fn dock_window_height_log(settings: &UserSettings) -> f32 {
-    let base = (settings.dock_icon_size as f32).clamp(28.0, 68.0);
-    let cap_h = (settings.dock_capsule_height as f32).clamp(50.0, 108.0);
-    let max_possible_boost = (base * 0.96).clamp(28.0, 60.0);
+    let base = (settings.dock_icon_size as f32).clamp(28.0, 64.0);
+    let cap_h = (settings.dock_capsule_height as f32).clamp(42.0, 84.0);
+    let bottom_margin = if settings.dock_full_width {
+        0.0
+    } else {
+        PILL_BOTTOM_MARGIN_FLOATING
+    };
+    let max_possible_boost = (base * 0.96).clamp(24.0, 56.0);
     let max_possible_lift = 20.0f32;
-    let base_bottom_from_bot = PILL_BOTTOM_MARGIN + ((cap_h - base) * 0.5).max(10.0);
+    let base_bottom_from_bot = bottom_margin + ((cap_h - base) * 0.5).max(6.0);
     let max_icon_top_from_bottom =
         (base_bottom_from_bot + base + max_possible_boost + max_possible_lift)
-            .max(PILL_BOTTOM_MARGIN + cap_h + 12.0);
+            .max(bottom_margin + cap_h + 10.0);
     (max_icon_top_from_bottom + TOOLTIP_GAP + TOOLTIP_H + 10.0).ceil()
 }
 
@@ -172,7 +177,7 @@ impl DockMenuState {
 
         let s = scale;
         let mix = settings.dock_glass_mix();
-        let pal = settings.dock_theme.palette();
+        let pal = settings.palette();
 
         scene.scale_factor = scale;
         scene.time_sec = time_sec;
@@ -390,17 +395,19 @@ impl DockState {
         settings: &UserSettings,
         max_mon_w_log: f32,
     ) -> (f32, f32) {
-        let base = (settings.dock_icon_size as f32).clamp(28.0, 68.0);
-        let cap_h = (settings.dock_capsule_height as f32).clamp(50.0, 108.0);
-        // Reserve max wave room up-front so dragging Magnification sliders NEVER resizes or shakes the Dock!
-        let max_possible_boost = (base * 0.96).clamp(28.0, 60.0);
+        let h = dock_window_height_log(settings);
+        if settings.dock_full_width {
+            return (max_mon_w_log.ceil().max(360.0), h);
+        }
+        let base = (settings.dock_icon_size as f32).clamp(28.0, 64.0);
+        let cap_h = (settings.dock_capsule_height as f32).clamp(42.0, 84.0);
+        let max_possible_boost = (base * 0.96).clamp(24.0, 56.0);
         let count = self.items.len().max(1);
         let sep_count = self.items.iter().filter(|i| i.is_separator_before).count();
-        let rest_icons = count as f32 * (base + ICON_GAP) - ICON_GAP + sep_count as f32 * 18.0;
-        let extra_pad = (cap_h * 0.45).clamp(22.0, 48.0);
-        let w = (rest_icons + 64.0 + extra_pad + max_possible_boost * 3.2)
-            .clamp(280.0, (max_mon_w_log - 16.0).max(360.0));
-        let h = dock_window_height_log(settings);
+        let rest_icons = count as f32 * (base + ICON_GAP) - ICON_GAP + sep_count as f32 * 16.0;
+        let extra_pad = (cap_h * 0.42).clamp(20.0, 44.0);
+        let w = (rest_icons + 56.0 + extra_pad + max_possible_boost * 3.0)
+            .clamp(260.0, (max_mon_w_log - 12.0).max(360.0));
         (w.ceil(), h)
     }
 
@@ -564,10 +571,15 @@ impl DockState {
         }
         self.was_hovered = self.hovered;
 
-        let base = (settings.dock_icon_size as f32).clamp(28.0, 68.0);
+        let base = (settings.dock_icon_size as f32).clamp(28.0, 64.0);
         let max_boost = dock_max_boost(settings);
-        let pill_h = (settings.dock_capsule_height as f32).clamp(50.0, 108.0);
-        let pill_y = self.height_log - pill_h - PILL_BOTTOM_MARGIN;
+        let pill_h = (settings.dock_capsule_height as f32).clamp(42.0, 84.0);
+        let bottom_margin = if settings.dock_full_width {
+            0.0
+        } else {
+            PILL_BOTTOM_MARGIN_FLOATING
+        };
+        let pill_y = self.height_log - pill_h - bottom_margin;
         let sep_count = self.items.iter().filter(|i| i.is_separator_before).count();
         let rest_total_w =
             count as f32 * (base + ICON_GAP) - ICON_GAP + sep_count as f32 * 18.0;
@@ -662,7 +674,8 @@ impl DockState {
 
         let s = scale;
         let dock_mix = settings.dock_glass_mix();
-        let pal = settings.dock_theme.palette();
+        // SINGLE unified Theme Palette across the entire OS shell!
+        let pal = settings.palette();
 
         scene.scale_factor = scale;
         scene.time_sec = time_sec;
@@ -694,12 +707,16 @@ impl DockState {
             self.bounce_timers.resize(self.items.len(), 0.0);
         }
 
-        let base = (settings.dock_icon_size as f32).clamp(28.0, 68.0);
+        let base = (settings.dock_icon_size as f32).clamp(28.0, 64.0);
         let mag_factor = (settings.dock_magnification as f32 / 100.0).clamp(0.0, 1.0);
         let max_boost = dock_max_boost(settings);
-        // Independent Dock Capsule Bar height (separate from Icon Size!)
-        let pill_h = (settings.dock_capsule_height as f32).clamp(50.0, 108.0);
-        let pill_y = self.height_log - pill_h - PILL_BOTTOM_MARGIN;
+        let pill_h = (settings.dock_capsule_height as f32).clamp(42.0, 84.0);
+        let bottom_margin = if settings.dock_full_width {
+            0.0
+        } else {
+            PILL_BOTTOM_MARGIN_FLOATING
+        };
+        let pill_y = self.height_log - pill_h - bottom_margin;
 
         let mut total_icons_w = 0.0f32;
         for (i, item) in self.items.iter().enumerate() {
@@ -712,31 +729,63 @@ impl DockState {
                 total_icons_w += ICON_GAP;
             }
         }
-        let pill_pad_x = (pill_h * 0.24).clamp(14.0, 28.0);
-        let max_pill_w = (self.width_log - 44.0).max(220.0); // Leave 22px each side for soft 3D shadow!
-        let pill_w = (total_icons_w + pill_pad_x * 2.0).min(max_pill_w);
-        let pill_x = (self.width_log - pill_w) * 0.5;
+        let (pill_x, pill_w) = if settings.dock_full_width {
+            (0.0, self.width_log)
+        } else {
+            let pill_pad_x = (pill_h * 0.24).clamp(12.0, 24.0);
+            let max_pill_w = (self.width_log - 24.0).max(220.0);
+            let pw = (total_icons_w + pill_pad_x * 2.0).min(max_pill_w);
+            ((self.width_log - pw) * 0.5, pw)
+        };
         self.pill_rect_log = [pill_x, pill_y, pill_w, pill_h];
-        // Authentic organic macOS curved 3D glass capsule radius!
-        let pill_radius = (pill_h * 0.36).clamp(18.0, 34.0);
 
-        // 1. Authentic 3D Sculpted Floating macOS Liquid Glass Capsule (100% solid at 0% Matte!)
-        scene.quads.push(UiQuad::glass_capsule(
-            pill_x * s,
-            pill_y * s,
-            pill_w * s,
-            pill_h * s,
-            pill_radius * s,
-            srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
-            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
-            1.0 * s,
-            if dock_mix > 0.005 { 1.0 } else { 0.0 },
-        ));
+        // 1. Either Edge-to-Edge Full-Width Taskbar OR Sculpted 3D Floating macOS Pill
+        if settings.dock_full_width {
+            scene.quads.push(UiQuad::squircle(
+                0.0,
+                pill_y * s,
+                self.width_log * s,
+                pill_h * s,
+                0.0,
+                srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
+                [0.0; 4],
+                0.0,
+                if dock_mix > 0.005 { 1.0 } else { 0.0 },
+            ));
+            // Crisp 1px top hairline matching Top Menu Bar
+            scene.quads.push(UiQuad::squircle(
+                0.0,
+                pill_y * s,
+                self.width_log * s,
+                1.0 * s,
+                0.0,
+                if dock_mix > 0.12 {
+                    srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], 0.55)
+                } else {
+                    srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
+                },
+                [0.0; 4],
+                0.0,
+                0.0,
+            ));
+        } else {
+            let pill_radius = (pill_h * 0.34).clamp(14.0, 28.0);
+            scene.quads.push(UiQuad::glass_capsule(
+                pill_x * s,
+                pill_y * s,
+                pill_w * s,
+                pill_h * s,
+                pill_radius * s,
+                srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
+                srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
+                1.0 * s,
+                if dock_mix > 0.005 { 1.0 } else { 0.0 },
+            ));
+        }
 
         // 2. Render icons, separators & macOS running dots
         let mut cur_x = pill_x + (pill_w - total_icons_w) * 0.5;
-        // Vertically center resting icons neatly inside custom-sized Dock capsule!
-        let base_bottom_y = pill_y + pill_h - ((pill_h - base) * 0.5).max(10.0);
+        let base_bottom_y = pill_y + pill_h - ((pill_h - base) * 0.5).max(7.0);
         let mut hovered_tip: Option<(usize, f32, f32)> = None;
 
         for (i, item) in self.items.iter().enumerate() {

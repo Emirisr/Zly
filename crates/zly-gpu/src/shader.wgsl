@@ -316,7 +316,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
             if (eff_mix > 0.005) {
                 if (!has_bevel) {
-                    alpha = mix(1.0, 0.46, eff_mix);
+                    // Full-width bars (Top Menu Bar & Full-Width Dock Bar): preserve unmistakable
+                    // unified theme tint while smoothly blending hardware glass translucency!
+                    alpha = mix(1.0, 0.62, eff_mix);
+                    col = col * (1.0 + 0.14 * eff_mix);
                 } else {
                     let rim_env = mix(env_refract, env_reflect * 1.15, 0.56);
                     let refl_contrib = rim_env * fresnel * dome_curve * (0.72 + 0.68 * eff_mix);
@@ -325,14 +328,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                     let spec_light = (spec_top * 0.42 + spec_bot * 0.28 + spec_cursor) * (0.25 + 0.75 * eff_mix);
                     let edge_catch = rim_lip * (0.08 + 0.20 * max(0.0, -n2.y)) * (0.35 + 0.65 * eff_mix);
 
-                    col = col + refl_contrib + spec_color * (spec_light + edge_catch) + vec3<f32>(top_sheen);
+                    // Keep the user's chosen Theme Color visibly present even through crystal Liquid Glass!
+                    col = col * (1.0 + 0.22 * eff_mix) + refl_contrib + spec_color * (spec_light + edge_catch) + vec3<f32>(top_sheen);
                     col *= (1.0 - tir_band * 0.20 * eff_mix);
                     col = max(col - vec3<f32>(bot_depth * 0.35), vec3<f32>(0.0));
 
-                    let min_body_a = select(0.22, 0.12, is_capsule);
-                    let body_alpha = mix(1.0, min_body_a, pow(eff_mix, 0.85));
+                    let min_body_a = select(0.36, 0.28, is_capsule);
+                    let body_alpha = mix(1.0, min_body_a, pow(eff_mix, 0.88));
                     let rim_boost = (fresnel * dome_curve * 0.65 + (spec_light + edge_catch) * 0.70) * eff_mix;
-                    alpha = clamp(body_alpha + rim_boost, body_alpha, 0.92);
+                    alpha = clamp(body_alpha + rim_boost, body_alpha, 0.94);
                 }
             } else if (is_capsule) {
                 // 0% Matte 3D Dock Capsule: 100% SOLID OPAQUE (ZERO transparency bleed!) + subtle machined bevel!
@@ -498,12 +502,75 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let pill2 = abs(sd_box(p - vec2<f32>(0.0, 0.35), vec2<f32>(0.66, 0.23), 0.23)) - stroke * 0.48;
         let knob2 = length(p - vec2<f32>(0.34, 0.35)) - 0.16;
         d = min(min(pill1, knob1), min(pill2, knob2));
-    } else {
+    } else if (kind == 21) {
         // Kind 21: Window Switcher Overlapping Rounded Squares
         let front = abs(sd_box(p - vec2<f32>(-0.16, 0.16), vec2<f32>(0.44, 0.36), 0.12)) - stroke * 0.50;
         let back_top = sd_segment(p, vec2<f32>(-0.14, -0.46), vec2<f32>(0.56, -0.46)) - stroke * 0.50;
         let back_right = sd_segment(p, vec2<f32>(0.56, -0.46), vec2<f32>(0.56, 0.14)) - stroke * 0.50;
         d = min(front, min(back_top, back_right));
+    } else if (kind == 24) {
+        // Kind 24: Precision Audio Volume Mixer (3 vertical fader bars with crisp knobs)
+        let b1 = sd_segment(p, vec2<f32>(-0.46, -0.58), vec2<f32>(-0.46, 0.58)) - stroke * 0.44;
+        let k1 = sd_box(p - vec2<f32>(-0.46, -0.18), vec2<f32>(0.13, 0.09), 0.04);
+        let b2 = sd_segment(p, vec2<f32>(0.0, -0.58), vec2<f32>(0.0, 0.58)) - stroke * 0.44;
+        let k2 = sd_box(p - vec2<f32>(0.0, 0.22), vec2<f32>(0.13, 0.09), 0.04);
+        let b3 = sd_segment(p, vec2<f32>(0.46, -0.58), vec2<f32>(0.46, 0.58)) - stroke * 0.44;
+        let k3 = sd_box(p - vec2<f32>(0.46, -0.06), vec2<f32>(0.13, 0.09), 0.04);
+        d = min(min(b1, k1), min(min(b2, k2), min(b3, k3)));
+    } else if (kind == 25) {
+        // Kind 25: System Health Activity Pulse (crisp minimal EKG line)
+        let s1 = sd_segment(p, vec2<f32>(-0.72, 0.04), vec2<f32>(-0.34, 0.04)) - stroke * 0.56;
+        let s2 = sd_segment(p, vec2<f32>(-0.34, 0.04), vec2<f32>(-0.14, -0.52)) - stroke * 0.56;
+        let s3 = sd_segment(p, vec2<f32>(-0.14, -0.52), vec2<f32>(0.16, 0.52)) - stroke * 0.56;
+        let s4 = sd_segment(p, vec2<f32>(0.16, 0.52), vec2<f32>(0.36, 0.04)) - stroke * 0.56;
+        let s5 = sd_segment(p, vec2<f32>(0.36, 0.04), vec2<f32>(0.72, 0.04)) - stroke * 0.56;
+        d = min(min(s1, s2), min(min(s3, s4), s5));
+    } else if (kind == 26) {
+        // Kind 26: Power Symbol (open ring + top vertical stem)
+        let stem = sd_segment(p, vec2<f32>(0.0, -0.66), vec2<f32>(0.0, -0.04)) - stroke * 0.58;
+        let ring = abs(length(p - vec2<f32>(0.0, 0.06)) - 0.54) - stroke * 0.56;
+        let gap = sd_box(p - vec2<f32>(0.0, -0.50), vec2<f32>(0.22, 0.24), 0.0);
+        d = min(stem, max(ring, -gap));
+    } else if (kind == 27) {
+        // Kind 27: Bluetooth Vector Mark
+        let v = sd_segment(p, vec2<f32>(0.0, -0.64), vec2<f32>(0.0, 0.64)) - stroke * 0.52;
+        let u1 = sd_segment(p, vec2<f32>(0.0, -0.64), vec2<f32>(0.42, -0.26)) - stroke * 0.52;
+        let u2 = sd_segment(p, vec2<f32>(0.42, -0.26), vec2<f32>(-0.38, 0.34)) - stroke * 0.52;
+        let l1 = sd_segment(p, vec2<f32>(0.0, 0.64), vec2<f32>(0.42, 0.26)) - stroke * 0.52;
+        let l2 = sd_segment(p, vec2<f32>(0.42, 0.26), vec2<f32>(-0.38, -0.34)) - stroke * 0.52;
+        d = min(v, min(min(u1, u2), min(l1, l2)));
+    } else if (kind == 28) {
+        // Kind 28: Media Play/Pause (clean triangle + twin bars)
+        let t1 = sd_segment(p, vec2<f32>(-0.56, -0.44), vec2<f32>(-0.56, 0.44)) - stroke * 0.54;
+        let t2 = sd_segment(p, vec2<f32>(-0.56, -0.44), vec2<f32>(0.04, 0.0)) - stroke * 0.54;
+        let t3 = sd_segment(p, vec2<f32>(-0.56, 0.44), vec2<f32>(0.04, 0.0)) - stroke * 0.54;
+        let p1 = sd_segment(p, vec2<f32>(0.32, -0.42), vec2<f32>(0.32, 0.42)) - stroke * 0.54;
+        let p2 = sd_segment(p, vec2<f32>(0.58, -0.42), vec2<f32>(0.58, 0.42)) - stroke * 0.54;
+        d = min(min(t1, min(t2, t3)), min(p1, p2));
+    } else if (kind == 29) {
+        // Kind 29: Media Previous (`|<`)
+        let bar = sd_segment(p, vec2<f32>(-0.46, -0.42), vec2<f32>(-0.46, 0.42)) - stroke * 0.56;
+        let a1 = sd_segment(p, vec2<f32>(0.42, -0.40), vec2<f32>(-0.18, 0.0)) - stroke * 0.56;
+        let a2 = sd_segment(p, vec2<f32>(-0.18, 0.0), vec2<f32>(0.42, 0.40)) - stroke * 0.56;
+        d = min(bar, min(a1, a2));
+    } else if (kind == 30) {
+        // Kind 30: Media Next (`>|`)
+        let bar = sd_segment(p, vec2<f32>(0.46, -0.42), vec2<f32>(0.46, 0.42)) - stroke * 0.56;
+        let a1 = sd_segment(p, vec2<f32>(-0.42, -0.40), vec2<f32>(0.18, 0.0)) - stroke * 0.56;
+        let a2 = sd_segment(p, vec2<f32>(0.18, 0.0), vec2<f32>(-0.42, 0.40)) - stroke * 0.56;
+        d = min(bar, min(a1, a2));
+    } else if (kind == 31) {
+        // Kind 31: Lock Padlock
+        let body = abs(sd_box(p - vec2<f32>(0.0, 0.24), vec2<f32>(0.46, 0.34), 0.12)) - stroke * 0.50;
+        let shackle = max(abs(length(p - vec2<f32>(0.0, -0.14)) - 0.28) - stroke * 0.50, p.y + 0.10);
+        d = min(body, shackle);
+    } else {
+        // Kind 32: Caffeine / Keep-Awake Spark
+        let cup = abs(sd_box(p - vec2<f32>(-0.08, 0.16), vec2<f32>(0.42, 0.38), 0.12)) - stroke * 0.50;
+        let ear = abs(length(p - vec2<f32>(0.44, 0.16)) - 0.18) - stroke * 0.46;
+        let st1 = sd_segment(p, vec2<f32>(-0.22, -0.36), vec2<f32>(-0.22, -0.60)) - stroke * 0.46;
+        let st2 = sd_segment(p, vec2<f32>(0.08, -0.36), vec2<f32>(0.08, -0.60)) - stroke * 0.46;
+        d = min(min(cup, ear), min(st1, st2));
     }
 
     // Exact 1px analytical antialiasing (eliminates the old 2.4px blurry fringe!)

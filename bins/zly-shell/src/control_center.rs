@@ -25,8 +25,8 @@ pub enum ControlCenterAction {
     SetDockLiquidSlider,
     SetDockSizeSlider,
     SetUnifiedTheme(SurfaceTheme),
-    ToggleDock,
-    ToggleHideTaskbar,
+    ToggleFullWidthDock,
+    ToggleCaffeine,
     ToggleExternalBorders,
     OpenSettings,
 }
@@ -285,13 +285,14 @@ impl ControlCenterState {
             .right(),
         );
 
-        let swatch_gap = 8.0f32;
-        let swatch_w = (card_w - 24.0 - swatch_gap * 5.0) / 6.0;
+        let swatch_gap = 6.0f32;
+        let swatch_w = (card_w - 24.0 - swatch_gap * 7.0) / 8.0;
         let sy = y + 29.0;
         for (i, theme) in SurfaceTheme::ALL.into_iter().enumerate() {
             let sx = pad + 12.0 + i as f32 * (swatch_w + swatch_gap);
             let active = settings.surface_theme == theme;
-            let rgb = theme.surface_rgb();
+            let tpal = theme.palette();
+            let rgb = tpal.elevated;
             let hit = CcHit {
                 x: sx,
                 y: sy,
@@ -305,39 +306,43 @@ impl ControlCenterState {
                 sy * s,
                 swatch_w * s,
                 23.0 * s,
-                6.0 * s,
+                5.0 * s,
                 srgb_rgba(rgb[0], rgb[1], rgb[2], 1.0),
                 if active {
-                    srgb_rgba(0x71, 0x71, 0x7A, 1.0)
+                    srgb_rgba(tpal.accent[0], tpal.accent[1], tpal.accent[2], 1.0)
                 } else if hov {
                     srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], 1.0)
                 } else {
                     srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
                 },
-                if active { 1.4 * s } else { 1.0 * s },
+                if active { 1.8 * s } else { 1.0 * s },
                 0.0,
             ));
             self.hits.push(hit);
         }
         y += 70.0;
 
-        // 6. 2x2 Quick Shell Tiles (unified calm button family!)
+        // 6. 2x2 Quick Shell Tiles (unified calm button family, 6px sculpted rounded rects!)
         let tile_gap = 8.0f32;
         let tile_w = (card_w - tile_gap) * 0.5;
         let tile_h = 34.0f32;
         let tiles = [
-            ("Floating Dock", settings.show_dock, ControlCenterAction::ToggleDock),
             (
-                "Hide Taskbar",
-                settings.hide_native_taskbar,
-                ControlCenterAction::ToggleHideTaskbar,
+                if settings.dock_full_width { "Full-Width Dock" } else { "Floating Dock" },
+                settings.dock_full_width,
+                ControlCenterAction::ToggleFullWidthDock,
             ),
             (
-                "App Borders",
+                "Keep Awake",
+                settings.caffeine_enabled,
+                ControlCenterAction::ToggleCaffeine,
+            ),
+            (
+                "Theme App Frames",
                 settings.style_external_windows,
                 ControlCenterAction::ToggleExternalBorders,
             ),
-            ("All Settings", false, ControlCenterAction::OpenSettings),
+            ("Zly Settings", false, ControlCenterAction::OpenSettings),
         ];
 
         for (i, (label, on, action)) in tiles.into_iter().enumerate() {

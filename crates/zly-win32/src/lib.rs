@@ -11,7 +11,12 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+pub mod extras;
 pub mod shell;
+pub use extras::{
+    AudioAppSession, AudioOutputDevice, BluetoothDeviceInfo, NetworkSnapshot, SystemHealthMetrics,
+    SystemHealthSampler, WifiNetworkInfo, Win32Extras,
+};
 pub use shell::{
     CapturedNotification, DesktopHitTarget, DesktopRightClickHook, GlobalHotkeyHandle,
     MonitorMetrics, RunningAppInfo, SystemStatus, Win32Shell, WindowSnapMode,

@@ -10,13 +10,18 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio_popover;
 mod backdrop;
 mod context_menu;
 mod control_center;
 mod dock;
+mod health_popover;
 mod icons;
+mod network_popover;
 mod notifications;
+mod power_menu;
 mod preview;
+mod settings_window;
 mod storage;
 mod switcher;
 mod topbar;
@@ -50,9 +55,13 @@ use zly_index::{
 use zly_pal::FsIndexBackend;
 use zly_win32::{
     CapturedNotification, DesktopRightClickHook, GlobalHotkeyHandle, MonitorMetrics,
-    SafeRecoveryGuard, Win32Platform, Win32Shell, WpnNotificationWatcher,
+    SafeRecoveryGuard, SystemHealthSampler, Win32Extras, Win32Platform, Win32Shell,
+    WpnNotificationWatcher,
 };
 
+use crate::audio_popover::{
+    AUDIO_H_LOGICAL, AUDIO_W_LOGICAL, AudioAction, AudioDragTarget, AudioPopoverState,
+};
 use crate::backdrop::LiveBackdropWorker;
 use crate::context_menu::{
     CTX_MENU_H_LOGICAL, CTX_MENU_W_LOGICAL, DesktopContextMenuState, DesktopMenuAction,
@@ -64,9 +73,22 @@ use crate::dock::{
     DOCK_MENU_H_LOGICAL, DOCK_MENU_W_LOGICAL, DockItemKind, DockMenuAction, DockMenuState,
     DockState, dock_window_height_log,
 };
-use crate::notifications::{NOTIF_H_LOGICAL, NOTIF_W_LOGICAL, NotificationState};
+use crate::health_popover::{
+    HEALTH_H_LOGICAL, HEALTH_W_LOGICAL, HealthAction, HealthPopoverState,
+};
 use crate::icons::AsyncIconLoader;
+use crate::network_popover::{
+    NET_H_LOGICAL, NET_W_LOGICAL, NetworkAction, NetworkPopoverState,
+};
+use crate::notifications::{NOTIF_H_LOGICAL, NOTIF_W_LOGICAL, NotificationState};
+use crate::power_menu::{
+    POWER_MENU_H_LOGICAL, POWER_MENU_W_LOGICAL, PowerMenuAction, PowerMenuState,
+};
 use crate::preview::{QuickLookInfo, format_bytes, inspect_path, prettify_location};
+use crate::settings_window::{
+    SETTINGS_H_LOGICAL, SETTINGS_W_LOGICAL, SettingsSection, SettingsSliderKind,
+    SettingsWinAction, SettingsWindowState,
+};
 use crate::storage::{
     GlassMode, PlaceKind, SavedPlace, SurfaceTheme, UserSettings, default_places, load_places,
     load_settings, save_places, save_settings,
@@ -1442,53 +1464,7 @@ impl AppState {
             ));
         }
 
-        // Bottom Sidebar: Calm Matte Settings Button
-        let set_y_log = self.win_h - 44.0;
-        let set_rect = RectF {
-            x: 10.0,
-            y: set_y_log,
-            w: SIDEBAR_W - 20.0,
-            h: 32.0,
-        };
-        let set_active = self.mode == ViewMode::Settings;
-        let set_hover = set_rect.contains(self.cursor_px[0], self.cursor_px[1]);
-        let set_t = self.hover_t(11, set_hover);
-        if !set_active && set_t > 0.01 {
-            scene.quads.push(UiQuad::squircle(
-                ox + 10.0 * s,
-                oy + set_y_log * s,
-                sidebar_w - 20.0 * s,
-                32.0 * s,
-                8.0 * s,
-                srgb_rgba(0x14, 0x14, 0x18, set_t),
-                [0.0; 4],
-                0.0,
-                0.0,
-            ));
-        }
-        scene.quads.push(UiQuad::glyph(
-            ox + 20.0 * s,
-            oy + (set_y_log + 8.5) * s,
-            15.0 * s,
-            11,
-            if set_active {
-                srgb_rgba(0xF4, 0xF4, 0xF5, 1.0)
-            } else {
-                srgb_rgba(0x84, 0x84, 0x8E, 1.0)
-            },
-        ));
-        scene.texts.push(UiTextRun::single_line(
-            "Settings".to_owned(),
-            ox + 42.0 * s,
-            oy + (set_y_log + 7.5) * s,
-            sidebar_w - 54.0 * s,
-            13.0 * s,
-            17.0 * s,
-            if set_active { TEXT_PRIMARY } else { TEXT_SECONDARY },
-        ));
-        self.hit_boxes.push((set_rect, HitAction::OpenSettings));
-
-        // 3. Top Header Bar (themed hairline)
+        // 3. Top Header Bar (themed hairline) — Spotlight is 100% pure Search & Files (Settings lives in its own dedicated window!)
         scene.quads.push(UiQuad::squircle(
             center_x + 1.0 * s,
             oy + header_h,
@@ -3242,6 +3218,34 @@ struct ZlyApp {
     notif: Option<WindowSurface>,
     notif_state: NotificationState,
     notif_dirty: bool,
+    settings_win: Option<WindowSurface>,
+    settings_win_state: SettingsWindowState,
+    settings_win_scale: Spring,
+    settings_win_opacity: Spring,
+    settings_win_dirty: bool,
+    net_pop: Option<WindowSurface>,
+    net_pop_state: NetworkPopoverState,
+    net_pop_scale: Spring,
+    net_pop_opacity: Spring,
+    net_pop_dirty: bool,
+    audio_pop: Option<WindowSurface>,
+    audio_pop_state: AudioPopoverState,
+    audio_pop_scale: Spring,
+    audio_pop_opacity: Spring,
+    audio_pop_dirty: bool,
+    health_pop: Option<WindowSurface>,
+    health_pop_state: HealthPopoverState,
+    health_pop_scale: Spring,
+    health_pop_opacity: Spring,
+    health_pop_dirty: bool,
+    power_menu: Option<WindowSurface>,
+    power_menu_state: PowerMenuState,
+    power_menu_scale: Spring,
+    power_menu_opacity: Spring,
+    power_menu_dirty: bool,
+    health_sampler: SystemHealthSampler,
+    last_health_poll: Instant,
+    last_desktop_rclick_phys: [i32; 2],
     wpn_watcher: WpnNotificationWatcher,
     last_notif_poll: Instant,
     last_toast_hide_poll: Instant,
@@ -3249,10 +3253,6 @@ struct ZlyApp {
     last_indexed_count: usize,
     last_fg_hwnd: isize,
     last_external_fg_hwnd: isize,
-    /// Cached kernel `SetWindowRgn` applied to the Dock HWND:
-    /// - `None` = not initialized yet
-    /// - `Some(None)` = full compact window (while hovered / animating magnified icons & tooltip)
-    /// - `Some(Some([l,t,r,b]))` = tight visible Dock pill (or `[0,0,0,0]` during external drag!)
     dock_hit_region: Option<Option<[i32; 4]>>,
     external_drag_lock: bool,
     last_shell_poll: Instant,
@@ -3260,6 +3260,7 @@ struct ZlyApp {
     last_dock_frame: Instant,
     game_yield_active: bool,
     start_with_spotlight_open: bool,
+    start_with_settings_open: bool,
 }
 
 impl ZlyApp {
@@ -3268,7 +3269,7 @@ impl ZlyApp {
     }
 
     fn all_zly_hwnds(&self) -> Vec<isize> {
-        let mut out = Vec::with_capacity(10);
+        let mut out = Vec::with_capacity(16);
         for opt in [
             &self.spotlight,
             &self.topbar,
@@ -3280,6 +3281,11 @@ impl ZlyApp {
             &self.win_chrome,
             &self.genie_overlay,
             &self.notif,
+            &self.settings_win,
+            &self.net_pop,
+            &self.audio_pop,
+            &self.health_pop,
+            &self.power_menu,
         ] {
             if let Some(w) = opt {
                 out.push(w.hwnd_raw);
@@ -3298,13 +3304,246 @@ impl ZlyApp {
         self.desktop_menu_dirty = true;
         self.win_chrome_dirty = true;
         self.notif_dirty = true;
+        self.settings_win_dirty = true;
+        self.net_pop_dirty = true;
+        self.audio_pop_dirty = true;
+        self.health_pop_dirty = true;
+        self.power_menu_dirty = true;
+        for opt in [
+            &self.spotlight,
+            &self.topbar,
+            &self.dock,
+            &self.dock_menu,
+            &self.cc,
+            &self.switcher,
+            &self.desktop_menu,
+            &self.notif,
+            &self.settings_win,
+            &self.net_pop,
+            &self.audio_pop,
+            &self.health_pop,
+            &self.power_menu,
+        ] {
+            if let Some(w) = opt
+                && w.visible
+            {
+                w.window.request_redraw();
+            }
+        }
+    }
+
+    /// Applies ONE universal Theme Color instantaneously across EVERY Zly window, Top Bar, Dock,
+    /// Popovers, Notifications, Context Menus, AND external captioned Windows apps!
+    fn apply_unified_theme(&mut self, theme: SurfaceTheme) {
+        self.state.settings.surface_theme = theme;
+        self.state.settings.dock_theme = theme;
+        save_settings(&self.state.settings);
+        if self.state.settings.style_external_windows {
+            let hwnds = self.all_zly_hwnds();
+            let pal = self.state.settings.palette();
+            Win32Shell::apply_macos_dwm_style_to_apps(&hwnds, pal.surface, pal.border);
+        }
+        self.mark_all_dirty();
+    }
+
+    fn close_all_top_popovers(&mut self) {
+        if let Some(w) = &mut self.cc {
+            w.set_shown(false);
+        }
+        self.cc_state.dragging_slider = None;
+        if let Some(w) = &mut self.net_pop {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.audio_pop {
+            w.set_shown(false);
+        }
+        self.audio_pop_state.dragging = None;
+        if let Some(w) = &mut self.health_pop {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.power_menu {
+            w.set_shown(false);
+        }
+        if self.notif_state.drawer_open {
+            self.notif_state.close_drawer();
+            if let Some(nw) = &mut self.notif
+                && !self.notif_state.should_be_visible()
+            {
+                nw.set_shown(false);
+            }
+        }
+    }
+
+    fn show_settings_window(&mut self) {
+        self.close_all_top_popovers();
+        self.settings_win_scale.snap_to(0.95);
+        self.settings_win_scale.set_target(1.0);
+        self.settings_win_opacity.snap_to(0.0);
+        self.settings_win_opacity.set_target(1.0);
+        self.settings_win_dirty = true;
+        if let Some(sw) = &mut self.settings_win {
+            sw.set_shown(true);
+            sw.window.focus_window();
+            sw.window.request_redraw();
+        }
+        self.sync_backdrop_exclude_rects();
+    }
+
+    fn toggle_settings_window(&mut self) {
+        let vis = self.settings_win.as_ref().is_some_and(|w| w.visible);
+        if vis {
+            if let Some(sw) = &mut self.settings_win {
+                sw.set_shown(false);
+            }
+            self.settings_win_state.dragging_slider = None;
+            self.settings_win_state.dragging_window_offset = None;
+            self.sync_backdrop_exclude_rects();
+        } else {
+            self.show_settings_window();
+        }
+    }
+
+    fn toggle_network_popover(&mut self) {
+        let was_open = self.net_pop.as_ref().is_some_and(|w| w.visible);
+        self.close_all_top_popovers();
+        if !was_open {
+            self.net_pop_state.refresh();
+            self.net_pop_scale.snap_to(0.95);
+            self.net_pop_scale.set_target(1.0);
+            self.net_pop_opacity.snap_to(0.0);
+            self.net_pop_opacity.set_target(1.0);
+            self.net_pop_dirty = true;
+            if let Some(np) = &mut self.net_pop {
+                np.set_shown(true);
+                np.window.focus_window();
+                np.window.request_redraw();
+            }
+        }
+        self.sync_backdrop_exclude_rects();
+    }
+
+    fn toggle_audio_popover(&mut self) {
+        let was_open = self.audio_pop.as_ref().is_some_and(|w| w.visible);
+        self.close_all_top_popovers();
+        if !was_open {
+            self.audio_pop_state.refresh();
+            self.audio_pop_scale.snap_to(0.95);
+            self.audio_pop_scale.set_target(1.0);
+            self.audio_pop_opacity.snap_to(0.0);
+            self.audio_pop_opacity.set_target(1.0);
+            self.audio_pop_dirty = true;
+            if let Some(ap) = &mut self.audio_pop {
+                ap.set_shown(true);
+                ap.window.focus_window();
+                ap.window.request_redraw();
+            }
+        }
+        self.sync_backdrop_exclude_rects();
+    }
+
+    fn toggle_health_popover(&mut self) {
+        let was_open = self.health_pop.as_ref().is_some_and(|w| w.visible);
+        self.close_all_top_popovers();
+        if !was_open {
+            let m = self.health_sampler.sample();
+            self.health_pop_state.metrics = m;
+            self.topbar_state.health = m;
+            self.health_pop_scale.snap_to(0.95);
+            self.health_pop_scale.set_target(1.0);
+            self.health_pop_opacity.snap_to(0.0);
+            self.health_pop_opacity.set_target(1.0);
+            self.health_pop_dirty = true;
+            if let Some(hp) = &mut self.health_pop {
+                hp.set_shown(true);
+                hp.window.focus_window();
+                hp.window.request_redraw();
+            }
+        }
+        self.sync_backdrop_exclude_rects();
+    }
+
+    /// Applies any slider drag inside Standalone Zly Settings cleanly in real time.
+    fn apply_settings_slider(&mut self, kind: SettingsSliderKind, frac: f32) {
+        let f = frac.clamp(0.0, 1.0);
+        match kind {
+            SettingsSliderKind::GlobalLiquid => {
+                self.state.settings.liquid_percent = (f * 100.0).round() as u8;
+                self.state.sync_backdrop_worker();
+            }
+            SettingsSliderKind::DockLiquid => {
+                self.state.settings.dock_liquid_percent = (f * 100.0).round() as u8;
+                self.state.sync_backdrop_worker();
+            }
+            SettingsSliderKind::PopoverGlass => {
+                self.state.settings.popover_glass_percent = (f * 100.0).round() as u8;
+                self.state.sync_backdrop_worker();
+            }
+            SettingsSliderKind::TopBarGlass => {
+                self.state.settings.topbar_glass_percent = (f * 100.0).round() as u8;
+                self.state.sync_backdrop_worker();
+            }
+            SettingsSliderKind::DockCapsuleHeight => {
+                self.state.settings.dock_capsule_height = (42.0 + f * 42.0).round() as u8;
+                self.sync_dock_window_bounds();
+                self.sync_desktop_work_area();
+                self.dock_hit_region = None;
+            }
+            SettingsSliderKind::DockIconSize => {
+                self.state.settings.dock_icon_size = (28.0 + f * 36.0).round() as u8;
+                self.sync_dock_window_bounds();
+                self.dock_hit_region = None;
+            }
+            SettingsSliderKind::DockMagStrength => {
+                self.state.settings.dock_magnification = (f * 100.0).round() as u8;
+                self.dock_state.trigger_settings_preview();
+            }
+            SettingsSliderKind::DockMagSpread => {
+                self.state.settings.dock_mag_spread = (10.0 + f * 90.0).round() as u8;
+                self.dock_state.trigger_settings_preview();
+            }
+            SettingsSliderKind::DockMagLift => {
+                self.state.settings.dock_mag_lift = (f * 20.0).round() as u8;
+                self.dock_state.trigger_settings_preview();
+            }
+        }
+        save_settings(&self.state.settings);
+        self.mark_all_dirty();
+    }
+
+    fn toggle_power_menu(&mut self, anchor_x_log: f32) {
+        let was_open = self.power_menu.as_ref().is_some_and(|w| w.visible);
+        self.close_all_top_popovers();
+        if !was_open {
+            let metrics = Win32Shell::primary_monitor_metrics();
+            if let Some(pm) = &mut self.power_menu {
+                let sf = pm.window.scale_factor() as f32;
+                let tb_h = (TOPBAR_H_LOGICAL * sf).round() as i32;
+                let pad_x = (16.0 * sf).round() as i32;
+                let pad_y = (12.0 * sf).round() as i32;
+                let pw = pm.size_phys[0] as i32;
+                let px = (metrics.mon_x + (anchor_x_log * sf).round() as i32 - pad_x)
+                    .clamp(metrics.mon_x - pad_x + 4, metrics.mon_x + metrics.mon_w as i32 - pw + pad_x - 4);
+                let py = metrics.mon_y + tb_h - pad_y + (4.0 * sf).round() as i32;
+                pm.window.set_outer_position(PhysicalPosition::new(px, py));
+                pm.pos_phys = [px, py];
+                self.power_menu_scale.snap_to(0.95);
+                self.power_menu_scale.set_target(1.0);
+                self.power_menu_opacity.snap_to(0.0);
+                self.power_menu_opacity.set_target(1.0);
+                self.power_menu_dirty = true;
+                pm.set_shown(true);
+                pm.window.focus_window();
+                pm.window.request_redraw();
+            }
+        }
+        self.sync_backdrop_exclude_rects();
     }
 
     /// Publishes all visible Zly window rectangles to `LiveBackdropWorker` so it cleanly
     /// inpaints them from surrounding live screen + wallpaper (ZERO mirror feedback AND
     /// ZERO `WDA_EXCLUDEFROMCAPTURE`, keeping Zly 100% visible in screenshots & recordings!).
     fn sync_backdrop_exclude_rects(&self) {
-        let mut rects = Vec::with_capacity(8);
+        let mut rects = Vec::with_capacity(14);
         for opt in [
             &self.spotlight,
             &self.topbar,
@@ -3314,6 +3553,11 @@ impl ZlyApp {
             &self.switcher,
             &self.desktop_menu,
             &self.win_chrome,
+            &self.settings_win,
+            &self.net_pop,
+            &self.audio_pop,
+            &self.health_pop,
+            &self.power_menu,
         ] {
             if let Some(w) = opt
                 && w.visible
@@ -3411,6 +3655,7 @@ impl ZlyApp {
     /// Opens Zly's Context-Aware Liquid Glass Desktop Right-Click Menu right at `(px, py)`!
     /// Automatically detects Empty Desktop vs Recycle Bin vs File/Folder via pure Ring-3 UIA!
     fn open_desktop_context_menu(&mut self, px: i32, py: i32) {
+        self.last_desktop_rclick_phys = [px, py];
         let target = Win32Shell::inspect_desktop_item_at(px, py);
         self.desktop_menu_state.set_target(target);
 
@@ -3519,12 +3764,18 @@ impl ZlyApp {
                     };
                     let target = desktop_dir.join(&name);
                     if !target.exists() {
-                        let _ = fs::create_dir(&target);
+                        if fs::create_dir(&target).is_ok() {
+                            Win32Shell::notify_and_position_desktop_item(
+                                &target,
+                                true,
+                                self.last_desktop_rclick_phys[0],
+                                self.last_desktop_rclick_phys[1],
+                            );
+                        }
                         break;
                     }
                     idx += 1;
                 }
-                Win32Shell::refresh_desktop();
             }
             DesktopMenuAction::NewTextFile => {
                 let mut idx = 0usize;
@@ -3536,12 +3787,18 @@ impl ZlyApp {
                     };
                     let target = desktop_dir.join(&name);
                     if !target.exists() {
-                        let _ = fs::write(&target, "");
+                        if fs::write(&target, "").is_ok() {
+                            Win32Shell::notify_and_position_desktop_item(
+                                &target,
+                                false,
+                                self.last_desktop_rclick_phys[0],
+                                self.last_desktop_rclick_phys[1],
+                            );
+                        }
                         break;
                     }
                     idx += 1;
                 }
-                Win32Shell::refresh_desktop();
             }
             DesktopMenuAction::OpenSpotlight => self.show_spotlight(false),
             DesktopMenuAction::OpenTerminal => {
@@ -3576,7 +3833,7 @@ impl ZlyApp {
                 self.state.sync_backdrop_worker();
                 self.mark_all_dirty();
             }
-            DesktopMenuAction::OpenZlySettings => self.show_spotlight(true),
+            DesktopMenuAction::OpenZlySettings => self.show_settings_window(),
             DesktopMenuAction::OpenPersonalize => {
                 let _ = self
                     .state
@@ -3729,21 +3986,9 @@ impl ZlyApp {
     }
 
     fn toggle_control_center(&mut self) {
-        if self.notif_state.drawer_open {
-            self.notif_state.close_drawer();
-            if let Some(nw) = &mut self.notif
-                && !self.notif_state.should_be_visible()
-            {
-                nw.set_shown(false);
-            }
-        }
         let was_open = self.cc.as_ref().is_some_and(|w| w.visible);
-        if was_open {
-            if let Some(cc) = &mut self.cc {
-                cc.set_shown(false);
-            }
-            self.cc_state.dragging_slider = None;
-        } else {
+        self.close_all_top_popovers();
+        if !was_open {
             let (vol, muted) = Win32Shell::get_master_volume();
             self.cc_state.volume = vol;
             self.cc_state.muted = muted;
@@ -3758,6 +4003,7 @@ impl ZlyApp {
                 cc.window.request_redraw();
             }
         }
+        self.sync_backdrop_exclude_rects();
     }
 
     fn toggle_switcher(&mut self) {
@@ -3817,6 +4063,22 @@ impl ZlyApp {
         if let Some(w) = &mut self.notif {
             w.set_shown(false);
         }
+        if let Some(w) = &mut self.settings_win {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.net_pop {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.audio_pop {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.health_pop {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.power_menu {
+            w.set_shown(false);
+        }
+        Win32Extras::set_caffeine(false);
         let hwnds = self.all_zly_hwnds();
         Win32Shell::reset_macos_dwm_style_on_apps(&hwnds);
         Win32Shell::scrub_all_shell_popup_dwm_borders();
@@ -3895,12 +4157,20 @@ impl ZlyApp {
             && self.state.settings.reserve_dock_work_area
             && self.state.settings.show_dock
         {
-                ((self.state.settings.dock_capsule_height as f32 + 22.0) * sf)
-                    .round()
-                    .max(40.0) as u32
+            // Razor-tight work-area reservation (ZERO ugly bottom gap!):
+            // - Full-Width Bar: exact bar height (`+0px`!) so maximized windows sit 100% flush!
+            // - Floating Pill: bar height + tight 6px bottom margin + 2px breathing room!
+            let extra_log = if self.state.settings.dock_full_width {
+                0.0
             } else {
-                0
+                8.0
             };
+            ((self.state.settings.dock_capsule_height as f32 + extra_log) * sf)
+                .round()
+                .max(36.0) as u32
+        } else {
+            0
+        };
 
         if want_reserve == self.bottom_appbar_reserve {
             return;
@@ -4413,6 +4683,131 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         Win32Shell::configure_shell_overlay_window(notif_hwnd, false);
         let notif_bundle = create_window_surface(&core, 9, notif_win, notif_hwnd, [nx, ny]);
 
+        // 4h. Standalone Dedicated Zly Settings Window (slot 10 — completely separate from Spotlight!)
+        let swin_w_phys = (SETTINGS_W_LOGICAL * sf).round() as u32;
+        let swin_h_phys = (SETTINGS_H_LOGICAL * sf).round() as u32;
+        let swin_x = metrics.mon_x + ((metrics.mon_w as i32 - swin_w_phys as i32) / 2);
+        let swin_y = metrics.mon_y + ((metrics.mon_h as i32 - swin_h_phys as i32) / 2);
+        let swin_win = Arc::new(
+            event_loop
+                .create_window(
+                    Window::default_attributes()
+                        .with_title("Zly Settings")
+                        .with_inner_size(PhysicalSize::new(swin_w_phys, swin_h_phys))
+                        .with_decorations(false)
+                        .with_transparent(true)
+                        .with_visible(false)
+                        .with_resizable(false)
+                        .with_skip_taskbar(true)
+                        .with_no_redirection_bitmap(true),
+                )
+                .expect("create settings window"),
+        );
+        swin_win.set_outer_position(PhysicalPosition::new(swin_x, swin_y));
+        let swin_hwnd = extract_hwnd(&swin_win);
+        Win32Shell::configure_shell_overlay_window(swin_hwnd, false);
+        let swin_bundle = create_window_surface(&core, 10, swin_win, swin_hwnd, [swin_x, swin_y]);
+
+        // 4i. Dedicated Wi-Fi & Bluetooth Popover (slot 11)
+        let np_w_phys = (NET_W_LOGICAL * sf).round() as u32;
+        let np_h_phys = (NET_H_LOGICAL * sf).round() as u32;
+        let np_x = (metrics.mon_x + metrics.mon_w as i32 - np_w_phys as i32 - (120.0 * sf).round() as i32)
+            .max(metrics.mon_x + 8);
+        let np_y = metrics.mon_y + tb_h_phys as i32 + (6.0 * sf).round() as i32;
+        let np_win = Arc::new(
+            event_loop
+                .create_window(
+                    Window::default_attributes()
+                        .with_title("Zly Network")
+                        .with_inner_size(PhysicalSize::new(np_w_phys, np_h_phys))
+                        .with_decorations(false)
+                        .with_transparent(true)
+                        .with_visible(false)
+                        .with_resizable(false)
+                        .with_skip_taskbar(true)
+                        .with_no_redirection_bitmap(true),
+                )
+                .expect("create network popover"),
+        );
+        np_win.set_outer_position(PhysicalPosition::new(np_x, np_y));
+        let np_hwnd = extract_hwnd(&np_win);
+        Win32Shell::configure_shell_overlay_window(np_hwnd, false);
+        let np_bundle = create_window_surface(&core, 11, np_win, np_hwnd, [np_x, np_y]);
+
+        // 4j. Dedicated Audio Volume & Per-App Mixer Popover (slot 12)
+        let ap_w_phys = (AUDIO_W_LOGICAL * sf).round() as u32;
+        let ap_h_phys = (AUDIO_H_LOGICAL * sf).round() as u32;
+        let ap_x = (metrics.mon_x + metrics.mon_w as i32 - ap_w_phys as i32 - (84.0 * sf).round() as i32)
+            .max(metrics.mon_x + 8);
+        let ap_y = metrics.mon_y + tb_h_phys as i32 + (6.0 * sf).round() as i32;
+        let ap_win = Arc::new(
+            event_loop
+                .create_window(
+                    Window::default_attributes()
+                        .with_title("Zly Audio Mixer")
+                        .with_inner_size(PhysicalSize::new(ap_w_phys, ap_h_phys))
+                        .with_decorations(false)
+                        .with_transparent(true)
+                        .with_visible(false)
+                        .with_resizable(false)
+                        .with_skip_taskbar(true)
+                        .with_no_redirection_bitmap(true),
+                )
+                .expect("create audio popover"),
+        );
+        ap_win.set_outer_position(PhysicalPosition::new(ap_x, ap_y));
+        let ap_hwnd = extract_hwnd(&ap_win);
+        Win32Shell::configure_shell_overlay_window(ap_hwnd, false);
+        let ap_bundle = create_window_surface(&core, 12, ap_win, ap_hwnd, [ap_x, ap_y]);
+
+        // 4k. Dedicated System Health & Utilities Popover (slot 13)
+        let hp_w_phys = (HEALTH_W_LOGICAL * sf).round() as u32;
+        let hp_h_phys = (HEALTH_H_LOGICAL * sf).round() as u32;
+        let hp_x = (metrics.mon_x + metrics.mon_w as i32 - hp_w_phys as i32 - (210.0 * sf).round() as i32)
+            .max(metrics.mon_x + 8);
+        let hp_y = metrics.mon_y + tb_h_phys as i32 + (6.0 * sf).round() as i32;
+        let hp_win = Arc::new(
+            event_loop
+                .create_window(
+                    Window::default_attributes()
+                        .with_title("Zly System Health")
+                        .with_inner_size(PhysicalSize::new(hp_w_phys, hp_h_phys))
+                        .with_decorations(false)
+                        .with_transparent(true)
+                        .with_visible(false)
+                        .with_resizable(false)
+                        .with_skip_taskbar(true)
+                        .with_no_redirection_bitmap(true),
+                )
+                .expect("create health popover"),
+        );
+        hp_win.set_outer_position(PhysicalPosition::new(hp_x, hp_y));
+        let hp_hwnd = extract_hwnd(&hp_win);
+        Win32Shell::configure_shell_overlay_window(hp_hwnd, false);
+        let hp_bundle = create_window_surface(&core, 13, hp_win, hp_hwnd, [hp_x, hp_y]);
+
+        // 4l. Dedicated System & Power Dropdown Menu (slot 14)
+        let pm_w_phys = (POWER_MENU_W_LOGICAL * sf).round() as u32;
+        let pm_h_phys = (POWER_MENU_H_LOGICAL * sf).round() as u32;
+        let pm_win = Arc::new(
+            event_loop
+                .create_window(
+                    Window::default_attributes()
+                        .with_title("Zly Power Menu")
+                        .with_inner_size(PhysicalSize::new(pm_w_phys, pm_h_phys))
+                        .with_decorations(false)
+                        .with_transparent(true)
+                        .with_visible(false)
+                        .with_resizable(false)
+                        .with_skip_taskbar(true)
+                        .with_no_redirection_bitmap(true),
+                )
+                .expect("create power menu"),
+        );
+        let pm_hwnd = extract_hwnd(&pm_win);
+        Win32Shell::configure_shell_overlay_window(pm_hwnd, false);
+        let pm_bundle = create_window_surface(&core, 14, pm_win, pm_hwnd, [8, tb_h_phys as i32]);
+
         // 5. Seed initial live behind-monitor backdrop ONCE into the single shared `GlassRenderer`!
         let seed_backdrop = zly_win32::LiveBackdropCapturer::new()
             .and_then(|mut cap| {
@@ -4430,10 +4825,12 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         // Initial running apps + system status + real Windows audio volume sync
         let zly_hwnds = [
             spot_hwnd, tb_hwnd, dock_hwnd, dm_hwnd, cc_hwnd, sw_hwnd, ctx_hwnd, wc_hwnd, go_hwnd,
-            notif_hwnd,
+            notif_hwnd, swin_hwnd, np_hwnd, ap_hwnd, hp_hwnd, pm_hwnd,
         ];
         self.topbar_state.active_app = Win32Shell::foreground_app_name(&zly_hwnds);
         self.topbar_state.status = Win32Shell::system_status();
+        self.topbar_state.health = self.health_sampler.sample();
+        self.health_pop_state.metrics = self.topbar_state.health;
         let (vol, muted) = Win32Shell::get_master_volume();
         self.topbar_state.volume_pct = (vol * 100.0).round() as u8;
         self.topbar_state.volume_muted = muted;
@@ -4514,9 +4911,14 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             dock_bundle.set_shown(true);
             if self.state.settings.hide_native_taskbar && self.state.settings.reserve_dock_work_area
             {
-                let reserve_h = ((self.state.settings.dock_capsule_height as f32 + 22.0) * sf)
+                let extra_log = if self.state.settings.dock_full_width {
+                    0.0
+                } else {
+                    8.0
+                };
+                let reserve_h = ((self.state.settings.dock_capsule_height as f32 + extra_log) * sf)
                     .round()
-                    .max(40.0) as u32;
+                    .max(36.0) as u32;
                 Win32Shell::register_bottom_appbar(
                     dock_hwnd,
                     metrics.mon_x,
@@ -4527,7 +4929,6 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 );
                 self.guard.track_bottom_appbar(dock_hwnd);
                 init_bottom_reserve = reserve_h;
-                // Re-anchor Dock flush at monitor bottom after AppBar registration
                 dock_bundle
                     .window
                     .set_outer_position(PhysicalPosition::new(dock_x, dock_y));
@@ -4566,6 +4967,14 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         self.win_chrome = Some(wc_bundle);
         self.genie_overlay = Some(go_bundle);
         self.notif = Some(notif_bundle);
+        self.settings_win = Some(swin_bundle);
+        self.net_pop = Some(np_bundle);
+        self.audio_pop = Some(ap_bundle);
+        self.health_pop = Some(hp_bundle);
+        self.power_menu = Some(pm_bundle);
+        if self.start_with_settings_open {
+            self.show_settings_window();
+        }
         self.sync_backdrop_exclude_rects();
     }
 
@@ -4669,10 +5078,40 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 self.last_toast_hide_poll = Instant::now();
                 Win32Shell::hide_visible_windows_toast_cleanly();
             }
-            if self.last_notif_poll.elapsed() >= Duration::from_millis(110) {
+            if self.last_notif_poll.elapsed() >= Duration::from_millis(140) {
                 self.last_notif_poll = Instant::now();
-                if let Some(captured) = self.wpn_watcher.poll_new() {
+                for captured in self.wpn_watcher.poll_new() {
                     self.push_zly_notification(captured);
+                }
+            }
+        }
+        // 0f. Live 1.0s System Health Telemetry Sampler (CPU%, RAM%, Net ↓/↑, Uptime)
+        if !self.game_yield_active && self.last_health_poll.elapsed() >= Duration::from_secs(1) {
+            self.last_health_poll = Instant::now();
+            let m = self.health_sampler.sample();
+            self.topbar_state.health = m;
+            self.health_pop_state.metrics = m;
+            if self.state.settings.show_topbar_health {
+                self.topbar_dirty = true;
+            }
+            if self.health_pop.as_ref().is_some_and(|w| w.visible) {
+                self.health_pop_dirty = true;
+            }
+        }
+        // 0g. 144Hz Smooth Drag for Standalone Zly Settings Window
+        if let Some((ox, oy)) = self.settings_win_state.dragging_window_offset {
+            if !Win32Platform::is_left_mouse_down() {
+                self.settings_win_state.dragging_window_offset = None;
+            } else if let Some((cx, cy)) = Win32Platform::cursor_screen_pos()
+                && let Some(sw) = &mut self.settings_win
+            {
+                let nx = cx - ox;
+                let ny = cy - oy;
+                if nx != sw.pos_phys[0] || ny != sw.pos_phys[1] {
+                    sw.window.set_outer_position(PhysicalPosition::new(nx, ny));
+                    sw.pos_phys = [nx, ny];
+                    self.settings_win_dirty = true;
+                    sw.window.request_redraw();
                 }
             }
         }
@@ -4781,6 +5220,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             if uploaded_icons {
                 self.dock_dirty = true;
                 self.switcher_dirty = true;
+                self.audio_pop_dirty = true;
             }
 
             let any_glass_visible = self.state.settings.any_live_glass()
@@ -4790,7 +5230,12 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                     || self.dock_menu.as_ref().is_some_and(|w| w.visible)
                     || self.cc.as_ref().is_some_and(|w| w.visible)
                     || self.switcher.as_ref().is_some_and(|w| w.visible)
-                    || self.desktop_menu.as_ref().is_some_and(|w| w.visible));
+                    || self.desktop_menu.as_ref().is_some_and(|w| w.visible)
+                    || self.settings_win.as_ref().is_some_and(|w| w.visible)
+                    || self.net_pop.as_ref().is_some_and(|w| w.visible)
+                    || self.audio_pop.as_ref().is_some_and(|w| w.visible)
+                    || self.health_pop.as_ref().is_some_and(|w| w.visible)
+                    || self.power_menu.as_ref().is_some_and(|w| w.visible));
 
             if any_glass_visible
                 && let Some(frame) = self.state.backdrop_worker.take_latest()
@@ -4966,6 +5411,64 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         {
             nw.window.request_redraw();
         }
+        // Step springs & request redraws for new standalone Settings & dedicated Top Bar popovers
+        let mut extra_anim = false;
+        if self.settings_win.as_ref().is_some_and(|w| w.visible) {
+            if self.settings_win_scale.step(dock_dt) | self.settings_win_opacity.step(dock_dt) {
+                self.settings_win_dirty = true;
+                extra_anim = true;
+            }
+            if self.settings_win_dirty
+                && let Some(w) = &self.settings_win
+            {
+                w.window.request_redraw();
+            }
+        }
+        if self.net_pop.as_ref().is_some_and(|w| w.visible) {
+            if self.net_pop_scale.step(dock_dt) | self.net_pop_opacity.step(dock_dt) {
+                self.net_pop_dirty = true;
+                extra_anim = true;
+            }
+            if self.net_pop_dirty
+                && let Some(w) = &self.net_pop
+            {
+                w.window.request_redraw();
+            }
+        }
+        if self.audio_pop.as_ref().is_some_and(|w| w.visible) {
+            if self.audio_pop_scale.step(dock_dt) | self.audio_pop_opacity.step(dock_dt) {
+                self.audio_pop_dirty = true;
+                extra_anim = true;
+            }
+            if self.audio_pop_dirty
+                && let Some(w) = &self.audio_pop
+            {
+                w.window.request_redraw();
+            }
+        }
+        if self.health_pop.as_ref().is_some_and(|w| w.visible) {
+            if self.health_pop_scale.step(dock_dt) | self.health_pop_opacity.step(dock_dt) {
+                self.health_pop_dirty = true;
+                extra_anim = true;
+            }
+            if self.health_pop_dirty
+                && let Some(w) = &self.health_pop
+            {
+                w.window.request_redraw();
+            }
+        }
+        if self.power_menu.as_ref().is_some_and(|w| w.visible) {
+            if self.power_menu_scale.step(dock_dt) | self.power_menu_opacity.step(dock_dt) {
+                self.power_menu_dirty = true;
+                extra_anim = true;
+            }
+            if self.power_menu_dirty
+                && let Some(w) = &self.power_menu
+            {
+                w.window.request_redraw();
+            }
+        }
+        let _ = extra_anim;
 
         let live_glass_running = self.state.settings.any_live_glass()
             && (spot_visible
@@ -5111,6 +5614,823 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                         );
                         nw.render_and_present(core);
                         self.notif_dirty = false;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Route Standalone Zly Settings Window events (completely separate from Spotlight!)
+        if self.settings_win.as_ref().is_some_and(|w| w.window.id() == id) {
+            match event {
+                WindowEvent::CursorMoved { position, .. } => {
+                    if let Some(sf) = self.settings_win.as_ref().map(|sw| sw.window.scale_factor() as f32) {
+                        let lx = position.x as f32 / sf;
+                        let ly = position.y as f32 / sf;
+                        self.settings_win_state.cursor_log = [lx, ly];
+                        self.settings_win_state.hovered = true;
+                        if let Some(kind) = self.settings_win_state.dragging_slider
+                            && let Some(tr) = self.settings_win_state.track_for(kind)
+                        {
+                            let frac = SettingsWindowState::slider_frac(tr, lx);
+                            self.apply_settings_slider(kind, frac);
+                        }
+                        self.settings_win_dirty = true;
+                        if let Some(sw) = &self.settings_win {
+                            sw.window.request_redraw();
+                        }
+                    }
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    self.settings_win_state.hovered = false;
+                    self.settings_win_dirty = true;
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Released,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    self.settings_win_state.dragging_slider = None;
+                    self.settings_win_state.dragging_window_offset = None;
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Right,
+                    ..
+                } => {
+                    // Right-clicking Settings window header opens Power Menu!
+                    let [lx, ly] = self.settings_win_state.cursor_log;
+                    if ly <= 44.0 {
+                        let ax = self
+                            .settings_win
+                            .as_ref()
+                            .map(|w| w.pos_phys[0] as f32 / w.window.scale_factor() as f32 + lx)
+                            .unwrap_or(100.0);
+                        self.toggle_power_menu(ax);
+                    }
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    let [lx, ly] = self.settings_win_state.cursor_log;
+                    if let Some(act) = self.settings_win_state.hit_test(lx, ly) {
+                        match act {
+                            SettingsWinAction::CloseWindow => {
+                                if let Some(sw) = &mut self.settings_win {
+                                    sw.set_shown(false);
+                                }
+                            }
+                            SettingsWinAction::SelectSection(sec) => {
+                                self.settings_win_state.section = sec;
+                                self.settings_win_dirty = true;
+                            }
+                            SettingsWinAction::SetUnifiedTheme(theme) => {
+                                self.apply_unified_theme(theme);
+                            }
+                            SettingsWinAction::StartSlider(kind) => {
+                                self.settings_win_state.dragging_slider = Some(kind);
+                                if let Some(tr) = self.settings_win_state.track_for(kind) {
+                                    let frac = SettingsWindowState::slider_frac(tr, lx);
+                                    self.apply_settings_slider(kind, frac);
+                                }
+                            }
+                            SettingsWinAction::SetDockFullWidth(full) => {
+                                self.state.settings.dock_full_width = full;
+                                save_settings(&self.state.settings);
+                                self.sync_dock_window_bounds();
+                                self.sync_desktop_work_area();
+                                self.dock_hit_region = None;
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleSquircleIcons => {
+                                self.state.settings.squircle_icons = !self.state.settings.squircle_icons;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleExternalWindowBorders => {
+                                self.state.settings.style_external_windows =
+                                    !self.state.settings.style_external_windows;
+                                save_settings(&self.state.settings);
+                                let hwnds = self.all_zly_hwnds();
+                                if self.state.settings.style_external_windows {
+                                    let pal = self.state.settings.palette();
+                                    Win32Shell::apply_macos_dwm_style_to_apps(&hwnds, pal.surface, pal.border);
+                                } else {
+                                    Win32Shell::reset_macos_dwm_style_on_apps(&hwnds);
+                                }
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleDockMagEnabled => {
+                                self.state.settings.dock_mag_enabled = !self.state.settings.dock_mag_enabled;
+                                save_settings(&self.state.settings);
+                                self.dock_state.trigger_settings_preview();
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleDockTooltips => {
+                                self.state.settings.show_dock_tooltips = !self.state.settings.show_dock_tooltips;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleReserveDockWorkArea => {
+                                self.state.settings.reserve_dock_work_area =
+                                    !self.state.settings.reserve_dock_work_area;
+                                save_settings(&self.state.settings);
+                                self.sync_desktop_work_area();
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleHideNativeTaskbar => {
+                                self.state.settings.hide_native_taskbar =
+                                    !self.state.settings.hide_native_taskbar;
+                                save_settings(&self.state.settings);
+                                self.apply_taskbar_setting();
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleDockSpotlight => {
+                                self.state.settings.show_dock_spotlight = !self.state.settings.show_dock_spotlight;
+                                save_settings(&self.state.settings);
+                                let hwnds = self.all_zly_hwnds();
+                                let running = Win32Shell::list_running_apps(&hwnds);
+                                self.dock_state.sync_running_apps(&running, &self.state.settings);
+                                self.sync_dock_window_bounds();
+                                self.dock_hit_region = None;
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleDockSettings => {
+                                self.state.settings.show_dock_settings = !self.state.settings.show_dock_settings;
+                                save_settings(&self.state.settings);
+                                let hwnds = self.all_zly_hwnds();
+                                let running = Win32Shell::list_running_apps(&hwnds);
+                                self.dock_state.sync_running_apps(&running, &self.state.settings);
+                                self.sync_dock_window_bounds();
+                                self.dock_hit_region = None;
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::RestoreDockItems => {
+                                self.state.settings.hidden_pinned_apps.clear();
+                                self.state.settings.show_dock_spotlight = true;
+                                save_settings(&self.state.settings);
+                                let hwnds = self.all_zly_hwnds();
+                                let running = Win32Shell::list_running_apps(&hwnds);
+                                self.dock_state.sync_running_apps(&running, &self.state.settings);
+                                self.sync_dock_window_bounds();
+                                self.dock_hit_region = None;
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleShowTopBar => {
+                                self.state.settings.show_topbar = !self.state.settings.show_topbar;
+                                save_settings(&self.state.settings);
+                                self.sync_shell_visibility();
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleTopBarHealth => {
+                                self.state.settings.show_topbar_health = !self.state.settings.show_topbar_health;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleTopBarNet => {
+                                self.state.settings.show_topbar_net = !self.state.settings.show_topbar_net;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleTopBarMedia => {
+                                self.state.settings.show_topbar_media = !self.state.settings.show_topbar_media;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleTopBarMixerIcon => {
+                                self.state.settings.show_topbar_mixer_icon =
+                                    !self.state.settings.show_topbar_mixer_icon;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleTopBarWifi => {
+                                self.state.settings.show_topbar_wifi = !self.state.settings.show_topbar_wifi;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleTopBarVolume => {
+                                self.state.settings.show_topbar_volume = !self.state.settings.show_topbar_volume;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleTopBarSwitcher => {
+                                self.state.settings.show_topbar_switcher = !self.state.settings.show_topbar_switcher;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleTopBarBattery => {
+                                self.state.settings.show_topbar_battery = !self.state.settings.show_topbar_battery;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleTopBarDate => {
+                                self.state.settings.show_topbar_date = !self.state.settings.show_topbar_date;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleTopBarSearch => {
+                                self.state.settings.show_topbar_search = !self.state.settings.show_topbar_search;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleTopBarDockBtn => {
+                                self.state.settings.show_topbar_dock_btn = !self.state.settings.show_topbar_dock_btn;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleDesktopMenu => {
+                                self.state.settings.enable_desktop_context_menu =
+                                    !self.state.settings.enable_desktop_context_menu;
+                                self.desktop_rclick_hook
+                                    .set_enabled(self.state.settings.enable_desktop_context_menu);
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleGenieAnim => {
+                                self.state.settings.enable_genie_animation =
+                                    !self.state.settings.enable_genie_animation;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleBlockSnapBar => {
+                                self.state.settings.block_windows_snap_bar =
+                                    !self.state.settings.block_windows_snap_bar;
+                                save_settings(&self.state.settings);
+                                if self.state.settings.block_windows_snap_bar {
+                                    self.guard.track_win_arranging();
+                                    Win32Shell::set_win_arranging(false);
+                                } else {
+                                    self.guard.restore_win_arranging_now();
+                                }
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleHideRecycleBin => {
+                                let cur = Win32Shell::is_recycle_bin_hidden();
+                                Win32Shell::set_recycle_bin_hidden(!cur);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleZlyNotifications => {
+                                self.state.settings.enable_zly_notifications =
+                                    !self.state.settings.enable_zly_notifications;
+                                save_settings(&self.state.settings);
+                                if self.state.settings.enable_zly_notifications {
+                                    self.guard.track_windows_toasts();
+                                    Win32Shell::set_windows_toasts_enabled(false);
+                                } else {
+                                    self.guard.restore_windows_toasts_now();
+                                }
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleDoNotDisturb => {
+                                self.notif_state.do_not_disturb = !self.notif_state.do_not_disturb;
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleStartup => {
+                                let cur = Win32Shell::is_launch_at_startup_enabled();
+                                Win32Shell::set_launch_at_startup(!cur);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleCaffeine => {
+                                self.state.settings.caffeine_enabled =
+                                    !self.state.settings.caffeine_enabled;
+                                Win32Extras::set_caffeine(self.state.settings.caffeine_enabled);
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::PreviewNotification => {
+                                self.push_zly_notification(CapturedNotification {
+                                    app_name: "Zly".to_owned(),
+                                    title: "Liquid Glass Notifications Active".to_owned(),
+                                    body: "Deduplicated WAL notifications with unified theme.".to_owned(),
+                                });
+                            }
+                            SettingsWinAction::OpenWindowsSettings => {
+                                Win32Extras::open_windows_settings("");
+                            }
+                            SettingsWinAction::QuitShell => {
+                                self.quit_shell(event_loop);
+                            }
+                        }
+                    } else if self.settings_win_state.is_in_drag_header(lx, ly)
+                        && let (Some((cx, cy)), Some(sw)) =
+                            (Win32Platform::cursor_screen_pos(), &self.settings_win)
+                    {
+                        self.settings_win_state.dragging_window_offset =
+                            Some((cx - sw.pos_phys[0], cy - sw.pos_phys[1]));
+                    }
+                }
+                WindowEvent::KeyboardInput {
+                    event:
+                        KeyEvent {
+                            logical_key: Key::Named(NamedKey::Escape),
+                            state: ElementState::Pressed,
+                            ..
+                        },
+                    ..
+                } => {
+                    if let Some(sw) = &mut self.settings_win {
+                        sw.set_shown(false);
+                    }
+                }
+                WindowEvent::Resized(new_size) => {
+                    if let (Some(core), Some(sw)) = (&self.gpu_core, &mut self.settings_win) {
+                        if sw.handle_resize(core, new_size) {
+                            self.settings_win_dirty = true;
+                        }
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    if let (Some(core), Some(sw)) = (&mut self.gpu_core, &mut self.settings_win) {
+                        let sf = sw.window.scale_factor() as f32;
+                        let metrics = Win32Shell::primary_monitor_metrics();
+                        let norm = Self::win_rect_norm_for(sw.pos_phys, sw.size_phys, metrics);
+                        let t = self.state.start_time.elapsed().as_secs_f32();
+                        self.settings_win_state.build_scene(
+                            sf,
+                            &self.state.settings,
+                            self.notif_state.do_not_disturb,
+                            norm,
+                            core.dcomp_supported,
+                            t,
+                            self.settings_win_scale.value,
+                            self.settings_win_opacity.value,
+                            &mut sw.scene,
+                        );
+                        sw.render_and_present(core);
+                        self.settings_win_dirty = false;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Route Dedicated Wi-Fi & Bluetooth Popover events
+        if self.net_pop.as_ref().is_some_and(|w| w.window.id() == id) {
+            match event {
+                WindowEvent::Focused(false) => {
+                    if let Some(w) = &mut self.net_pop {
+                        w.set_shown(false);
+                    }
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    if let Some(np) = &self.net_pop {
+                        let sf = np.window.scale_factor() as f32;
+                        self.net_pop_state.cursor_log =
+                            [position.x as f32 / sf, position.y as f32 / sf];
+                        self.net_pop_state.hovered = true;
+                        self.net_pop_dirty = true;
+                        np.window.request_redraw();
+                    }
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    self.net_pop_state.hovered = false;
+                    self.net_pop_dirty = true;
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    let [lx, ly] = self.net_pop_state.cursor_log;
+                    if let Some(act) = self.net_pop_state.hit_test(lx, ly) {
+                        match act {
+                            NetworkAction::ScanWifi => {
+                                Win32Extras::trigger_wifi_scan();
+                                self.net_pop_state.refresh();
+                                self.net_pop_dirty = true;
+                            }
+                            NetworkAction::ConnectWifi(idx) => {
+                                if let Some(net) = self.net_pop_state.snapshot.networks.get(idx).cloned() {
+                                    if !Win32Extras::connect_wifi_network(&net) {
+                                        // Needs first-time passphrase -> open Windows Wi-Fi panel cleanly
+                                        Win32Extras::open_windows_settings("network-wifi");
+                                    } else {
+                                        self.net_pop_state.refresh();
+                                        self.net_pop_dirty = true;
+                                    }
+                                }
+                            }
+                            NetworkAction::DisconnectWifi => {
+                                if let Some(guid) = self.net_pop_state.snapshot.wifi_interface {
+                                    Win32Extras::disconnect_wifi(guid);
+                                    self.net_pop_state.refresh();
+                                    self.net_pop_dirty = true;
+                                }
+                            }
+                            NetworkAction::OpenWindowsWifi => {
+                                if let Some(w) = &mut self.net_pop {
+                                    w.set_shown(false);
+                                }
+                                Win32Extras::open_windows_settings("network-wifi");
+                            }
+                            NetworkAction::OpenWindowsBluetooth => {
+                                if let Some(w) = &mut self.net_pop {
+                                    w.set_shown(false);
+                                }
+                                Win32Extras::open_windows_settings("bluetooth");
+                            }
+                        }
+                    }
+                }
+                WindowEvent::KeyboardInput {
+                    event: KeyEvent { logical_key: Key::Named(NamedKey::Escape), state: ElementState::Pressed, .. },
+                    ..
+                } => {
+                    if let Some(w) = &mut self.net_pop {
+                        w.set_shown(false);
+                    }
+                }
+                WindowEvent::Resized(new_size) => {
+                    if let (Some(core), Some(w)) = (&self.gpu_core, &mut self.net_pop) {
+                        if w.handle_resize(core, new_size) {
+                            self.net_pop_dirty = true;
+                        }
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    if let (Some(core), Some(np)) = (&mut self.gpu_core, &mut self.net_pop) {
+                        let sf = np.window.scale_factor() as f32;
+                        let metrics = Win32Shell::primary_monitor_metrics();
+                        let norm = Self::win_rect_norm_for(np.pos_phys, np.size_phys, metrics);
+                        let t = self.state.start_time.elapsed().as_secs_f32();
+                        self.net_pop_state.build_scene(
+                            sf,
+                            &self.state.settings,
+                            norm,
+                            core.dcomp_supported,
+                            t,
+                            self.net_pop_scale.value,
+                            self.net_pop_opacity.value,
+                            &mut np.scene,
+                        );
+                        np.render_and_present(core);
+                        self.net_pop_dirty = false;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Route Dedicated Audio Volume & Per-App Sound Mixer Popover events
+        if self.audio_pop.as_ref().is_some_and(|w| w.window.id() == id) {
+            match event {
+                WindowEvent::Focused(false) => {
+                    self.audio_pop_state.dragging = None;
+                    if let Some(w) = &mut self.audio_pop {
+                        w.set_shown(false);
+                    }
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    if let Some(ap) = &self.audio_pop {
+                        let sf = ap.window.scale_factor() as f32;
+                        let lx = position.x as f32 / sf;
+                        let ly = position.y as f32 / sf;
+                        self.audio_pop_state.cursor_log = [lx, ly];
+                        self.audio_pop_state.hovered = true;
+                        if let Some(drag) = self.audio_pop_state.dragging {
+                            match drag {
+                                AudioDragTarget::Master => {
+                                    let f = AudioPopoverState::slider_frac(
+                                        self.audio_pop_state.master_track,
+                                        lx,
+                                    );
+                                    self.audio_pop_state.master_vol = f;
+                                    self.audio_pop_state.master_muted = false;
+                                    self.topbar_state.volume_pct = (f * 100.0).round() as u8;
+                                    self.topbar_state.volume_muted = false;
+                                    self.cc_state.volume = f;
+                                    self.cc_state.muted = false;
+                                    Win32Shell::set_master_volume(f);
+                                    self.topbar_dirty = true;
+                                }
+                                AudioDragTarget::App(pid) => {
+                                    if let Some(tr) = self.audio_pop_state.track_for_pid(pid) {
+                                        let f = AudioPopoverState::slider_frac(tr, lx);
+                                        if let Some(sess) =
+                                            self.audio_pop_state.sessions.iter_mut().find(|s| s.pid == pid)
+                                        {
+                                            sess.volume = f;
+                                            sess.muted = false;
+                                        }
+                                        Win32Extras::set_audio_session_volume(pid, f);
+                                    }
+                                }
+                            }
+                        }
+                        self.audio_pop_dirty = true;
+                        ap.window.request_redraw();
+                    }
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    self.audio_pop_state.hovered = false;
+                    self.audio_pop_dirty = true;
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Released,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    self.audio_pop_state.dragging = None;
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    let [lx, ly] = self.audio_pop_state.cursor_log;
+                    if let Some(act) = self.audio_pop_state.hit_test(lx, ly) {
+                        match act {
+                            AudioAction::ToggleMasterMute => {
+                                let m = Win32Shell::toggle_master_mute();
+                                self.audio_pop_state.master_muted = m;
+                                self.topbar_state.volume_muted = m;
+                                self.cc_state.muted = m;
+                                self.mark_all_dirty();
+                            }
+                            AudioAction::SetMasterSlider => {
+                                self.audio_pop_state.dragging = Some(AudioDragTarget::Master);
+                                let f = AudioPopoverState::slider_frac(
+                                    self.audio_pop_state.master_track,
+                                    lx,
+                                );
+                                self.audio_pop_state.master_vol = f;
+                                self.audio_pop_state.master_muted = false;
+                                self.topbar_state.volume_pct = (f * 100.0).round() as u8;
+                                self.topbar_state.volume_muted = false;
+                                Win32Shell::set_master_volume(f);
+                                self.mark_all_dirty();
+                            }
+                            AudioAction::ToggleAppMute(pid) => {
+                                let m = Win32Extras::toggle_audio_session_mute(pid);
+                                if let Some(sess) =
+                                    self.audio_pop_state.sessions.iter_mut().find(|s| s.pid == pid)
+                                {
+                                    sess.muted = m;
+                                }
+                                self.audio_pop_dirty = true;
+                            }
+                            AudioAction::SetAppSlider(pid) => {
+                                self.audio_pop_state.dragging = Some(AudioDragTarget::App(pid));
+                                if let Some(tr) = self.audio_pop_state.track_for_pid(pid) {
+                                    let f = AudioPopoverState::slider_frac(tr, lx);
+                                    if let Some(sess) =
+                                        self.audio_pop_state.sessions.iter_mut().find(|s| s.pid == pid)
+                                    {
+                                        sess.volume = f;
+                                        sess.muted = false;
+                                    }
+                                    Win32Extras::set_audio_session_volume(pid, f);
+                                    self.audio_pop_dirty = true;
+                                }
+                            }
+                            AudioAction::OpenWindowsSound => {
+                                if let Some(w) = &mut self.audio_pop {
+                                    w.set_shown(false);
+                                }
+                                Win32Extras::open_windows_settings("sound");
+                            }
+                            AudioAction::OpenWindowsVolumeMixer => {
+                                if let Some(w) = &mut self.audio_pop {
+                                    w.set_shown(false);
+                                }
+                                Win32Extras::open_windows_settings("apps-volume");
+                            }
+                        }
+                    }
+                }
+                WindowEvent::KeyboardInput {
+                    event: KeyEvent { logical_key: Key::Named(NamedKey::Escape), state: ElementState::Pressed, .. },
+                    ..
+                } => {
+                    if let Some(w) = &mut self.audio_pop {
+                        w.set_shown(false);
+                    }
+                }
+                WindowEvent::Resized(new_size) => {
+                    if let (Some(core), Some(w)) = (&self.gpu_core, &mut self.audio_pop) {
+                        if w.handle_resize(core, new_size) {
+                            self.audio_pop_dirty = true;
+                        }
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    if let (Some(core), Some(ap)) = (&mut self.gpu_core, &mut self.audio_pop) {
+                        let sf = ap.window.scale_factor() as f32;
+                        let metrics = Win32Shell::primary_monitor_metrics();
+                        let norm = Self::win_rect_norm_for(ap.pos_phys, ap.size_phys, metrics);
+                        let t = self.state.start_time.elapsed().as_secs_f32();
+                        self.audio_pop_state.build_scene(
+                            &core.renderer,
+                            &mut self.state.icon_loader,
+                            sf,
+                            &self.state.settings,
+                            norm,
+                            core.dcomp_supported,
+                            t,
+                            self.audio_pop_scale.value,
+                            self.audio_pop_opacity.value,
+                            &mut ap.scene,
+                        );
+                        ap.render_and_present(core);
+                        self.audio_pop_dirty = false;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Route Dedicated System Health & Utilities Popover events
+        if self.health_pop.as_ref().is_some_and(|w| w.window.id() == id) {
+            match event {
+                WindowEvent::Focused(false) => {
+                    if let Some(w) = &mut self.health_pop {
+                        w.set_shown(false);
+                    }
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    if let Some(hp) = &self.health_pop {
+                        let sf = hp.window.scale_factor() as f32;
+                        self.health_pop_state.cursor_log =
+                            [position.x as f32 / sf, position.y as f32 / sf];
+                        self.health_pop_state.hovered = true;
+                        self.health_pop_dirty = true;
+                        hp.window.request_redraw();
+                    }
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    self.health_pop_state.hovered = false;
+                    self.health_pop_dirty = true;
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    let [lx, ly] = self.health_pop_state.cursor_log;
+                    if let Some(act) = self.health_pop_state.hit_test(lx, ly) {
+                        match act {
+                            HealthAction::ToggleCaffeine => {
+                                self.state.settings.caffeine_enabled =
+                                    !self.state.settings.caffeine_enabled;
+                                Win32Extras::set_caffeine(self.state.settings.caffeine_enabled);
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            HealthAction::OpenTaskManager => {
+                                if let Some(w) = &mut self.health_pop {
+                                    w.set_shown(false);
+                                }
+                                Win32Extras::open_task_manager();
+                            }
+                            HealthAction::OpenSnippingTool => {
+                                if let Some(w) = &mut self.health_pop {
+                                    w.set_shown(false);
+                                }
+                                Win32Extras::open_snipping_tool();
+                            }
+                            HealthAction::OpenTerminal => {
+                                if let Some(w) = &mut self.health_pop {
+                                    w.set_shown(false);
+                                }
+                                let _ = std::process::Command::new("wt.exe")
+                                    .spawn()
+                                    .or_else(|_| std::process::Command::new("powershell.exe").spawn());
+                            }
+                            HealthAction::OpenWindowsSettings => {
+                                if let Some(w) = &mut self.health_pop {
+                                    w.set_shown(false);
+                                }
+                                Win32Extras::open_windows_settings("");
+                            }
+                        }
+                    }
+                }
+                WindowEvent::KeyboardInput {
+                    event: KeyEvent { logical_key: Key::Named(NamedKey::Escape), state: ElementState::Pressed, .. },
+                    ..
+                } => {
+                    if let Some(w) = &mut self.health_pop {
+                        w.set_shown(false);
+                    }
+                }
+                WindowEvent::Resized(new_size) => {
+                    if let (Some(core), Some(w)) = (&self.gpu_core, &mut self.health_pop) {
+                        if w.handle_resize(core, new_size) {
+                            self.health_pop_dirty = true;
+                        }
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    if let (Some(core), Some(hp)) = (&mut self.gpu_core, &mut self.health_pop) {
+                        let sf = hp.window.scale_factor() as f32;
+                        let metrics = Win32Shell::primary_monitor_metrics();
+                        let norm = Self::win_rect_norm_for(hp.pos_phys, hp.size_phys, metrics);
+                        let t = self.state.start_time.elapsed().as_secs_f32();
+                        self.health_pop_state.build_scene(
+                            sf,
+                            &self.state.settings,
+                            norm,
+                            core.dcomp_supported,
+                            t,
+                            self.health_pop_scale.value,
+                            self.health_pop_opacity.value,
+                            &mut hp.scene,
+                        );
+                        hp.render_and_present(core);
+                        self.health_pop_dirty = false;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Route System & Power Dropdown Menu events (`Z` logo / right-click `Settings`)
+        if self.power_menu.as_ref().is_some_and(|w| w.window.id() == id) {
+            match event {
+                WindowEvent::Focused(false) => {
+                    if let Some(w) = &mut self.power_menu {
+                        w.set_shown(false);
+                    }
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    if let Some(pm) = &self.power_menu {
+                        let sf = pm.window.scale_factor() as f32;
+                        self.power_menu_state.cursor_log =
+                            [position.x as f32 / sf, position.y as f32 / sf];
+                        self.power_menu_state.hovered = true;
+                        self.power_menu_dirty = true;
+                        pm.window.request_redraw();
+                    }
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    self.power_menu_state.hovered = false;
+                    self.power_menu_dirty = true;
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    let [lx, ly] = self.power_menu_state.cursor_log;
+                    let act = self.power_menu_state.hit_test(lx, ly);
+                    if let Some(w) = &mut self.power_menu {
+                        w.set_shown(false);
+                    }
+                    if let Some(pa) = act {
+                        match pa {
+                            PowerMenuAction::OpenZlySettings => self.show_settings_window(),
+                            PowerMenuAction::OpenWindowsSettings => {
+                                Win32Extras::open_windows_settings("");
+                            }
+                            PowerMenuAction::OpenTaskManager => Win32Extras::open_task_manager(),
+                            PowerMenuAction::LockScreen => Win32Extras::power_lock(),
+                            PowerMenuAction::Sleep => Win32Extras::power_sleep(),
+                            PowerMenuAction::Restart => Win32Extras::power_restart(),
+                            PowerMenuAction::ShutDown => Win32Extras::power_shutdown(),
+                            PowerMenuAction::QuitZly => self.quit_shell(event_loop),
+                        }
+                    }
+                }
+                WindowEvent::KeyboardInput {
+                    event: KeyEvent { logical_key: Key::Named(NamedKey::Escape), state: ElementState::Pressed, .. },
+                    ..
+                } => {
+                    if let Some(w) = &mut self.power_menu {
+                        w.set_shown(false);
+                    }
+                }
+                WindowEvent::Resized(new_size) => {
+                    if let (Some(core), Some(w)) = (&self.gpu_core, &mut self.power_menu) {
+                        if w.handle_resize(core, new_size) {
+                            self.power_menu_dirty = true;
+                        }
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    if let (Some(core), Some(pm)) = (&mut self.gpu_core, &mut self.power_menu) {
+                        let sf = pm.window.scale_factor() as f32;
+                        let metrics = Win32Shell::primary_monitor_metrics();
+                        let norm = Self::win_rect_norm_for(pm.pos_phys, pm.size_phys, metrics);
+                        let t = self.state.start_time.elapsed().as_secs_f32();
+                        self.power_menu_state.build_scene(
+                            sf,
+                            &self.state.settings,
+                            norm,
+                            core.dcomp_supported,
+                            t,
+                            self.power_menu_scale.value,
+                            self.power_menu_opacity.value,
+                            &mut pm.scene,
+                        );
+                        pm.render_and_present(core);
+                        self.power_menu_dirty = false;
                     }
                 }
                 _ => {}
@@ -5448,32 +6768,23 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                 self.mark_all_dirty();
                             }
                             ControlCenterAction::SetUnifiedTheme(theme) => {
-                                self.state.settings.surface_theme = theme;
-                                self.state.settings.dock_theme = theme;
+                                self.apply_unified_theme(theme);
+                            }
+                            ControlCenterAction::ToggleFullWidthDock => {
+                                self.state.settings.dock_full_width =
+                                    !self.state.settings.dock_full_width;
                                 save_settings(&self.state.settings);
-                                if self.state.settings.style_external_windows {
-                                    let hwnds = self.all_zly_hwnds();
-                                    let pal = self.state.settings.palette();
-                                    Win32Shell::apply_macos_dwm_style_to_apps(
-                                        &hwnds,
-                                        pal.surface,
-                                        pal.border,
-                                    );
-                                }
+                                self.sync_dock_window_bounds();
+                                self.sync_desktop_work_area();
+                                self.dock_hit_region = None;
                                 self.mark_all_dirty();
                             }
-                            ControlCenterAction::ToggleDock => {
-                                self.state.settings.show_dock = !self.state.settings.show_dock;
+                            ControlCenterAction::ToggleCaffeine => {
+                                self.state.settings.caffeine_enabled =
+                                    !self.state.settings.caffeine_enabled;
+                                Win32Extras::set_caffeine(self.state.settings.caffeine_enabled);
                                 save_settings(&self.state.settings);
-                                self.sync_shell_visibility();
-                                self.cc_dirty = true;
-                            }
-                            ControlCenterAction::ToggleHideTaskbar => {
-                                self.state.settings.hide_native_taskbar =
-                                    !self.state.settings.hide_native_taskbar;
-                                save_settings(&self.state.settings);
-                                self.apply_taskbar_setting();
-                                self.cc_dirty = true;
+                                self.mark_all_dirty();
                             }
                             ControlCenterAction::ToggleExternalBorders => {
                                 self.state.settings.style_external_windows =
@@ -5493,10 +6804,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                 self.cc_dirty = true;
                             }
                             ControlCenterAction::OpenSettings => {
-                                if let Some(cc) = &mut self.cc {
-                                    cc.set_shown(false);
-                                }
-                                self.show_spotlight(true);
+                                self.show_settings_window();
                             }
                         }
                     }
@@ -5721,26 +7029,48 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 }
                 WindowEvent::MouseInput {
                     state: ElementState::Pressed,
+                    button: MouseButton::Right,
+                    ..
+                } => {
+                    let [lx, ly] = self.topbar_state.cursor_log;
+                    if let Some(act) = self.topbar_state.hit_test(lx, ly) {
+                        match act {
+                            TopBarAction::TogglePowerMenu(_) | TopBarAction::OpenSettings => {
+                                self.toggle_power_menu(lx);
+                            }
+                            TopBarAction::ToggleAudioPopover => {
+                                let m = Win32Shell::toggle_master_mute();
+                                self.topbar_state.volume_muted = m;
+                                self.cc_state.muted = m;
+                                self.audio_pop_state.master_muted = m;
+                                self.mark_all_dirty();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
                     button: MouseButton::Left,
                     ..
                 } => {
                     let [lx, ly] = self.topbar_state.cursor_log;
                     if let Some(act) = self.topbar_state.hit_test(lx, ly) {
                         match act {
+                            TopBarAction::TogglePowerMenu(ax) => self.toggle_power_menu(ax),
+                            TopBarAction::OpenSettings => self.toggle_settings_window(),
                             TopBarAction::ToggleSpotlight => self.toggle_spotlight(),
                             TopBarAction::ToggleControlCenter => self.toggle_control_center(),
                             TopBarAction::ToggleNotificationCenter => {
                                 self.toggle_notification_center()
                             }
+                            TopBarAction::ToggleNetworkPopover => self.toggle_network_popover(),
+                            TopBarAction::ToggleAudioPopover => self.toggle_audio_popover(),
+                            TopBarAction::ToggleHealthPopover => self.toggle_health_popover(),
                             TopBarAction::ToggleSwitcher => self.toggle_switcher(),
-                            TopBarAction::ToggleMute => {
-                                let m = Win32Shell::toggle_master_mute();
-                                self.topbar_state.volume_muted = m;
-                                self.cc_state.muted = m;
-                                self.topbar_dirty = true;
-                                self.cc_dirty = true;
-                            }
-                            TopBarAction::OpenSettings => self.show_spotlight(true),
+                            TopBarAction::MediaPrev => Win32Extras::send_media_key(0),
+                            TopBarAction::MediaPlayPause => Win32Extras::send_media_key(1),
+                            TopBarAction::MediaNext => Win32Extras::send_media_key(2),
                             TopBarAction::ToggleDock => {
                                 self.state.settings.show_dock = !self.state.settings.show_dock;
                                 save_settings(&self.state.settings);
@@ -5845,7 +7175,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                 if let Some(item) = self.dock_state.items.get(idx).cloned() {
                                     match item.kind {
                                         DockItemKind::Spotlight => self.toggle_spotlight(),
-                                        DockItemKind::Settings => self.show_spotlight(true),
+                                        DockItemKind::Settings => self.show_settings_window(),
                                         DockItemKind::PinnedApp { exe_path } => {
                                             if let Some(hwnd) = item.running_hwnd {
                                                 Win32Shell::focus_or_toggle_window(hwnd);
@@ -5968,7 +7298,22 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 } => {
                     let [lx, ly] = self.dock_state.cursor_log;
                     if let Some(idx) = self.dock_state.hit_test(lx, ly) {
-                        self.open_dock_context_menu(idx);
+                        if matches!(
+                            self.dock_state.items.get(idx).map(|i| &i.kind),
+                            Some(DockItemKind::Settings)
+                        ) {
+                            let anchor = self
+                                .dock
+                                .as_ref()
+                                .map(|dk| {
+                                    let sf = dk.window.scale_factor() as f32;
+                                    dk.pos_phys[0] as f32 / sf + self.dock_state.icon_center_x(idx)
+                                })
+                                .unwrap_or(100.0);
+                            self.toggle_power_menu(anchor);
+                        } else {
+                            self.open_dock_context_menu(idx);
+                        }
                     }
                 }
                 WindowEvent::MouseInput {
@@ -5990,19 +7335,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                         }
                         match item.kind {
                             DockItemKind::Spotlight => self.toggle_spotlight(),
-                            DockItemKind::Settings => {
-                                let spot_open_on_settings = self
-                                    .spotlight
-                                    .as_ref()
-                                    .is_some_and(|w| w.visible)
-                                    && self.state.mode == ViewMode::Settings
-                                    && !self.state.is_minimized;
-                                if spot_open_on_settings {
-                                    self.state.start_macos_minimize();
-                                } else {
-                                    self.show_spotlight(true);
-                                }
-                            }
+                            DockItemKind::Settings => self.toggle_settings_window(),
                             DockItemKind::PinnedApp { exe_path } => {
                                 if let Some(hwnd) = item.running_hwnd {
                                     if Win32Shell::is_window_active_for_toggle(
@@ -6947,6 +8280,13 @@ fn main() {
     let mut screenshot_chrome: Option<PathBuf> = None;
     let mut screenshot_notif: Option<PathBuf> = None;
     let mut screenshot_notif_center: Option<PathBuf> = None;
+    let mut screenshot_settings_win: Option<PathBuf> = None;
+    let mut screenshot_network: Option<PathBuf> = None;
+    let mut screenshot_audio: Option<PathBuf> = None;
+    let mut screenshot_health: Option<PathBuf> = None;
+    let mut screenshot_power: Option<PathBuf> = None;
+    let mut full_width_dock_override = false;
+    let mut settings_section_override: Option<SettingsSection> = None;
     let mut initial_query: Option<String> = None;
     let mut browse_folder: Option<PathBuf> = None;
     let mut open_settings = false;
@@ -6994,6 +8334,40 @@ fn main() {
             }
             "--screenshot-notif-center" if i + 1 < args.len() => {
                 screenshot_notif_center = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--screenshot-settings-win" if i + 1 < args.len() => {
+                screenshot_settings_win = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--screenshot-network" if i + 1 < args.len() => {
+                screenshot_network = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--screenshot-audio" if i + 1 < args.len() => {
+                screenshot_audio = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--screenshot-health" if i + 1 < args.len() => {
+                screenshot_health = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--screenshot-power" if i + 1 < args.len() => {
+                screenshot_power = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--full-width-dock" => {
+                full_width_dock_override = true;
+                i += 1;
+            }
+            "--section" if i + 1 < args.len() => {
+                settings_section_override = match args[i + 1].as_str() {
+                    "dock" | "1" => Some(SettingsSection::Dock),
+                    "topbar" | "2" => Some(SettingsSection::TopBar),
+                    "desktop" | "3" => Some(SettingsSection::DesktopWindows),
+                    "system" | "4" => Some(SettingsSection::System),
+                    _ => Some(SettingsSection::Appearance),
+                };
                 i += 2;
             }
             "--query" if i + 1 < args.len() => {
@@ -7079,21 +8453,134 @@ fn main() {
         settings.surface_theme = th;
         settings.dock_theme = th;
     }
+    if full_width_dock_override {
+        settings.dock_full_width = true;
+    }
     let places = load_places();
     let platform = Win32Platform;
     let roots = platform.default_user_roots();
     let snap = snapshot_path();
 
+    // Offscreen visual audit: Standalone Dedicated Zly Settings Window
+    if let Some(out_png) = screenshot_settings_win {
+        let scale = 2.0f32;
+        let w = (SETTINGS_W_LOGICAL * scale) as u32;
+        let h = (SETTINGS_H_LOGICAL * scale) as u32;
+        let mut sw = SettingsWindowState::new();
+        if let Some(sec) = settings_section_override {
+            sw.section = sec;
+        }
+        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
+            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
+                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
+            }
+            let mut scene = UiScene::default();
+            sw.build_scene(scale, &settings, false, [0.18, 0.14, 0.64, 0.72], false, 0.0, 1.0, 1.0, &mut scene);
+            scene
+        })
+        .expect("render settings window audit PNG");
+        return;
+    }
+
+    // Offscreen visual audit: Dedicated Wi-Fi & Bluetooth Popover
+    if let Some(out_png) = screenshot_network {
+        let scale = 2.0f32;
+        let w = (NET_W_LOGICAL * scale) as u32;
+        let h = (NET_H_LOGICAL * scale) as u32;
+        let mut np = NetworkPopoverState::new();
+        np.refresh();
+        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
+            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
+                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
+            }
+            let mut scene = UiScene::default();
+            np.build_scene(scale, &settings, [0.68, 0.05, 0.28, 0.56], false, 0.0, 1.0, 1.0, &mut scene);
+            scene
+        })
+        .expect("render network popover audit PNG");
+        return;
+    }
+
+    // Offscreen visual audit: Dedicated Audio Volume & Per-App Sound Mixer Popover
+    if let Some(out_png) = screenshot_audio {
+        Win32Platform::init_com_thread();
+        let scale = 2.0f32;
+        let w = (AUDIO_W_LOGICAL * scale) as u32;
+        let h = (AUDIO_H_LOGICAL * scale) as u32;
+        let mut ap = AudioPopoverState::new();
+        ap.refresh();
+        let mut icon_loader = AsyncIconLoader::spawn();
+        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
+            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
+                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
+            }
+            for sess in &ap.sessions {
+                if !sess.exe_path.is_empty()
+                    && let Some(bmp) = Win32Platform::extract_shell_bitmap(Path::new(&sess.exe_path), 256, false)
+                {
+                    renderer.upload_icon(queue, sess.exe_path.clone(), bmp.width, bmp.height, &bmp.rgba, bmp.dominant_rgb);
+                }
+            }
+            let mut scene = UiScene::default();
+            ap.build_scene(renderer, &mut icon_loader, scale, &settings, [0.70, 0.05, 0.28, 0.58], false, 0.0, 1.0, 1.0, &mut scene);
+            scene
+        })
+        .expect("render audio popover audit PNG");
+        return;
+    }
+
+    // Offscreen visual audit: System Health & Utilities Popover
+    if let Some(out_png) = screenshot_health {
+        let scale = 2.0f32;
+        let w = (HEALTH_W_LOGICAL * scale) as u32;
+        let h = (HEALTH_H_LOGICAL * scale) as u32;
+        let mut sampler = SystemHealthSampler::new();
+        let mut hp = HealthPopoverState::new();
+        hp.metrics = sampler.sample();
+        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
+            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
+                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
+            }
+            let mut scene = UiScene::default();
+            hp.build_scene(scale, &settings, [0.64, 0.05, 0.26, 0.46], false, 0.0, 1.0, 1.0, &mut scene);
+            scene
+        })
+        .expect("render health popover audit PNG");
+        return;
+    }
+
+    // Offscreen visual audit: System & Power Dropdown Menu
+    if let Some(out_png) = screenshot_power {
+        let scale = 2.0f32;
+        let w = (POWER_MENU_W_LOGICAL * scale) as u32;
+        let h = (POWER_MENU_H_LOGICAL * scale) as u32;
+        let mut pm = PowerMenuState::new();
+        pm.hovered = true;
+        pm.cursor_log = [100.0, 140.0];
+        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
+            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
+                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
+            }
+            let mut scene = UiScene::default();
+            pm.build_scene(scale, &settings, [0.02, 0.04, 0.22, 0.42], false, 0.0, 1.0, 1.0, &mut scene);
+            scene
+        })
+        .expect("render power menu audit PNG");
+        return;
+    }
+
     // Offscreen visual audit: Top Menu Bar
     if let Some(out_png) = screenshot_topbar {
         let scale = 2.0f32;
-        let log_w = 1280.0f32;
+        let log_w = 1440.0f32;
         let w = (log_w * scale) as u32;
         let h = (TOPBAR_H_LOGICAL * scale) as u32;
         let mut tb = TopBarState::new(log_w);
-        tb.active_app = "Antigravity".to_owned();
+        let mut sampler = SystemHealthSampler::new();
+        tb.active_app = "Obsidian".to_owned();
+        tb.health = sampler.sample();
         tb.hovered = true;
-        tb.cursor_log = [log_w - 170.0, 14.0];
+        tb.cursor_log = [log_w - 220.0, 14.0];
         render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
             if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
                 renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
@@ -7469,13 +8956,11 @@ fn main() {
         });
     }
 
-    let start_with_spotlight_open =
-        open_settings || browse_folder.is_some() || initial_query.is_some();
+    let start_with_spotlight_open = browse_folder.is_some() || initial_query.is_some();
+    let start_with_settings_open = open_settings;
 
     let mut state = AppState::new(table, indexing_done, settings, places);
-    if open_settings {
-        state.navigate_to(ViewMode::Settings, false);
-    } else if let Some(dir) = browse_folder {
+    if let Some(dir) = browse_folder {
         state.navigate_to(ViewMode::Folder(dir), false);
     }
     if let Some(q) = initial_query {
@@ -7547,6 +9032,34 @@ fn main() {
         notif: None,
         notif_state: NotificationState::new(),
         notif_dirty: false,
+        settings_win: None,
+        settings_win_state: SettingsWindowState::new(),
+        settings_win_scale: Spring::new(1.0, SpringParams::FLUID),
+        settings_win_opacity: Spring::new(1.0, SpringParams::SNAPPY),
+        settings_win_dirty: true,
+        net_pop: None,
+        net_pop_state: NetworkPopoverState::new(),
+        net_pop_scale: Spring::new(1.0, SpringParams::FLUID),
+        net_pop_opacity: Spring::new(1.0, SpringParams::SNAPPY),
+        net_pop_dirty: true,
+        audio_pop: None,
+        audio_pop_state: AudioPopoverState::new(),
+        audio_pop_scale: Spring::new(1.0, SpringParams::FLUID),
+        audio_pop_opacity: Spring::new(1.0, SpringParams::SNAPPY),
+        audio_pop_dirty: true,
+        health_pop: None,
+        health_pop_state: HealthPopoverState::new(),
+        health_pop_scale: Spring::new(1.0, SpringParams::FLUID),
+        health_pop_opacity: Spring::new(1.0, SpringParams::SNAPPY),
+        health_pop_dirty: true,
+        power_menu: None,
+        power_menu_state: PowerMenuState::new(),
+        power_menu_scale: Spring::new(1.0, SpringParams::FLUID),
+        power_menu_opacity: Spring::new(1.0, SpringParams::SNAPPY),
+        power_menu_dirty: true,
+        health_sampler: SystemHealthSampler::new(),
+        last_health_poll: Instant::now(),
+        last_desktop_rclick_phys: [240, 240],
         wpn_watcher: WpnNotificationWatcher::new(),
         last_notif_poll: Instant::now(),
         last_toast_hide_poll: Instant::now(),
@@ -7561,6 +9074,7 @@ fn main() {
         last_dock_frame: Instant::now(),
         game_yield_active: false,
         start_with_spotlight_open,
+        start_with_settings_open,
     };
     let _ = event_loop.run_app(&mut app);
 }

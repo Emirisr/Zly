@@ -1,15 +1,17 @@
-//! Authentic Retina macOS-inspired Liquid Glass Top Menu Bar (`32px` height, full monitor width).
+//! Authentic Retina macOS-inspired Modular Liquid Glass Top Menu Bar (`32px` height, full monitor width).
 //!
 //! Features:
-//! - Isolated GPU `RenderSlot` + 1:1 physical HiDPI swapchain -> zero tearing, zero blur
-//! - Pixel-snapped `Inter SemiBold` / `Inter Medium` typography + crisp 1px-AA SF-style vector icons:
-//!   Zly Prism Brand Mark, Search, Window Switcher, Wi-Fi 3-Arcs, Volume Speaker / Mute,
-//!   macOS Battery Gauge with live charge bar, Control Center Twin Toggle-Sliders, and Safe Quit
-//! - True hardware transparent Liquid Glass surface with cohesive translucent hover pills
+//! - De-duplicated defaults: Top Bar owns `Z` System/Power Menu + Active App + standalone `Settings`
+//!   (Dock owns Spotlight Search — ZERO 5x redundant entry points!)
+//! - Modular customizable widgets: Live CPU/RAM/Net System Health pill, Media Transport (`⏮ ⏯ ⏭`),
+//!   dedicated Wi-Fi & Bluetooth popover, dedicated Sound & Per-App Mixer popover, optional
+//!   standalone Volume Mixer icon, Battery Gauge, Control Center, Notification Center & Safe Quit!
+//! - 100% Unified Global Theme Color (`pal.surface` + `pal.border` + `pal.accent`).
 
 use zly_gpu::{UiQuad, UiScene, UiTextRun, srgb_rgba};
-use zly_win32::SystemStatus;
+use zly_win32::{SystemHealthMetrics, SystemStatus};
 
+use crate::health_popover::fmt_rate;
 use crate::storage::UserSettings;
 
 pub const TOPBAR_H_LOGICAL: f32 = 32.0;
@@ -32,14 +34,20 @@ impl TopBarHitRect {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TopBarAction {
+    TogglePowerMenu(f32),
+    OpenSettings,
     ToggleSpotlight,
     ToggleControlCenter,
     ToggleNotificationCenter,
+    ToggleNetworkPopover,
+    ToggleAudioPopover,
+    ToggleHealthPopover,
     ToggleSwitcher,
-    ToggleMute,
-    OpenSettings,
+    MediaPrev,
+    MediaPlayPause,
+    MediaNext,
     ToggleDock,
     QuitShell,
 }
@@ -50,6 +58,7 @@ pub struct TopBarState {
     pub hovered: bool,
     pub active_app: String,
     pub status: SystemStatus,
+    pub health: SystemHealthMetrics,
     pub volume_pct: u8,
     pub volume_muted: bool,
     pub unread_notifs: usize,
@@ -64,10 +73,11 @@ impl TopBarState {
             hovered: false,
             active_app: "Zly".to_owned(),
             status: zly_win32::Win32Shell::system_status(),
+            health: SystemHealthMetrics::default(),
             volume_pct: 50,
             volume_muted: false,
             unread_notifs: 0,
-            hit_rects: Vec::with_capacity(14),
+            hit_rects: Vec::with_capacity(20),
         }
     }
 
@@ -90,6 +100,7 @@ impl TopBarState {
         scene.quads.clear();
         scene.icon_sprites.clear();
         scene.preview_sprite = None;
+        scene.genie_sprite = None;
         scene.texts.clear();
         scene.caret = None;
         self.hit_rects.clear();
@@ -99,10 +110,9 @@ impl TopBarState {
         let h = TOPBAR_H_LOGICAL * s;
         let glass_mix = settings.topbar_glass_mix();
         let pal = settings.palette();
-        let hov_fill_a = if glass_mix > 0.15 { 0.42 } else { 1.0 };
-        let hov_bdr_a = if glass_mix > 0.15 { 0.24 } else { 1.0 };
+        let hov_fill_a = if glass_mix > 0.15 { 0.56 } else { 1.0 };
         let hov_bdr = if glass_mix > 0.15 {
-            srgb_rgba(0xFF, 0xFF, 0xFF, hov_bdr_a)
+            srgb_rgba(0xFF, 0xFF, 0xFF, 0.24)
         } else {
             srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], 1.0)
         };
@@ -124,27 +134,28 @@ impl TopBarState {
             scene.quads.push(UiQuad::backdrop_preview(w, h));
         }
 
-        // Full-width Top Bar surface (100% solid at 0% Matte; calm zero-glare glass above 0%)
+        // Full-width Top Bar surface using unified `pal.surface` (NEVER near-black canvas!)
+        // so switching Theme Color immediately transforms Top Bar in perfect harmony with Dock & Windows!
         scene.quads.push(UiQuad::squircle(
             0.0,
             0.0,
             w,
             h,
             0.0,
-            srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 1.0),
+            srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
             [0.0; 4],
             0.0,
             if glass_mix > 0.005 { 1.0 } else { 0.0 },
         ));
-        // Crisp 1px bottom hairline divider (delicate translucent glass edge when liquid > 0)
+        // Crisp 1px themed bottom hairline divider
         scene.quads.push(UiQuad::squircle(
             0.0,
             h - 1.0 * s,
             w,
             1.0 * s,
             0.0,
-            if glass_mix > 0.10 {
-                srgb_rgba(0xFF, 0xFF, 0xFF, 0.11)
+            if glass_mix > 0.12 {
+                srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], 0.55)
             } else {
                 srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
             },
@@ -153,16 +164,16 @@ impl TopBarState {
             0.0,
         ));
 
-        // === LEFT CLUSTER: [Zly Vector Brand Mark]  Active App  |  Spotlight  Windows  Dock  Settings ===
-        let mut x_log = 10.0f32;
+        // === LEFT CLUSTER: [Z System/Power Menu]  Active App  |  Settings  (optional Windows/Dock/Search) ===
+        let mut x_log = 8.0f32;
 
-        // 1. Zly Flat 2D Vector Brand Mark (Retina 16px)
+        // 1. Zly Flat 2D Brand Mark -> System & Power Menu (Apple-menu style!)
         let brand_r = TopBarHitRect {
             x: x_log,
             y: 3.0,
             w: 30.0,
             h: 26.0,
-            action: TopBarAction::OpenSettings,
+            action: TopBarAction::TogglePowerMenu(x_log),
         };
         let b_hov = self.hovered && brand_r.contains(self.cursor_log[0], self.cursor_log[1]);
         if b_hov {
@@ -183,25 +194,25 @@ impl TopBarState {
             (brand_r.y + 5.0) * s,
             16.0 * s,
             15,
-            srgb_rgba(0xF4, 0xF4, 0xF5, 0.98),
+            srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 1.0),
         ));
         self.hit_rects.push(brand_r);
         x_log += 36.0;
 
-        // 2. Active Foreground App Name (crisp Retina Inter SemiBold!)
-        let app_label = if self.active_app.len() > 24 {
-            format!("{}...", &self.active_app[..21])
+        // 2. Active Foreground App Name
+        let app_label = if self.active_app.len() > 22 {
+            format!("{}...", &self.active_app[..19])
         } else {
             self.active_app.clone()
         };
-        let app_w = (app_label.len() as f32 * 8.4 + 14.0).clamp(58.0, 224.0);
+        let app_w = (app_label.len() as f32 * 8.2 + 12.0).clamp(52.0, 210.0);
         scene.texts.push(
             UiTextRun::single_line(
                 app_label,
                 x_log * s,
                 7.0 * s,
                 app_w * s,
-                13.5 * s,
+                13.2 * s,
                 18.0 * s,
                 TEXT_PRIMARY,
             )
@@ -209,13 +220,20 @@ impl TopBarState {
         );
         x_log += app_w + 4.0;
 
-        // 3. Clean macOS Menu Items
-        for (label, w_btn, act) in [
-            ("Spotlight", 70.0f32, TopBarAction::ToggleSpotlight),
-            ("Windows", 68.0f32, TopBarAction::ToggleSwitcher),
-            ("Dock", 48.0f32, TopBarAction::ToggleDock),
-            ("Settings", 64.0f32, TopBarAction::OpenSettings),
-        ] {
+        // 3. Dedicated Settings Button (Left-click: Zly Settings · Right-click: Power Menu!)
+        let mut left_items: Vec<(&str, f32, TopBarAction)> =
+            vec![("Settings", 64.0, TopBarAction::OpenSettings)];
+        if settings.show_topbar_switcher {
+            left_items.push(("Windows", 68.0, TopBarAction::ToggleSwitcher));
+        }
+        if settings.show_topbar_dock_btn {
+            left_items.push(("Dock", 48.0, TopBarAction::ToggleDock));
+        }
+        if settings.show_topbar_search {
+            left_items.push(("Spotlight", 70.0, TopBarAction::ToggleSpotlight));
+        }
+
+        for (label, w_btn, act) in left_items {
             let r = TopBarHitRect {
                 x: x_log,
                 y: 3.0,
@@ -243,7 +261,7 @@ impl TopBarState {
                     r.x * s,
                     7.5 * s,
                     r.w * s,
-                    13.0 * s,
+                    12.8 * s,
                     17.0 * s,
                     if hov || glass_mix > 0.35 {
                         TEXT_PRIMARY
@@ -257,10 +275,10 @@ impl TopBarState {
             x_log += w_btn + 4.0;
         }
 
-        // === RIGHT CLUSTER (right-to-left): [Quit] [Date & Clock] [Control Center] [Battery] [Vol] [Wi-Fi] [Switcher] [Search] ===
-        let mut rx = self.width_log - 10.0;
+        // === RIGHT CLUSTER (right-to-left) ===
+        let mut rx = self.width_log - 8.0;
 
-        // 1. Safe Quit ("×")
+        // 1. Emergency Safe Quit ("×") — restores Windows Taskbar immediately
         let quit_w = 26.0;
         rx -= quit_w;
         let quit_r = TopBarHitRect {
@@ -278,7 +296,7 @@ impl TopBarState {
                 quit_r.w * s,
                 quit_r.h * s,
                 6.0 * s,
-                srgb_rgba(0x2D, 0x18, 0x1A, 0.90),
+                srgb_rgba(0x2D, 0x18, 0x1A, 0.92),
                 srgb_rgba(0x55, 0x26, 0x2A, 0.95),
                 1.0 * s,
                 0.0,
@@ -296,17 +314,16 @@ impl TopBarState {
             },
         ));
         self.hit_rects.push(quit_r);
-        rx -= 8.0;
+        rx -= 6.0;
 
-        // 2. Live Date & Clock Pill -> Opens Zly Liquid Glass Notification Center (`Bildirim Yöneticisi`)!
-        //    100% centered inside its exact hover pill box (ZERO left/right alignment drift!).
+        // 2. Date & Clock -> Notification Center
         let clock_text = if settings.show_topbar_date {
             format!("{}  {}", self.status.date_str, self.status.time_str)
         } else {
             self.status.time_str.clone()
         };
         let extra_dot_w = if self.unread_notifs > 0 { 12.0 } else { 0.0 };
-        let clock_w = if settings.show_topbar_date { 142.0 } else { 58.0 } + extra_dot_w;
+        let clock_w = if settings.show_topbar_date { 138.0 } else { 56.0 } + extra_dot_w;
         rx -= clock_w;
         let clock_r = TopBarHitRect {
             x: rx,
@@ -335,7 +352,7 @@ impl TopBarState {
                 clock_r.x * s,
                 7.5 * s,
                 (clock_r.w - extra_dot_w) * s,
-                13.0 * s,
+                12.8 * s,
                 17.0 * s,
                 TEXT_PRIMARY,
             )
@@ -344,22 +361,22 @@ impl TopBarState {
         );
         if self.unread_notifs > 0 {
             scene.quads.push(UiQuad::squircle(
-                (clock_r.x + clock_r.w - 12.0) * s,
+                (clock_r.x + clock_r.w - 11.0) * s,
                 13.0 * s,
                 6.0 * s,
                 6.0 * s,
                 3.0 * s,
-                srgb_rgba(0xFF, 0x5F, 0x56, 1.0),
+                srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 1.0),
                 [0.0; 4],
                 0.0,
                 0.0,
             ));
         }
         self.hit_rects.push(clock_r);
-        rx -= 8.0;
+        rx -= 6.0;
 
-        // 3. Authentic Apple macOS Control Center Twin Toggle-Sliders Vector Icon (16px)
-        let cc_w = 30.0;
+        // 3. Control Center Twin Toggle-Sliders
+        let cc_w = 28.0;
         rx -= cc_w;
         let cc_r = TopBarHitRect {
             x: rx,
@@ -383,7 +400,7 @@ impl TopBarState {
             ));
         }
         scene.quads.push(UiQuad::glyph(
-            (cc_r.x + 7.0) * s,
+            (cc_r.x + 6.0) * s,
             (cc_r.y + 5.0) * s,
             16.0 * s,
             20,
@@ -394,18 +411,18 @@ impl TopBarState {
             },
         ));
         self.hit_rects.push(cc_r);
-        rx -= 6.0;
+        rx -= 4.0;
 
-        // 4. macOS Battery Vector Shell + Live Fill Level Bar + Optional %
+        // 4. Battery Gauge -> System Health Popover
         if let Some(pct) = self.status.battery_percent {
-            let bat_w = if settings.show_topbar_battery { 68.0 } else { 30.0 };
+            let bat_w = if settings.show_topbar_battery { 66.0 } else { 30.0 };
             rx -= bat_w;
             let bat_r = TopBarHitRect {
                 x: rx,
                 y: 3.0,
                 w: bat_w,
                 h: 26.0,
-                action: TopBarAction::ToggleControlCenter,
+                action: TopBarAction::ToggleHealthPopover,
             };
             let bat_hov = self.hovered && bat_r.contains(self.cursor_log[0], self.cursor_log[1]);
             if bat_hov {
@@ -427,8 +444,8 @@ impl TopBarState {
                         format!("{pct}%"),
                         (bat_r.x + 2.0) * s,
                         7.5 * s,
-                        36.0 * s,
-                        12.5 * s,
+                        35.0 * s,
+                        12.2 * s,
                         16.0 * s,
                         if glass_mix > 0.35 {
                             TEXT_PRIMARY
@@ -450,7 +467,7 @@ impl TopBarState {
             ));
             let fill_frac = (pct as f32 / 100.0).clamp(0.08, 1.0);
             let fill_col = if self.status.is_charging {
-                srgb_rgba(0x5E, 0xC2, 0x8B, 0.98)
+                srgb_rgba(0x34, 0xD3, 0x99, 0.98)
             } else if pct <= 20 {
                 srgb_rgba(0xF0, 0x71, 0x78, 0.98)
             } else {
@@ -468,164 +485,283 @@ impl TopBarState {
                 0.0,
             ));
             self.hit_rects.push(bat_r);
+            rx -= 4.0;
+        }
+
+        // 5. Speaker Volume Icon -> Dedicated Sound & Per-App Mixer Popover (Right-click = Mute!)
+        if settings.show_topbar_volume {
+            let vol_w = 28.0;
+            rx -= vol_w;
+            let vol_r = TopBarHitRect {
+                x: rx,
+                y: 3.0,
+                w: vol_w,
+                h: 26.0,
+                action: TopBarAction::ToggleAudioPopover,
+            };
+            let v_hov = self.hovered && vol_r.contains(self.cursor_log[0], self.cursor_log[1]);
+            if v_hov {
+                scene.quads.push(UiQuad::squircle(
+                    vol_r.x * s,
+                    vol_r.y * s,
+                    vol_r.w * s,
+                    vol_r.h * s,
+                    6.0 * s,
+                    srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], hov_fill_a),
+                    hov_bdr,
+                    1.0 * s,
+                    0.0,
+                ));
+            }
+            scene.quads.push(UiQuad::glyph(
+                (vol_r.x + 6.0) * s,
+                (vol_r.y + 5.0) * s,
+                16.0 * s,
+                if self.volume_muted || self.volume_pct == 0 {
+                    18
+                } else {
+                    17
+                },
+                if self.volume_muted {
+                    srgb_rgba(0xF0, 0x71, 0x78, 0.92)
+                } else if v_hov {
+                    srgb_rgba(0xFF, 0xFF, 0xFF, 1.0)
+                } else {
+                    srgb_rgba(0xE4, 0xE4, 0xEC, 0.95)
+                },
+            ));
+            self.hit_rects.push(vol_r);
+            rx -= 3.0;
+        }
+
+        // 6. Customizable Standalone Volume Mixer Icon (3 vertical precision faders!)
+        if settings.show_topbar_mixer_icon {
+            let mx_w = 28.0;
+            rx -= mx_w;
+            let mx_r = TopBarHitRect {
+                x: rx,
+                y: 3.0,
+                w: mx_w,
+                h: 26.0,
+                action: TopBarAction::ToggleAudioPopover,
+            };
+            let mx_hov = self.hovered && mx_r.contains(self.cursor_log[0], self.cursor_log[1]);
+            if mx_hov {
+                scene.quads.push(UiQuad::squircle(
+                    mx_r.x * s,
+                    mx_r.y * s,
+                    mx_r.w * s,
+                    mx_r.h * s,
+                    6.0 * s,
+                    srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], hov_fill_a),
+                    hov_bdr,
+                    1.0 * s,
+                    0.0,
+                ));
+            }
+            scene.quads.push(UiQuad::glyph(
+                (mx_r.x + 6.5) * s,
+                (mx_r.y + 5.5) * s,
+                15.0 * s,
+                24,
+                if mx_hov {
+                    srgb_rgba(0xFF, 0xFF, 0xFF, 1.0)
+                } else {
+                    srgb_rgba(0xD4, 0xD4, 0xDC, 0.92)
+                },
+            ));
+            self.hit_rects.push(mx_r);
+            rx -= 3.0;
+        }
+
+        // 7. Wi-Fi 3-Arc Icon -> Dedicated Wi-Fi & Bluetooth Popover (NEVER Control Center!)
+        if settings.show_topbar_wifi {
+            let wifi_w = 28.0;
+            rx -= wifi_w;
+            let wifi_r = TopBarHitRect {
+                x: rx,
+                y: 3.0,
+                w: wifi_w,
+                h: 26.0,
+                action: TopBarAction::ToggleNetworkPopover,
+            };
+            let w_hov = self.hovered && wifi_r.contains(self.cursor_log[0], self.cursor_log[1]);
+            if w_hov {
+                scene.quads.push(UiQuad::squircle(
+                    wifi_r.x * s,
+                    wifi_r.y * s,
+                    wifi_r.w * s,
+                    wifi_r.h * s,
+                    6.0 * s,
+                    srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], hov_fill_a),
+                    hov_bdr,
+                    1.0 * s,
+                    0.0,
+                ));
+            }
+            scene.quads.push(UiQuad::glyph(
+                (wifi_r.x + 6.0) * s,
+                (wifi_r.y + 5.0) * s,
+                16.0 * s,
+                16,
+                if w_hov {
+                    srgb_rgba(0xFF, 0xFF, 0xFF, 1.0)
+                } else {
+                    srgb_rgba(0xE4, 0xE4, 0xEC, 0.95)
+                },
+            ));
+            self.hit_rects.push(wifi_r);
+            rx -= 4.0;
+        }
+
+        // 8. Compact Media Transport Controls (`⏮ ⏯ ⏭`) — customizable!
+        if settings.show_topbar_media && rx > x_log + 220.0 {
+            let btn_w = 22.0f32;
+            for (glyph, act) in [
+                (30u32, TopBarAction::MediaNext),
+                (28u32, TopBarAction::MediaPlayPause),
+                (29u32, TopBarAction::MediaPrev),
+            ] {
+                rx -= btn_w;
+                let r = TopBarHitRect {
+                    x: rx,
+                    y: 3.0,
+                    w: btn_w,
+                    h: 26.0,
+                    action: act,
+                };
+                let hov = self.hovered && r.contains(self.cursor_log[0], self.cursor_log[1]);
+                if hov {
+                    scene.quads.push(UiQuad::squircle(
+                        r.x * s,
+                        r.y * s,
+                        r.w * s,
+                        r.h * s,
+                        5.0 * s,
+                        srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], hov_fill_a),
+                        hov_bdr,
+                        1.0 * s,
+                        0.0,
+                    ));
+                }
+                scene.quads.push(UiQuad::glyph(
+                    (r.x + 4.5) * s,
+                    (r.y + 6.5) * s,
+                    13.0 * s,
+                    glyph,
+                    if hov {
+                        srgb_rgba(0xFF, 0xFF, 0xFF, 1.0)
+                    } else {
+                        srgb_rgba(0xC8, 0xC8, 0xD4, 0.90)
+                    },
+                ));
+                self.hit_rects.push(r);
+                rx -= 1.0;
+            }
             rx -= 6.0;
         }
 
-        // 5. Real Vector Speaker / Volume Waves Icon (16px, click toggles Mute!)
-        let vol_w = 28.0;
-        rx -= vol_w;
-        let vol_r = TopBarHitRect {
-            x: rx,
-            y: 3.0,
-            w: vol_w,
-            h: 26.0,
-            action: TopBarAction::ToggleMute,
-        };
-        let v_hov = self.hovered && vol_r.contains(self.cursor_log[0], self.cursor_log[1]);
-        if v_hov {
+        // 9. Live System Health Telemetry Pill (CPU% · RAM% + optional Net ↓/↑) -> Health Popover!
+        if settings.show_topbar_health && rx > x_log + 160.0 {
+            let health_txt = if settings.show_topbar_net {
+                format!(
+                    "CPU {}% · RAM {}% · ↓{}",
+                    self.health.cpu_percent,
+                    self.health.ram_percent,
+                    fmt_rate(self.health.net_down_kbps)
+                )
+            } else {
+                format!(
+                    "CPU {}% · RAM {}%",
+                    self.health.cpu_percent, self.health.ram_percent
+                )
+            };
+            let pill_w = (health_txt.len() as f32 * 6.8 + 30.0).clamp(124.0, 240.0);
+            rx -= pill_w;
+            let hr = TopBarHitRect {
+                x: rx,
+                y: 3.0,
+                w: pill_w,
+                h: 26.0,
+                action: TopBarAction::ToggleHealthPopover,
+            };
+            let h_hov = self.hovered && hr.contains(self.cursor_log[0], self.cursor_log[1]);
             scene.quads.push(UiQuad::squircle(
-                vol_r.x * s,
-                vol_r.y * s,
-                vol_r.w * s,
-                vol_r.h * s,
+                hr.x * s,
+                hr.y * s,
+                hr.w * s,
+                hr.h * s,
                 6.0 * s,
-                srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], hov_fill_a),
-                hov_bdr,
+                if h_hov {
+                    srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], hov_fill_a)
+                } else {
+                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], if glass_mix > 0.15 { 0.44 } else { 0.92 })
+                },
+                if h_hov {
+                    hov_bdr
+                } else {
+                    srgb_rgba(pal.border[0], pal.border[1], pal.border[2], if glass_mix > 0.15 { 0.45 } else { 1.0 })
+                },
                 1.0 * s,
                 0.0,
             ));
+            scene.quads.push(UiQuad::glyph(
+                (hr.x + 8.0) * s,
+                (hr.y + 6.5) * s,
+                13.0 * s,
+                25,
+                srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.98),
+            ));
+            scene.texts.push(UiTextRun::single_line(
+                health_txt,
+                (hr.x + 25.0) * s,
+                7.8 * s,
+                (hr.w - 30.0) * s,
+                11.6 * s,
+                15.0 * s,
+                if h_hov { TEXT_PRIMARY } else { TEXT_SECONDARY },
+            ));
+            self.hit_rects.push(hr);
+            rx -= 6.0;
         }
-        scene.quads.push(UiQuad::glyph(
-            (vol_r.x + 6.0) * s,
-            (vol_r.y + 5.0) * s,
-            16.0 * s,
-            if self.volume_muted || self.volume_pct == 0 {
-                18
-            } else {
-                17
-            },
-            if self.volume_muted {
-                srgb_rgba(0xA1, 0xA1, 0xAA, 0.85)
-            } else if v_hov {
-                srgb_rgba(0xFF, 0xFF, 0xFF, 1.0)
-            } else {
-                srgb_rgba(0xE4, 0xE4, 0xEC, 0.95)
-            },
-        ));
-        self.hit_rects.push(vol_r);
-        rx -= 4.0;
 
-        // 6. Real Vector Wi-Fi 3-Arc Icon (16px)
-        let wifi_w = 28.0;
-        rx -= wifi_w;
-        let wifi_r = TopBarHitRect {
-            x: rx,
-            y: 3.0,
-            w: wifi_w,
-            h: 26.0,
-            action: TopBarAction::ToggleControlCenter,
-        };
-        let w_hov = self.hovered && wifi_r.contains(self.cursor_log[0], self.cursor_log[1]);
-        if w_hov {
-            scene.quads.push(UiQuad::squircle(
-                wifi_r.x * s,
-                wifi_r.y * s,
-                wifi_r.w * s,
-                wifi_r.h * s,
-                6.0 * s,
-                srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], hov_fill_a),
-                hov_bdr,
-                1.0 * s,
-                0.0,
-            ));
-        }
-        scene.quads.push(UiQuad::glyph(
-            (wifi_r.x + 6.0) * s,
-            (wifi_r.y + 5.0) * s,
-            16.0 * s,
-            16,
-            if w_hov {
-                srgb_rgba(0xFF, 0xFF, 0xFF, 1.0)
-            } else {
-                srgb_rgba(0xE4, 0xE4, 0xEC, 0.95)
-            },
-        ));
-        self.hit_rects.push(wifi_r);
-        rx -= 4.0;
-
-        // 7. Window Switcher Vector Icon (`Alt + \``)
-        let sw_w = 28.0;
-        rx -= sw_w;
-        let sw_r = TopBarHitRect {
-            x: rx,
-            y: 3.0,
-            w: sw_w,
-            h: 26.0,
-            action: TopBarAction::ToggleSwitcher,
-        };
-        let sw_hov = self.hovered && sw_r.contains(self.cursor_log[0], self.cursor_log[1]);
-        if sw_hov {
-            scene.quads.push(UiQuad::squircle(
-                sw_r.x * s,
-                sw_r.y * s,
-                sw_r.w * s,
-                sw_r.h * s,
-                6.0 * s,
-                srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], hov_fill_a),
-                hov_bdr,
-                1.0 * s,
-                0.0,
-            ));
-        }
-        scene.quads.push(UiQuad::glyph(
-            (sw_r.x + 6.5) * s,
-            (sw_r.y + 5.5) * s,
-            15.0 * s,
-            21,
-            if sw_hov {
-                srgb_rgba(0xFF, 0xFF, 0xFF, 1.0)
-            } else {
-                srgb_rgba(0xD4, 0xD4, 0xDC, 0.92)
-            },
-        ));
-        self.hit_rects.push(sw_r);
-        rx -= 4.0;
-
-        // 8. Spotlight Search Magnifying Glass Vector Icon (`Alt + Space`)
-        let search_w = 28.0;
-        rx -= search_w;
-        let search_r = TopBarHitRect {
-            x: rx,
-            y: 3.0,
-            w: search_w,
-            h: 26.0,
-            action: TopBarAction::ToggleSpotlight,
-        };
-        let s_hov = self.hovered && search_r.contains(self.cursor_log[0], self.cursor_log[1]);
-        if s_hov {
-            scene.quads.push(UiQuad::squircle(
-                search_r.x * s,
-                search_r.y * s,
-                search_r.w * s,
-                search_r.h * s,
-                6.0 * s,
-                srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], hov_fill_a),
-                hov_bdr,
-                1.0 * s,
-                0.0,
-            ));
-        }
-        scene.quads.push(UiQuad::glyph(
-            (search_r.x + 6.5) * s,
-            (search_r.y + 5.5) * s,
-            15.0 * s,
-            1,
+        // 10. Optional Search Magnifying Glass Icon (OFF by default — Dock owns Search!)
+        if settings.show_topbar_search && rx > x_log + 32.0 {
+            let search_w = 28.0;
+            rx -= search_w;
+            let search_r = TopBarHitRect {
+                x: rx,
+                y: 3.0,
+                w: search_w,
+                h: 26.0,
+                action: TopBarAction::ToggleSpotlight,
+            };
+            let s_hov = self.hovered && search_r.contains(self.cursor_log[0], self.cursor_log[1]);
             if s_hov {
-                srgb_rgba(0xFF, 0xFF, 0xFF, 1.0)
-            } else {
-                srgb_rgba(0xE4, 0xE4, 0xEC, 0.95)
-            },
-        ));
-        self.hit_rects.push(search_r);
+                scene.quads.push(UiQuad::squircle(
+                    search_r.x * s,
+                    search_r.y * s,
+                    search_r.w * s,
+                    search_r.h * s,
+                    6.0 * s,
+                    srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], hov_fill_a),
+                    hov_bdr,
+                    1.0 * s,
+                    0.0,
+                ));
+            }
+            scene.quads.push(UiQuad::glyph(
+                (search_r.x + 6.5) * s,
+                (search_r.y + 5.5) * s,
+                15.0 * s,
+                1,
+                if s_hov {
+                    srgb_rgba(0xFF, 0xFF, 0xFF, 1.0)
+                } else {
+                    srgb_rgba(0xD4, 0xD4, 0xDC, 0.92)
+                },
+            ));
+            self.hit_rects.push(search_r);
+        }
     }
 }

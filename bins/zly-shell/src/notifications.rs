@@ -401,12 +401,12 @@ impl NotificationState {
             srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
         };
 
-        // Do Not Disturb Pill
+        // Sculpted Rounded-Rectangle Do Not Disturb Button (`6px` radius — NEVER ellipse/capsule!)
         let dnd_hit = NotifHit {
-            x: px + pw - 154.0,
-            y: py + 11.0,
+            x: px + pw - 156.0,
+            y: py + 10.0,
             w: 74.0,
-            h: 24.0,
+            h: 26.0,
             action: NotifAction::ToggleDoNotDisturb,
         };
         let dnd_hov = self.hovered && dnd_hit.contains(self.cursor_log[0], self.cursor_log[1]);
@@ -415,15 +415,19 @@ impl NotificationState {
             dnd_hit.y * s,
             dnd_hit.w * s,
             dnd_hit.h * s,
-            12.0 * s,
+            6.0 * s,
             if self.do_not_disturb {
-                srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.45)
+                srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.34)
             } else if dnd_hov {
                 srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], btn_a)
             } else {
                 srgb_rgba(pal.card[0], pal.card[1], pal.card[2], btn_a)
             },
-            btn_bdr,
+            if self.do_not_disturb {
+                srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.78)
+            } else {
+                btn_bdr
+            },
             1.0 * s,
             0.0,
         ));
@@ -431,9 +435,9 @@ impl NotificationState {
             UiTextRun::single_line(
                 if self.do_not_disturb { "DND On" } else { "DND Off" }.to_owned(),
                 dnd_hit.x * s,
-                (dnd_hit.y + 4.5) * s,
+                (dnd_hit.y + 5.5) * s,
                 dnd_hit.w * s,
-                11.0 * s,
+                11.2 * s,
                 15.0 * s,
                 TEXT_PRIMARY,
             )
@@ -441,12 +445,12 @@ impl NotificationState {
         );
         self.hits.push(dnd_hit);
 
-        // Clear All Pill
+        // Sculpted Rounded-Rectangle Clear All Button (`6px` radius — identical height & calm style!)
         let clr_hit = NotifHit {
             x: px + pw - 74.0,
-            y: py + 11.0,
+            y: py + 10.0,
             w: 60.0,
-            h: 24.0,
+            h: 26.0,
             action: NotifAction::ClearAllHistory,
         };
         let clr_hov = self.hovered && clr_hit.contains(self.cursor_log[0], self.cursor_log[1]);
@@ -455,7 +459,7 @@ impl NotificationState {
             clr_hit.y * s,
             clr_hit.w * s,
             clr_hit.h * s,
-            12.0 * s,
+            6.0 * s,
             if clr_hov {
                 srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], btn_a)
             } else {
@@ -469,11 +473,11 @@ impl NotificationState {
             UiTextRun::single_line(
                 "Clear".to_owned(),
                 clr_hit.x * s,
-                (clr_hit.y + 4.5) * s,
+                (clr_hit.y + 5.5) * s,
                 clr_hit.w * s,
-                11.0 * s,
+                11.2 * s,
                 15.0 * s,
-                TEXT_SECONDARY,
+                if clr_hov { TEXT_PRIMARY } else { TEXT_SECONDARY },
             )
             .centered(),
         );
