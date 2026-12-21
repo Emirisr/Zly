@@ -94,7 +94,7 @@ impl TopBarState {
         let s = scale;
         let w = self.width_log * s;
         let h = TOPBAR_H_LOGICAL * s;
-        let glass_mix = settings.global_glass_mix();
+        let glass_mix = settings.topbar_glass_mix();
         let pal = settings.palette();
         let hov_fill_a = if glass_mix > 0.15 { 0.42 } else { 1.0 };
         let hov_bdr_a = if glass_mix > 0.15 { 0.24 } else { 1.0 };

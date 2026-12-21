@@ -187,8 +187,16 @@ pub struct UserSettings {
     pub dock_theme: SurfaceTheme,
     /// Dock base icon size in logical px (`36..=68`, default `48`).
     pub dock_icon_size: u8,
-    /// Dock Gaussian magnification intensity (`0..=100`, default `55`).
+    /// Master toggle for Dock hover magnification (`true` by default).
+    pub dock_mag_enabled: bool,
+    /// Dock hover magnification strength (`0..=100`, default `65`).
     pub dock_magnification: u8,
+    /// Dock magnification wave spread (`10..=100`: Focused single icon -> Wide macOS wave, default `48`).
+    pub dock_mag_spread: u8,
+    /// Dock hover icon lift height in logical px (`0..=20`, default `10`).
+    pub dock_mag_lift: u8,
+    /// Dedicated calm Top Menu Bar glass translucency (`0..=100`, default `25` — zero white glare!).
+    pub topbar_glass_percent: u8,
     pub show_topbar_battery: bool,
     pub show_topbar_date: bool,
     pub show_hidden: bool,
@@ -204,18 +212,22 @@ impl Default for UserSettings {
             squircle_icons: false,
             glass_mode: GlassMode::CarbonGlass,
             liquid_percent: 28,
-            dock_liquid_percent: 28,
+            dock_liquid_percent: 38,
             surface_theme: SurfaceTheme::AegisCarbon,
             dock_theme: SurfaceTheme::AegisCarbon,
             dock_icon_size: 48,
-            dock_magnification: 55,
+            dock_mag_enabled: true,
+            dock_magnification: 65,
+            dock_mag_spread: 48,
+            dock_mag_lift: 10,
+            topbar_glass_percent: 25,
             show_topbar_battery: true,
             show_topbar_date: true,
             show_hidden: false,
             show_topbar: true,
             show_dock: true,
             hide_native_taskbar: true,
-            style_external_windows: true,
+            style_external_windows: false,
         }
     }
 }
@@ -229,6 +241,11 @@ impl UserSettings {
     #[inline]
     pub fn dock_glass_mix(&self) -> f32 {
         (self.dock_liquid_percent as f32 / 100.0).clamp(0.0, 1.0)
+    }
+
+    #[inline]
+    pub fn topbar_glass_mix(&self) -> f32 {
+        (self.topbar_glass_percent as f32 / 100.0).clamp(0.0, 1.0)
     }
 
     #[inline]
@@ -295,8 +312,18 @@ pub fn load_settings() -> UserSettings {
                 "dock_icon_size" => {
                     s.dock_icon_size = v.trim().parse::<u8>().unwrap_or(48).clamp(36, 68)
                 }
+                "dock_mag_enabled" => s.dock_mag_enabled = b,
                 "dock_magnification" => {
-                    s.dock_magnification = v.trim().parse::<u8>().unwrap_or(55).min(100)
+                    s.dock_magnification = v.trim().parse::<u8>().unwrap_or(65).min(100)
+                }
+                "dock_mag_spread" => {
+                    s.dock_mag_spread = v.trim().parse::<u8>().unwrap_or(48).clamp(10, 100)
+                }
+                "dock_mag_lift" => {
+                    s.dock_mag_lift = v.trim().parse::<u8>().unwrap_or(10).min(20)
+                }
+                "topbar_glass_percent" => {
+                    s.topbar_glass_percent = v.trim().parse::<u8>().unwrap_or(25).min(100)
                 }
                 "show_topbar_battery" => s.show_topbar_battery = b,
                 "show_topbar_date" => s.show_topbar_date = b,
@@ -304,7 +331,7 @@ pub fn load_settings() -> UserSettings {
                 "show_topbar" => s.show_topbar = b,
                 "show_dock" => s.show_dock = b,
                 "hide_native_taskbar" if version >= 2 => s.hide_native_taskbar = b,
-                "style_external_windows" if version >= 2 => s.style_external_windows = b,
+                "style_external_windows" if version >= 5 => s.style_external_windows = b,
                 _ => {}
             }
         }
@@ -316,7 +343,7 @@ pub fn save_settings(s: &UserSettings) {
     let dir = config_dir();
     let _ = fs::create_dir_all(&dir);
     let body = format!(
-        "settings_version=4\nsquircle_icons={}\nglass_mode={}\nliquid_percent={}\ndock_liquid_percent={}\nsurface_theme={}\ndock_theme={}\ndock_icon_size={}\ndock_magnification={}\nshow_topbar_battery={}\nshow_topbar_date={}\nshow_hidden={}\nshow_topbar={}\nshow_dock={}\nhide_native_taskbar={}\nstyle_external_windows={}\n",
+        "settings_version=5\nsquircle_icons={}\nglass_mode={}\nliquid_percent={}\ndock_liquid_percent={}\nsurface_theme={}\ndock_theme={}\ndock_icon_size={}\ndock_mag_enabled={}\ndock_magnification={}\ndock_mag_spread={}\ndock_mag_lift={}\ntopbar_glass_percent={}\nshow_topbar_battery={}\nshow_topbar_date={}\nshow_hidden={}\nshow_topbar={}\nshow_dock={}\nhide_native_taskbar={}\nstyle_external_windows={}\n",
         if s.squircle_icons { 1 } else { 0 },
         s.glass_mode.as_u8(),
         s.liquid_percent,
@@ -324,7 +351,11 @@ pub fn save_settings(s: &UserSettings) {
         s.surface_theme.as_u8(),
         s.dock_theme.as_u8(),
         s.dock_icon_size,
+        if s.dock_mag_enabled { 1 } else { 0 },
         s.dock_magnification,
+        s.dock_mag_spread,
+        s.dock_mag_lift,
+        s.topbar_glass_percent,
         if s.show_topbar_battery { 1 } else { 0 },
         if s.show_topbar_date { 1 } else { 0 },
         if s.show_hidden { 1 } else { 0 },

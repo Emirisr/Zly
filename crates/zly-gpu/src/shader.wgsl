@@ -66,23 +66,13 @@ fn lin_to_srgb(c: vec3<f32>) -> vec3<f32> {
 fn apply_macos_window_transform(pos: vec2<f32>) -> vec2<f32> {
     let vp = globals.viewport;
     let center = vp * 0.5;
-    var p = center + (pos - center) * globals.win_anim.x;
-
-    let genie = clamp(globals.win_anim.z, 0.0, 1.0);
-    if (genie > 0.001) {
-        let ny = clamp(p.y / max(vp.y, 1.0), 0.0, 1.0);
-        let stage1 = smoothstep(0.0, 0.58, genie);
-        let stage2 = smoothstep(0.26, 1.0, genie);
-
-        let waist = ny * ny * (3.0 - 2.0 * ny);
-        let width_scale = mix(1.0, 0.14, stage1 * waist) * mix(1.0, 0.24, stage2 * stage2);
-        p.x = center.x + (p.x - center.x) * width_scale;
-
-        let top_drop = stage2 * stage2 * vp.y * 0.88;
-        let bot_drop = stage1 * vp.y * 0.14 + stage2 * vp.y * 0.10;
-        let y_mapped = mix(top_drop, vp.y + bot_drop, ny);
-        p.y = mix(p.y, y_mapped, smoothstep(0.0, 0.85, genie));
-    }
+    // Silky distortion-free macOS Scale-Glide minimize/open transform
+    // (100% identical to `sprite_shader.wgsl` -> ZERO diagonal triangle tearing or icon desync!)
+    let g = clamp(globals.win_anim.z, 0.0, 1.0);
+    let ease = g * g * (3.0 - 2.0 * g);
+    let scale = globals.win_anim.x * mix(1.0, 0.74, ease);
+    var p = center + (pos - center) * scale;
+    p.y += ease * vp.y * 0.24;
     return p;
 }
 
@@ -300,28 +290,32 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             let bot_depth = select(0.0, smoothstep(0.62, 1.0, ny_norm) * 0.014, has_bevel);
 
             if (eff_mix > 0.005) {
-                // TRUE CRYSTAL TRANSPARENCY + REAL OPTICAL REFLECTION (ZERO artificial white fog!)
-                let body_tint = mix(col, env_refract * 0.36 + col * 0.32, smoothstep(0.20, 1.0, eff_mix));
-                let refl_contrib = mix(env_refract, env_reflect * 1.25, 0.62) * fresnel * (0.75 + 0.65 * eff_mix);
+                if (!has_bevel) {
+                    // Flat full-width Top Menu Bar (`r < 1.0`): pure calm hardware DWM translucency!
+                    // ZERO backdrop texture injection -> NEVER smears white desktop icons onto the bar!
+                    alpha = mix(0.95, 0.46, eff_mix);
+                } else {
+                    // Rounded Windows & 3D Dock Capsule:
+                    // - Flat interior uses PURE hardware DWM transparency (`col` untouched by `backdrop_tex`),
+                    //   so you see ONLY the real live window/desktop actually behind Zly (ZERO ghost double-exposure!).
+                    // - Curved 3D bevel rim (`dome_slope > 0`) carries real refracted + Fresnel-reflected
+                    //   environment colors + razor-thin optical specular catchlight!
+                    let rim_env = mix(env_refract, env_reflect * 1.18, 0.58);
+                    let refl_contrib = rim_env * fresnel * dome_slope * (0.68 + 0.62 * eff_mix);
 
-                // Crisp environment-tinted optical specular highlight (real glass shine, zero chalky haze!)
-                let spec_color = mix(vec3<f32>(0.90, 0.93, 0.98), env_reflect * 1.15 + vec3<f32>(0.32), 0.52);
-                let spec_light = (spec_top * 0.38 + spec_bot * 0.30 + spec_cursor) * (0.25 + 0.75 * eff_mix);
-                let edge_catch = rim_lip * (0.06 + 0.16 * max(0.0, -n2.y)) * (0.30 + 0.70 * eff_mix);
+                    let spec_color = mix(vec3<f32>(0.90, 0.93, 0.98), env_reflect * 1.10 + vec3<f32>(0.32), 0.48);
+                    let spec_light = (spec_top * 0.36 + spec_bot * 0.28 + spec_cursor) * (0.25 + 0.75 * eff_mix);
+                    let edge_catch = rim_lip * (0.05 + 0.15 * max(0.0, -n2.y)) * (0.30 + 0.70 * eff_mix);
 
-                col = body_tint + refl_contrib + spec_color * (spec_light + edge_catch) + vec3<f32>(top_sheen);
-                col *= (1.0 - tir_band * 0.24 * eff_mix);
-                col = max(col - vec3<f32>(bot_depth * 0.4), vec3<f32>(0.0));
+                    col = col + refl_contrib + spec_color * (spec_light + edge_catch) + vec3<f32>(top_sheen);
+                    col *= (1.0 - tir_band * 0.22 * eff_mix);
+                    col = max(col - vec3<f32>(bot_depth * 0.4), vec3<f32>(0.0));
 
-                // True Hardware Alpha Transparency Curve:
-                //   0% Matte    -> alpha = 1.00 (solid)
-                //  28% Smoked   -> alpha ~ 0.70 (Dock ~0.62)
-                //  60% Glass    -> alpha ~ 0.42 (Dock ~0.34)
-                // 100% Crystal  -> alpha ~ 0.18 (Dock ~0.12) in center, rising smoothly on curved 3D rim!
-                let min_body_a = select(0.18, 0.12, is_capsule);
-                let body_alpha = mix(alpha, min_body_a, pow(eff_mix, 0.85));
-                let rim_boost = (fresnel * 0.56 + (spec_light + edge_catch) * 0.62) * eff_mix;
-                alpha = clamp(body_alpha + rim_boost, body_alpha, 0.90);
+                    let min_body_a = select(0.24, 0.14, is_capsule);
+                    let body_alpha = mix(alpha, min_body_a, pow(eff_mix, 0.85));
+                    let rim_boost = (fresnel * dome_slope * 0.60 + (spec_light + edge_catch) * 0.62) * eff_mix;
+                    alpha = clamp(body_alpha + rim_boost, body_alpha, 0.90);
+                }
             } else if (is_capsule) {
                 // Matte 3D macOS Dock Capsule (0% Liquid): refined anodized Space Black 3D bevel!
                 let bevel_hi = spec_top * 0.045 + rim_lip * max(0.0, -n2.y) * 0.055 + top_sheen * 0.6;

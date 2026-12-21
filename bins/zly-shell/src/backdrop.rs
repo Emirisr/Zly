@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use zly_win32::{LiveBackdropCapturer, Win32Platform};
+use zly_win32::LiveBackdropCapturer;
 
 pub struct CapturedFrame {
     pub width: u32,
@@ -35,17 +35,10 @@ pub struct LiveBackdropWorker {
     latest: Arc<Mutex<Option<CapturedFrame>>>,
 }
 
-fn load_wallpaper_resized(target_w: u32, target_h: u32) -> Option<Vec<u8>> {
-    let path = Win32Platform::desktop_wallpaper_path()?;
-    let bytes = std::fs::read(&path).ok()?;
-    let img = image::load_from_memory(&bytes).ok()?;
-    let resized = img.resize_exact(target_w, target_h, image::imageops::FilterType::Triangle);
-    Some(resized.to_rgba8().into_raw())
-}
-
-/// Smoothly inpaints each Zly window rectangle inside the captured desktop frame using the
-/// real live screen border pixels immediately outside that window (blended with the real
-/// desktop wallpaper for interior continuity). Zero mirror feedback, zero capture exclusion!
+/// Smoothly inpaints each Zly window rectangle inside the captured desktop frame STRICTLY from
+/// the real live screen pixels immediately surrounding that window (NEVER bleeding the desktop
+/// wallpaper through open apps like Antigravity!). Zero mirror feedback, zero double-exposure,
+/// and zero `WDA_EXCLUDEFROMCAPTURE`!
 fn inpaint_excluded_rects(
     rgba: &mut [u8],
     cw: u32,
@@ -55,7 +48,6 @@ fn inpaint_excluded_rects(
     mon_w: u32,
     mon_h: u32,
     rects: &[[i32; 4]],
-    wallpaper: Option<&[u8]>,
 ) {
     if cw < 8 || ch < 8 || mon_w == 0 || mon_h == 0 || rects.is_empty() {
         return;
@@ -134,22 +126,11 @@ fn inpaint_excluded_rects(
                 }
 
                 let dst = (row_off + x as usize) * 4;
-                let (mut r, mut g, mut b) = if w_acc > 0.001 {
+                let (r, g, b) = if w_acc > 0.001 {
                     (r_acc / w_acc, g_acc / w_acc, b_acc / w_acc)
                 } else {
-                    (18.0, 18.0, 22.0)
+                    (14.0, 14.0, 18.0)
                 };
-
-                // Blend gently with the real wallpaper deep inside large windows for rich reflections
-                if let Some(wp) = wallpaper
-                    && dst + 3 < wp.len()
-                {
-                    let edge_dist = tx.min(1.0 - tx).min(ty).min(1.0 - ty);
-                    let wp_w = (edge_dist * 2.2).clamp(0.0, 0.42);
-                    r = r * (1.0 - wp_w) + wp[dst] as f32 * wp_w;
-                    g = g * (1.0 - wp_w) + wp[dst + 1] as f32 * wp_w;
-                    b = b * (1.0 - wp_w) + wp[dst + 2] as f32 * wp_w;
-                }
 
                 rgba[dst] = r.round().clamp(0.0, 255.0) as u8;
                 rgba[dst + 1] = g.round().clamp(0.0, 255.0) as u8;
@@ -182,7 +163,6 @@ impl LiveBackdropWorker {
                 let Some(mut cap) = LiveBackdropCapturer::new() else {
                     return;
                 };
-                let mut cached_wp: Option<(u32, u32, Vec<u8>)> = None;
 
                 while !s_bg.shutdown.load(Ordering::Relaxed) {
                     if !s_bg.active.load(Ordering::Acquire) {
@@ -196,28 +176,13 @@ impl LiveBackdropWorker {
 
                     if w >= 64 && h >= 64 {
                         if let Some((cw, ch, mut rgba)) = cap.capture_region(x, y, w, h) {
-                            let need_wp = cached_wp
-                                .as_ref()
-                                .is_none_or(|(ww, wh, _)| *ww != cw || *wh != ch);
-                            if need_wp {
-                                cached_wp =
-                                    load_wallpaper_resized(cw, ch).map(|buf| (cw, ch, buf));
-                            }
                             let rects = s_bg
                                 .exclude_rects
                                 .lock()
                                 .map(|g| g.clone())
                                 .unwrap_or_default();
                             inpaint_excluded_rects(
-                                &mut rgba,
-                                cw,
-                                ch,
-                                x,
-                                y,
-                                w,
-                                h,
-                                &rects,
-                                cached_wp.as_ref().map(|(_, _, b)| b.as_slice()),
+                                &mut rgba, cw, ch, x, y, w, h, &rects,
                             );
                             if let Ok(mut slot) = l_bg.lock() {
                                 *slot = Some(CapturedFrame {

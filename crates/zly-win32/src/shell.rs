@@ -50,13 +50,14 @@ use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetMessageW,
-    GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST,
-    IsIconic, IsWindowVisible, MSG, PostMessageW, PostThreadMessageW, SPI_SETWORKAREA,
-    SPIF_SENDCHANGE, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongW,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, WM_CLOSE, WM_HOTKEY, WM_QUIT,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    EnumWindows, FindWindowW, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW,
+    GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindowVisible, MSG, PostMessageW,
+    PostThreadMessageW, SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOW, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, WM_CLOSE, WM_HOTKEY, WM_QUIT, WS_CAPTION, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PWSTR, w};
 
@@ -799,8 +800,32 @@ impl Win32Shell {
         grouped
     }
 
+    /// Toggles `WS_EX_TRANSPARENT` on a DirectComposition overlay window with ZERO visual redraw
+    /// and ZERO cursor flicker! When `click_through = true`, all mouse clicks, hover events, AND
+    /// OLE drag-and-drop pass 100% straight through to apps underneath (Antigravity, Chrome, etc.).
+    pub fn set_click_through(hwnd_raw: isize, click_through: bool) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_raw as *mut _);
+        unsafe {
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            let bit = WS_EX_TRANSPARENT.0 as i32;
+            let new_ex = if click_through { ex | bit } else { ex & !bit };
+            if new_ex != ex {
+                let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex);
+            }
+        }
+    }
+
     /// Click-to-focus / restore / toggle-minimize an external app window from the Dock.
+    /// Properly detects owned child/Electron windows (`GA_ROOTOWNER`) and tracks the last active
+    /// external foreground window so clicking an open app on the Dock reliably minimizes it!
     pub fn focus_or_toggle_window(hwnd_raw: isize) {
+        Self::focus_or_toggle_window_with_last(hwnd_raw, 0);
+    }
+
+    pub fn focus_or_toggle_window_with_last(hwnd_raw: isize, last_external_fg: isize) {
         if hwnd_raw == 0 {
             return;
         }
@@ -809,13 +834,97 @@ impl Win32Shell {
             if IsIconic(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = SetForegroundWindow(hwnd);
-            } else if GetForegroundWindow() == hwnd {
+                return;
+            }
+            let fg = GetForegroundWindow();
+            let fg_raw = fg.0 as isize;
+            let fg_root = if !fg.is_invalid() {
+                GetAncestor(fg, GA_ROOTOWNER).0 as isize
+            } else {
+                0
+            };
+            let mut target_pid = 0u32;
+            let mut fg_pid = 0u32;
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut target_pid));
+            if !fg.is_invalid() {
+                let _ = GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+            }
+            let is_currently_active = fg_raw == hwnd_raw
+                || fg_root == hwnd_raw
+                || (target_pid != 0 && fg_pid == target_pid)
+                || (last_external_fg != 0 && last_external_fg == hwnd_raw);
+
+            if is_currently_active {
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
             } else {
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(hwnd);
             }
         }
+    }
+
+    /// Returns true ONLY for standard top-level captioned user app windows — STRICTLY excluding
+    /// Windows 11 XAML context menus (`Xaml_WindowedPopupClass`), toast notifications
+    /// (`Windows.UI.Core.CoreWindow`), popups, tooltips, and shell host overlays so Zly NEVER
+    /// draws a stray DWM border box around Windows menus or notifications!
+    fn is_styleable_app_window(hwnd: HWND) -> bool {
+        if hwnd.is_invalid() {
+            return false;
+        }
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return false;
+            }
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            // Must have a real window caption AND not be a toolwindow / noactivate popup
+            if (style & WS_CAPTION.0) != WS_CAPTION.0 {
+                return false;
+            }
+            if (ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0 {
+                return false;
+            }
+            if (style & WS_POPUP.0) != 0 && (style & WS_THICKFRAME.0) == 0 {
+                return false;
+            }
+        }
+        let class = window_class_name(hwnd);
+        if matches!(
+            class.as_str(),
+            "Xaml_WindowedPopupClass"
+                | "Windows.UI.Core.CoreWindow"
+                | "Windows.UI.Input.InputSite.WindowClass"
+                | "TopLevelWindowForOverflowXamlIsland"
+                | "PopupHost"
+                | "#32768"
+                | "NotifyIconOverflowWindow"
+                | "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "ForegroundStaging"
+                | "ApplicationManager_DesktopShellWindow"
+        ) || class.contains("Xaml")
+            || class.contains("Popup")
+            || class.contains("Tooltip")
+        {
+            return false;
+        }
+        if let Some(exe) = query_window_exe_path(hwnd) {
+            let lower = exe.to_ascii_lowercase();
+            if lower.ends_with("\\shellexperiencehost.exe")
+                || lower.ends_with("\\startmenuexperiencehost.exe")
+                || lower.ends_with("\\searchhost.exe")
+                || lower.ends_with("\\textinputhost.exe")
+                || lower.ends_with("\\screenclippinghost.exe")
+                || lower.ends_with("\\snippingtool.exe")
+                || lower.ends_with("\\lockapp.exe")
+                || lower.ends_with("\\applicationframehost.exe")
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// Returns the raw foreground HWND (fast 20ns check for instant border styling on focus change).
@@ -825,12 +934,15 @@ impl Win32Shell {
 
     /// Applies zero-injection DWM rounded corners + themed top title bar (`DWMWA_CAPTION_COLOR`)
     /// + crisp title text (`DWMWA_TEXT_COLOR`) + hairline border (`DWMWA_BORDER_COLOR`)
-    /// instantaneously on focus change (eliminating white border flashes & theming app title bars!).
+    /// ONLY to genuine standard captioned user app windows (NEVER XAML context menus or toasts!).
     pub fn apply_dwm_style_to_hwnd(hwnd_raw: isize, caption_rgb: [u8; 3], border_rgb: [u8; 3]) {
         if hwnd_raw == 0 {
             return;
         }
         let hwnd = HWND(hwnd_raw as *mut _);
+        if !Self::is_styleable_app_window(hwnd) {
+            return;
+        }
         let corner = DWMWCP_ROUND;
         // COLORREF = 0x00BBGGRR
         let caption_color: u32 = ((caption_rgb[2] as u32) << 16)

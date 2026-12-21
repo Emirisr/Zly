@@ -165,6 +165,13 @@ impl RectF {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    Appearance = 0,
+    Dock = 1,
+    TopBarSystem = 2,
+}
+
 #[derive(Debug, Clone)]
 enum HitAction {
     CloseWindow,
@@ -176,6 +183,7 @@ enum HitAction {
     RemovePlace(usize),
     PinCurrentFolder,
     OpenSettings,
+    SelectSettingsTab(SettingsTab),
     NavBack,
     ClearQuery,
     CopyMath,
@@ -185,8 +193,12 @@ enum HitAction {
     ToggleSquircleSetting,
     SetGlobalLiquidSlider,
     SetDockLiquidSlider,
+    SetTopBarGlassSlider,
     SetDockSizeSlider,
+    ToggleDockMagEnabled,
     SetDockMagSlider,
+    SetDockMagSpreadSlider,
+    SetDockMagLiftSlider,
     SetSurfaceTheme(SurfaceTheme),
     SetDockTheme(SurfaceTheme),
     ToggleTopBarSetting,
@@ -203,8 +215,11 @@ enum HitAction {
 enum SettingsDragSlider {
     GlobalLiquid,
     DockLiquid,
+    TopBarGlass,
     DockSize,
     DockMag,
+    DockMagSpread,
+    DockMagLift,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,6 +241,7 @@ struct AppState {
 
     places: Vec<SavedPlace>,
     mode: ViewMode,
+    settings_tab: SettingsTab,
     nav_history: Vec<ViewMode>,
     dragging_place: Option<usize>,
 
@@ -254,8 +270,11 @@ struct AppState {
     dragging_settings_slider: Option<SettingsDragSlider>,
     global_liquid_track: RectF,
     dock_liquid_track: RectF,
+    topbar_glass_track: RectF,
     dock_size_track: RectF,
     dock_mag_track: RectF,
+    dock_mag_spread_track: RectF,
+    dock_mag_lift_track: RectF,
 
     // Live Quick Look inspector state
     quick_look: Option<QuickLookInfo>,
@@ -308,6 +327,7 @@ impl AppState {
             backdrop_worker: LiveBackdropWorker::spawn(),
             places,
             mode: ViewMode::Spotlight,
+            settings_tab: SettingsTab::Appearance,
             nav_history: Vec::new(),
             dragging_place: None,
             query: String::with_capacity(64),
@@ -335,8 +355,11 @@ impl AppState {
             dragging_settings_slider: None,
             global_liquid_track: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
             dock_liquid_track: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+            topbar_glass_track: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
             dock_size_track: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
             dock_mag_track: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+            dock_mag_spread_track: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+            dock_mag_lift_track: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
             quick_look: None,
             preview_ready_for: String::new(),
             win_w: DEFAULT_W,
@@ -958,6 +981,7 @@ impl AppState {
             HitAction::RemovePlace(i) => 400 + *i as u32,
             HitAction::PinCurrentFolder => 10,
             HitAction::OpenSettings => 11,
+            HitAction::SelectSettingsTab(t) => 60 + (*t as u32),
             HitAction::NavBack => 12,
             HitAction::ClearQuery => 13,
             HitAction::CopyMath => 14,
@@ -967,8 +991,12 @@ impl AppState {
             HitAction::ToggleSquircleSetting => 18,
             HitAction::SetGlobalLiquidSlider => 30,
             HitAction::SetDockLiquidSlider => 31,
+            HitAction::SetTopBarGlassSlider => 34,
             HitAction::SetDockSizeSlider => 32,
+            HitAction::ToggleDockMagEnabled => 29,
             HitAction::SetDockMagSlider => 33,
+            HitAction::SetDockMagSpreadSlider => 35,
+            HitAction::SetDockMagLiftSlider => 36,
             HitAction::SetSurfaceTheme(t) => 40 + t.as_u8() as u32,
             HitAction::SetDockTheme(t) => 50 + t.as_u8() as u32,
             HitAction::ResetPlacesSetting => 21,
@@ -2091,68 +2119,96 @@ impl AppState {
             srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
         };
         let pad_x = 24.0;
-        let card_w_log = ((avail_w / s) - pad_x * 2.0).clamp(400.0, 660.0);
+        let card_w_log = ((avail_w / s) - pad_x * 2.0).clamp(420.0, 680.0);
         let base_x_log = SIDEBAR_W + pad_x + self.view_slide_x.value;
         let mut cur_y_log = HEADER_H + 10.0;
 
-        // 1. 2x2 Continuous Customization Sliders: Global Liquid %, Dock Liquid %, Dock Scale, Dock Magnification
+        // 0. Segmented Tab Bar: Appearance & Glass | Dock & Magnification | Top Bar & System
+        let tab_h = 32.0f32;
+        scene.quads.push(UiQuad::squircle(
+            ox + base_x_log * s,
+            oy + cur_y_log * s,
+            card_w_log * s,
+            tab_h * s,
+            8.0 * s,
+            srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], (card_a + 0.14).min(0.95)),
+            card_bdr,
+            1.0 * s,
+            0.0,
+        ));
+        let tabs = [
+            ("Appearance & Glass", SettingsTab::Appearance),
+            ("Dock & Magnification", SettingsTab::Dock),
+            ("Top Bar & System", SettingsTab::TopBarSystem),
+        ];
+        let tab_w = (card_w_log - 8.0) / 3.0;
+        for (ti, (label, tab)) in tabs.into_iter().enumerate() {
+            let tx = base_x_log + 4.0 + ti as f32 * tab_w;
+            let ty = cur_y_log + 3.0;
+            let th = tab_h - 6.0;
+            let r = RectF { x: tx, y: ty, w: tab_w, h: th };
+            let active = self.settings_tab == tab;
+            let hov = r.contains(self.cursor_px[0], self.cursor_px[1]);
+            if active || hov {
+                scene.quads.push(UiQuad::squircle(
+                    ox + tx * s,
+                    oy + ty * s,
+                    tab_w * s,
+                    th * s,
+                    6.0 * s,
+                    if active {
+                        srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], (card_a + 0.22).min(1.0))
+                    } else {
+                        srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a * 0.7)
+                    },
+                    if active {
+                        if glass_mix > 0.15 {
+                            srgb_rgba(0xFF, 0xFF, 0xFF, 0.20)
+                        } else {
+                            srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], 1.0)
+                        }
+                    } else {
+                        [0.0; 4]
+                    },
+                    if active { 1.0 * s } else { 0.0 },
+                    0.0,
+                ));
+            }
+            scene.texts.push(
+                UiTextRun::single_line(
+                    label.to_owned(),
+                    ox + tx * s,
+                    oy + (ty + 5.0) * s,
+                    tab_w * s,
+                    12.2 * s,
+                    16.0 * s,
+                    if active || hov { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                )
+                .centered(),
+            );
+            self.hit_boxes.push((r, HitAction::SelectSettingsTab(tab)));
+        }
+        cur_y_log += tab_h + 14.0;
+
         let half_gap = 10.0f32;
         let half_w = (card_w_log - half_gap) * 0.5;
-        let slider_h = 54.0f32;
+        let slider_h = 56.0f32;
 
-        let slider_specs = [
-            (
-                "Global Liquid Glass",
-                if self.settings.liquid_percent == 0 {
-                    "Matte".to_owned()
-                } else {
-                    format!("{}%", self.settings.liquid_percent)
-                },
-                (self.settings.liquid_percent as f32 / 100.0).clamp(0.0, 1.0),
-                0usize,
-                HitAction::SetGlobalLiquidSlider,
-            ),
-            (
-                "Dock Liquid Glass",
-                if self.settings.dock_liquid_percent == 0 {
-                    "Matte".to_owned()
-                } else {
-                    format!("{}%", self.settings.dock_liquid_percent)
-                },
-                (self.settings.dock_liquid_percent as f32 / 100.0).clamp(0.0, 1.0),
-                1usize,
-                HitAction::SetDockLiquidSlider,
-            ),
-            (
-                "Dock Icon Scale",
-                format!("{} px", self.settings.dock_icon_size),
-                ((self.settings.dock_icon_size as f32 - 36.0) / 32.0).clamp(0.0, 1.0),
-                2usize,
-                HitAction::SetDockSizeSlider,
-            ),
-            (
-                "Dock Magnification",
-                if self.settings.dock_magnification == 0 {
-                    "Off".to_owned()
-                } else {
-                    format!("{}%", self.settings.dock_magnification)
-                },
-                (self.settings.dock_magnification as f32 / 100.0).clamp(0.0, 1.0),
-                3usize,
-                HitAction::SetDockMagSlider,
-            ),
-        ];
-
-        for (title, val_label, frac, idx, act) in slider_specs {
-            let col = (idx % 2) as f32;
-            let row = (idx / 2) as f32;
-            let sx = base_x_log + col * (half_w + half_gap);
-            let sy = cur_y_log + row * (slider_h + 8.0);
-
+        // Reusable inline closure helpers for crisp uniform slider & toggle cards
+        let draw_slider = |scene: &mut UiScene,
+                           hit_boxes: &mut Vec<(RectF, HitAction)>,
+                           sx: f32,
+                           sy: f32,
+                           w_card: f32,
+                           title: &str,
+                           val_label: String,
+                           frac: f32,
+                           act: HitAction|
+         -> RectF {
             scene.quads.push(UiQuad::squircle(
                 ox + sx * s,
                 oy + sy * s,
-                half_w * s,
+                w_card * s,
                 slider_h * s,
                 8.0 * s,
                 srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a),
@@ -2164,17 +2220,17 @@ impl AppState {
                 title.to_owned(),
                 ox + (sx + 12.0) * s,
                 oy + (sy + 8.0) * s,
-                (half_w - 64.0) * s,
-                11.8 * s,
-                15.0 * s,
+                (w_card - 134.0) * s,
+                12.0 * s,
+                16.0 * s,
                 TEXT_PRIMARY,
             ));
             scene.texts.push(
                 UiTextRun::single_line(
                     val_label,
-                    ox + (sx + half_w - 58.0) * s,
+                    ox + (sx + w_card - 128.0) * s,
                     oy + (sy + 8.0) * s,
-                    46.0 * s,
+                    116.0 * s,
                     11.5 * s,
                     15.0 * s,
                     TEXT_SECONDARY,
@@ -2183,17 +2239,10 @@ impl AppState {
             );
 
             let tx = sx + 12.0;
-            let ty = sy + 34.0;
-            let tw = half_w - 24.0;
+            let ty = sy + 35.0;
+            let tw = w_card - 24.0;
             let th = 6.0;
             let track = RectF { x: tx, y: ty, w: tw, h: th };
-            match idx {
-                0 => self.global_liquid_track = track,
-                1 => self.dock_liquid_track = track,
-                2 => self.dock_size_track = track,
-                _ => self.dock_mag_track = track,
-            }
-
             scene.quads.push(UiQuad::squircle(
                 ox + tx * s,
                 oy + ty * s,
@@ -2205,7 +2254,8 @@ impl AppState {
                 1.0 * s,
                 0.0,
             ));
-            let fw = (tw * frac).clamp(0.0, tw);
+            let f = frac.clamp(0.0, 1.0);
+            let fw = (tw * f).clamp(0.0, tw);
             if fw > 0.5 {
                 scene.quads.push(UiQuad::squircle(
                     ox + tx * s,
@@ -2220,7 +2270,7 @@ impl AppState {
                 ));
             }
             let thumb_sz = 12.0f32;
-            let thumb_x = tx + (tw - thumb_sz) * frac;
+            let thumb_x = tx + (tw - thumb_sz) * f;
             let thumb_y = ty + (th - thumb_sz) * 0.5;
             scene.quads.push(UiQuad::squircle(
                 ox + thumb_x * s,
@@ -2233,7 +2283,7 @@ impl AppState {
                 1.0 * s,
                 0.0,
             ));
-            self.hit_boxes.push((
+            hit_boxes.push((
                 RectF {
                     x: tx - 4.0,
                     y: ty - 10.0,
@@ -2242,265 +2292,457 @@ impl AppState {
                 },
                 act,
             ));
-        }
+            track
+        };
 
-        cur_y_log += 2.0 * (slider_h + 8.0) + 2.0;
-
-        // 2. Full-UI Theme Color & Independent Dock Color Swatches side-by-side!
-        let tint_h = 62.0f32;
-        for (title, active_theme, sx, is_dock) in [
-            ("Full UI Matte Theme", self.settings.surface_theme, base_x_log, false),
-            (
-                "Dock Matte Color",
-                self.settings.dock_theme,
-                base_x_log + half_w + half_gap,
-                true,
-            ),
-        ] {
-            scene.quads.push(UiQuad::squircle(
-                ox + sx * s,
-                oy + cur_y_log * s,
-                half_w * s,
-                tint_h * s,
-                8.0 * s,
-                srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a),
-                card_bdr,
-                1.0 * s,
-                0.0,
-            ));
-            scene.texts.push(UiTextRun::single_line(
-                title.to_owned(),
-                ox + (sx + 12.0) * s,
-                oy + (cur_y_log + 7.0) * s,
-                (half_w - 72.0) * s,
-                11.8 * s,
-                15.0 * s,
-                TEXT_PRIMARY,
-            ));
-            scene.texts.push(
-                UiTextRun::single_line(
-                    active_theme.label().to_owned(),
-                    ox + (sx + half_w - 64.0) * s,
-                    oy + (cur_y_log + 7.0) * s,
-                    52.0 * s,
-                    11.5 * s,
-                    15.0 * s,
-                    TEXT_SECONDARY,
-                )
-                .right(),
-            );
-
-            let sw_gap = 6.0f32;
-            let sw_w = (half_w - 24.0 - sw_gap * 5.0) / 6.0;
-            let sw_y = cur_y_log + 29.0;
-            for (i, theme) in SurfaceTheme::ALL.into_iter().enumerate() {
-                let sw_x = sx + 12.0 + i as f32 * (sw_w + sw_gap);
-                let rgb = theme.surface_rgb();
-                let active = active_theme == theme;
-                let r = RectF { x: sw_x, y: sw_y, w: sw_w, h: 23.0 };
-                let hov = r.contains(self.cursor_px[0], self.cursor_px[1]);
+        let draw_toggles = |st: &mut AppState,
+                            scene: &mut UiScene,
+                            start_y: f32,
+                            rows: &[(&str, &str, bool, HitAction, u32)]|
+         -> f32 {
+            for (idx, (title, desc, checked, act, hid)) in rows.iter().enumerate() {
+                let col = (idx % 2) as f32;
+                let row = (idx / 2) as f32;
+                let rx = base_x_log + col * (half_w + half_gap);
+                let ry = start_y + row * 50.0;
+                let row_r = RectF {
+                    x: rx,
+                    y: ry,
+                    w: half_w,
+                    h: 44.0,
+                };
+                let hov = row_r.contains(st.cursor_px[0], st.cursor_px[1]);
+                let t = st.hover_t(*hid, hov);
                 scene.quads.push(UiQuad::squircle(
-                    ox + sw_x * s,
-                    oy + sw_y * s,
-                    sw_w * s,
-                    23.0 * s,
-                    6.0 * s,
-                    srgb_rgba(rgb[0], rgb[1], rgb[2], 1.0),
-                    if active {
-                        srgb_rgba(0x71, 0x71, 0x7A, 1.0)
-                    } else if hov {
-                        srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], 1.0)
-                    } else {
-                        srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
-                    },
-                    if active { 1.4 * s } else { 1.0 * s },
+                    ox + row_r.x * s,
+                    oy + row_r.y * s,
+                    row_r.w * s,
+                    row_r.h * s,
+                    8.0 * s,
+                    lerp_srgb_rgba(pal.card, pal.elevated, t, card_a),
+                    card_bdr,
+                    1.0 * s,
                     0.0,
                 ));
-                self.hit_boxes.push((
-                    r,
-                    if is_dock {
-                        HitAction::SetDockTheme(theme)
+                scene.texts.push(UiTextRun::single_line(
+                    (*title).to_owned(),
+                    ox + (row_r.x + 12.0) * s,
+                    oy + (row_r.y + 6.5) * s,
+                    (row_r.w - 42.0) * s,
+                    12.0 * s,
+                    15.0 * s,
+                    TEXT_PRIMARY,
+                ));
+                scene.texts.push(UiTextRun::single_line(
+                    (*desc).to_owned(),
+                    ox + (row_r.x + 12.0) * s,
+                    oy + (row_r.y + 23.0) * s,
+                    (row_r.w - 42.0) * s,
+                    10.5 * s,
+                    13.0 * s,
+                    TEXT_SECONDARY,
+                ));
+                let cb_x = ox + (row_r.x + row_r.w - 28.0) * s;
+                let cb_y = oy + (row_r.y + 14.0) * s;
+                scene.quads.push(UiQuad::squircle(
+                    cb_x,
+                    cb_y,
+                    16.0 * s,
+                    16.0 * s,
+                    4.0 * s,
+                    if *checked {
+                        srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], 1.0)
                     } else {
-                        HitAction::SetSurfaceTheme(theme)
+                        srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 1.0)
                     },
+                    srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
+                    1.0 * s,
+                    0.0,
                 ));
+                if *checked {
+                    scene.quads.push(UiQuad::glyph(
+                        cb_x + 3.0 * s,
+                        cb_y + 3.0 * s,
+                        10.0 * s,
+                        12,
+                        srgb_rgba(0xE4, 0xE4, 0xE7, 1.0),
+                    ));
+                }
+                st.hit_boxes.push((row_r, act.clone()));
             }
-        }
-
-        cur_y_log += tint_h + 10.0;
-
-        // 3. Desktop Shell & Top Bar Customization Toggles (compact 2-column grid!)
-        let rows = [
-            (
-                "macOS Top Menu Bar",
-                "32px Retina vector bar + live app",
-                self.settings.show_topbar,
-                HitAction::ToggleTopBarSetting,
-                22u32,
-            ),
-            (
-                "Floating Animated Dock",
-                "Synced pins + launch bounce",
-                self.settings.show_dock,
-                HitAction::ToggleDockSetting,
-                23u32,
-            ),
-            (
-                "Hide Windows Taskbar",
-                "Full screen work area (safe restore)",
-                self.settings.hide_native_taskbar,
-                HitAction::ToggleHideTaskbarSetting,
-                24u32,
-            ),
-            (
-                "Launch at Windows Startup",
-                "Instant login boot (Zero Admin)",
-                Win32Shell::is_launch_at_startup_enabled(),
-                HitAction::ToggleStartupSetting,
-                26u32,
-            ),
-            (
-                "macOS App Window Borders",
-                "Instant zero-injection DWM borders",
-                self.settings.style_external_windows,
-                HitAction::ToggleExternalWindowStyleSetting,
-                25u32,
-            ),
-            (
-                "Squircle Icon Frames",
-                "Wrap Dock & Spotlight icons in tiles",
-                self.settings.squircle_icons,
-                HitAction::ToggleSquircleSetting,
-                18u32,
-            ),
-            (
-                "Show Top Bar Date",
-                "Display day & date next to clock",
-                self.settings.show_topbar_date,
-                HitAction::ToggleTopBarDateSetting,
-                27u32,
-            ),
-            (
-                "Show Battery %",
-                "Display % beside battery gauge",
-                self.settings.show_topbar_battery,
-                HitAction::ToggleTopBarBatterySetting,
-                28u32,
-            ),
-        ];
-
-        for (idx, (title, desc, checked, act, hid)) in rows.into_iter().enumerate() {
-            let col = (idx % 2) as f32;
-            let row = (idx / 2) as f32;
-            let rx = base_x_log + col * (half_w + half_gap);
-            let ry = cur_y_log + row * 48.0;
-            let row_r = RectF {
-                x: rx,
-                y: ry,
-                w: half_w,
-                h: 42.0,
-            };
-            let hov = row_r.contains(self.cursor_px[0], self.cursor_px[1]);
-            let t = self.hover_t(hid, hov);
-            scene.quads.push(UiQuad::squircle(
-                ox + row_r.x * s,
-                oy + row_r.y * s,
-                row_r.w * s,
-                row_r.h * s,
-                8.0 * s,
-                lerp_srgb_rgba(pal.card, pal.elevated, t, card_a),
-                card_bdr,
-                1.0 * s,
-                0.0,
-            ));
-
-            scene.texts.push(UiTextRun::single_line(
-                title.to_owned(),
-                ox + (row_r.x + 12.0) * s,
-                oy + (row_r.y + 6.0) * s,
-                (row_r.w - 42.0) * s,
-                11.8 * s,
-                15.0 * s,
-                TEXT_PRIMARY,
-            ));
-            scene.texts.push(UiTextRun::single_line(
-                desc.to_owned(),
-                ox + (row_r.x + 12.0) * s,
-                oy + (row_r.y + 22.0) * s,
-                (row_r.w - 42.0) * s,
-                10.5 * s,
-                13.0 * s,
-                TEXT_SECONDARY,
-            ));
-
-            let cb_x = ox + (row_r.x + row_r.w - 28.0) * s;
-            let cb_y = oy + (row_r.y + 13.0) * s;
-            scene.quads.push(UiQuad::squircle(
-                cb_x,
-                cb_y,
-                16.0 * s,
-                16.0 * s,
-                4.0 * s,
-                if checked {
-                    srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], 1.0)
-                } else {
-                    srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 1.0)
-                },
-                srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
-                1.0 * s,
-                0.0,
-            ));
-            if checked {
-                scene.quads.push(UiQuad::glyph(
-                    cb_x + 3.0 * s,
-                    cb_y + 3.0 * s,
-                    10.0 * s,
-                    12,
-                    srgb_rgba(0xE4, 0xE4, 0xE7, 1.0),
-                ));
-            }
-
-            self.hit_boxes.push((row_r, act));
-        }
-
-        cur_y_log += 4.0 * 48.0 + 6.0;
-
-        let reset_r = RectF {
-            x: base_x_log,
-            y: cur_y_log,
-            w: 164.0,
-            h: 32.0,
+            let num_rows = rows.len().div_ceil(2) as f32;
+            start_y + num_rows * 50.0
         };
-        let rh = reset_r.contains(self.cursor_px[0], self.cursor_px[1]);
-        let rt = self.hover_t(21, rh);
-        scene.quads.push(UiQuad::squircle(
-            ox + reset_r.x * s,
-            oy + reset_r.y * s,
-            reset_r.w * s,
-            reset_r.h * s,
-            7.0 * s,
-            lerp_srgb_rgba(pal.card, pal.elevated, rt, card_a),
-            if glass_mix > 0.15 {
-                srgb_rgba(0xFF, 0xFF, 0xFF, 0.14 + rt * 0.12)
-            } else {
-                lerp_srgb_rgba(pal.border, pal.border_hover, rt, 1.0)
-            },
-            1.0 * s,
-            0.0,
-        ));
-        scene.texts.push(
-            UiTextRun::single_line(
-                "Reset Default Places".to_owned(),
-                ox + reset_r.x * s,
-                oy + (reset_r.y + 8.5) * s,
-                reset_r.w * s,
-                12.5 * s,
-                17.0 * s,
-                TEXT_PRIMARY,
-            )
-            .centered(),
-        );
-        self.hit_boxes.push((reset_r, HitAction::ResetPlacesSetting));
+
+        match self.settings_tab {
+            SettingsTab::Appearance => {
+                self.global_liquid_track = draw_slider(
+                    scene,
+                    &mut self.hit_boxes,
+                    base_x_log,
+                    cur_y_log,
+                    half_w,
+                    "Global Liquid Glass",
+                    if self.settings.liquid_percent == 0 {
+                        "Matte".to_owned()
+                    } else {
+                        format!("{}%", self.settings.liquid_percent)
+                    },
+                    self.settings.liquid_percent as f32 / 100.0,
+                    HitAction::SetGlobalLiquidSlider,
+                );
+                self.dock_liquid_track = draw_slider(
+                    scene,
+                    &mut self.hit_boxes,
+                    base_x_log + half_w + half_gap,
+                    cur_y_log,
+                    half_w,
+                    "Dock Liquid Glass",
+                    if self.settings.dock_liquid_percent == 0 {
+                        "Matte".to_owned()
+                    } else {
+                        format!("{}%", self.settings.dock_liquid_percent)
+                    },
+                    self.settings.dock_liquid_percent as f32 / 100.0,
+                    HitAction::SetDockLiquidSlider,
+                );
+                cur_y_log += slider_h + 10.0;
+
+                self.topbar_glass_track = draw_slider(
+                    scene,
+                    &mut self.hit_boxes,
+                    base_x_log,
+                    cur_y_log,
+                    card_w_log,
+                    "Top Menu Bar Translucency (Zero-Glare Calm Glass)",
+                    if self.settings.topbar_glass_percent == 0 {
+                        "Solid".to_owned()
+                    } else {
+                        format!("{}%", self.settings.topbar_glass_percent)
+                    },
+                    self.settings.topbar_glass_percent as f32 / 100.0,
+                    HitAction::SetTopBarGlassSlider,
+                );
+                cur_y_log += slider_h + 10.0;
+
+                // Full-UI & Dock Matte Theme Color Swatches
+                let tint_h = 64.0f32;
+                for (title, active_theme, sx, is_dock) in [
+                    ("Full UI Matte Theme", self.settings.surface_theme, base_x_log, false),
+                    (
+                        "Dock Matte Color",
+                        self.settings.dock_theme,
+                        base_x_log + half_w + half_gap,
+                        true,
+                    ),
+                ] {
+                    scene.quads.push(UiQuad::squircle(
+                        ox + sx * s,
+                        oy + cur_y_log * s,
+                        half_w * s,
+                        tint_h * s,
+                        8.0 * s,
+                        srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a),
+                        card_bdr,
+                        1.0 * s,
+                        0.0,
+                    ));
+                    scene.texts.push(UiTextRun::single_line(
+                        title.to_owned(),
+                        ox + (sx + 12.0) * s,
+                        oy + (cur_y_log + 7.5) * s,
+                        (half_w - 72.0) * s,
+                        12.0 * s,
+                        15.0 * s,
+                        TEXT_PRIMARY,
+                    ));
+                    scene.texts.push(
+                        UiTextRun::single_line(
+                            active_theme.label().to_owned(),
+                            ox + (sx + half_w - 64.0) * s,
+                            oy + (cur_y_log + 7.5) * s,
+                            52.0 * s,
+                            11.5 * s,
+                            15.0 * s,
+                            TEXT_SECONDARY,
+                        )
+                        .right(),
+                    );
+                    let sw_gap = 6.0f32;
+                    let sw_w = (half_w - 24.0 - sw_gap * 5.0) / 6.0;
+                    let sw_y = cur_y_log + 30.0;
+                    for (i, theme) in SurfaceTheme::ALL.into_iter().enumerate() {
+                        let sw_x = sx + 12.0 + i as f32 * (sw_w + sw_gap);
+                        let rgb = theme.surface_rgb();
+                        let active = active_theme == theme;
+                        let r = RectF { x: sw_x, y: sw_y, w: sw_w, h: 24.0 };
+                        let hov = r.contains(self.cursor_px[0], self.cursor_px[1]);
+                        scene.quads.push(UiQuad::squircle(
+                            ox + sw_x * s,
+                            oy + sw_y * s,
+                            sw_w * s,
+                            24.0 * s,
+                            6.0 * s,
+                            srgb_rgba(rgb[0], rgb[1], rgb[2], 1.0),
+                            if active {
+                                srgb_rgba(0x71, 0x71, 0x7A, 1.0)
+                            } else if hov {
+                                srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], 1.0)
+                            } else {
+                                srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
+                            },
+                            if active { 1.4 * s } else { 1.0 * s },
+                            0.0,
+                        ));
+                        self.hit_boxes.push((
+                            r,
+                            if is_dock {
+                                HitAction::SetDockTheme(theme)
+                            } else {
+                                HitAction::SetSurfaceTheme(theme)
+                            },
+                        ));
+                    }
+                }
+                cur_y_log += tint_h + 12.0;
+
+                let app_rows = [
+                    (
+                        "Squircle Icon Frames",
+                        "Wrap Dock & Spotlight icons in tiles",
+                        self.settings.squircle_icons,
+                        HitAction::ToggleSquircleSetting,
+                        18u32,
+                    ),
+                    (
+                        "macOS App Window Borders",
+                        "Captioned apps only (zero popup glare)",
+                        self.settings.style_external_windows,
+                        HitAction::ToggleExternalWindowStyleSetting,
+                        25u32,
+                    ),
+                ];
+                cur_y_log = draw_toggles(self, scene, cur_y_log, &app_rows) + 8.0;
+
+                let reset_r = RectF {
+                    x: base_x_log,
+                    y: cur_y_log,
+                    w: 172.0,
+                    h: 32.0,
+                };
+                let rh = reset_r.contains(self.cursor_px[0], self.cursor_px[1]);
+                let rt = self.hover_t(21, rh);
+                scene.quads.push(UiQuad::squircle(
+                    ox + reset_r.x * s,
+                    oy + reset_r.y * s,
+                    reset_r.w * s,
+                    reset_r.h * s,
+                    7.0 * s,
+                    lerp_srgb_rgba(pal.card, pal.elevated, rt, card_a),
+                    if glass_mix > 0.15 {
+                        srgb_rgba(0xFF, 0xFF, 0xFF, 0.14 + rt * 0.12)
+                    } else {
+                        lerp_srgb_rgba(pal.border, pal.border_hover, rt, 1.0)
+                    },
+                    1.0 * s,
+                    0.0,
+                ));
+                scene.texts.push(
+                    UiTextRun::single_line(
+                        "Reset Default Places".to_owned(),
+                        ox + reset_r.x * s,
+                        oy + (reset_r.y + 8.0) * s,
+                        reset_r.w * s,
+                        12.5 * s,
+                        17.0 * s,
+                        TEXT_PRIMARY,
+                    )
+                    .centered(),
+                );
+                self.hit_boxes.push((reset_r, HitAction::ResetPlacesSetting));
+            }
+            SettingsTab::Dock => {
+                // Full Customizable Dock Hover Magnification Controls!
+                self.dock_size_track = draw_slider(
+                    scene,
+                    &mut self.hit_boxes,
+                    base_x_log,
+                    cur_y_log,
+                    half_w,
+                    "Dock Icon Scale",
+                    format!("{} px", self.settings.dock_icon_size),
+                    ((self.settings.dock_icon_size as f32 - 36.0) / 32.0).clamp(0.0, 1.0),
+                    HitAction::SetDockSizeSlider,
+                );
+                self.dock_mag_track = draw_slider(
+                    scene,
+                    &mut self.hit_boxes,
+                    base_x_log + half_w + half_gap,
+                    cur_y_log,
+                    half_w,
+                    "Magnification Strength",
+                    if !self.settings.dock_mag_enabled || self.settings.dock_magnification == 0 {
+                        "Off".to_owned()
+                    } else {
+                        format!("{}%", self.settings.dock_magnification)
+                    },
+                    self.settings.dock_magnification as f32 / 100.0,
+                    HitAction::SetDockMagSlider,
+                );
+                cur_y_log += slider_h + 10.0;
+
+                let spread_label = match self.settings.dock_mag_spread {
+                    0..=28 => format!("Focused ({}%)", self.settings.dock_mag_spread),
+                    29..=65 => format!("Balanced ({}%)", self.settings.dock_mag_spread),
+                    _ => format!("Wide Wave ({}%)", self.settings.dock_mag_spread),
+                };
+                self.dock_mag_spread_track = draw_slider(
+                    scene,
+                    &mut self.hit_boxes,
+                    base_x_log,
+                    cur_y_log,
+                    half_w,
+                    "Hover Wave Spread",
+                    spread_label,
+                    ((self.settings.dock_mag_spread as f32 - 10.0) / 90.0).clamp(0.0, 1.0),
+                    HitAction::SetDockMagSpreadSlider,
+                );
+                self.dock_mag_lift_track = draw_slider(
+                    scene,
+                    &mut self.hit_boxes,
+                    base_x_log + half_w + half_gap,
+                    cur_y_log,
+                    half_w,
+                    "Hover Icon Lift",
+                    format!("{} px", self.settings.dock_mag_lift),
+                    (self.settings.dock_mag_lift as f32 / 20.0).clamp(0.0, 1.0),
+                    HitAction::SetDockMagLiftSlider,
+                );
+                cur_y_log += slider_h + 12.0;
+
+                let dock_rows = [
+                    (
+                        "Hover Icon Magnification",
+                        "Smoothly scale icons on mouse hover",
+                        self.settings.dock_mag_enabled,
+                        HitAction::ToggleDockMagEnabled,
+                        29u32,
+                    ),
+                    (
+                        "Floating Animated Dock",
+                        "3D curved glass capsule + click-through",
+                        self.settings.show_dock,
+                        HitAction::ToggleDockSetting,
+                        23u32,
+                    ),
+                    (
+                        "Hide Windows Taskbar",
+                        "Full screen work area (safe restore)",
+                        self.settings.hide_native_taskbar,
+                        HitAction::ToggleHideTaskbarSetting,
+                        24u32,
+                    ),
+                    (
+                        "Squircle Icon Frames",
+                        "Wrap Dock icons inside glass tiles",
+                        self.settings.squircle_icons,
+                        HitAction::ToggleSquircleSetting,
+                        18u32,
+                    ),
+                ];
+                let _ = draw_toggles(self, scene, cur_y_log, &dock_rows);
+            }
+            SettingsTab::TopBarSystem => {
+                self.topbar_glass_track = draw_slider(
+                    scene,
+                    &mut self.hit_boxes,
+                    base_x_log,
+                    cur_y_log,
+                    card_w_log,
+                    "Top Menu Bar Translucency",
+                    if self.settings.topbar_glass_percent == 0 {
+                        "Solid".to_owned()
+                    } else {
+                        format!("{}%", self.settings.topbar_glass_percent)
+                    },
+                    self.settings.topbar_glass_percent as f32 / 100.0,
+                    HitAction::SetTopBarGlassSlider,
+                );
+                cur_y_log += slider_h + 12.0;
+
+                let sys_rows = [
+                    (
+                        "macOS Top Menu Bar",
+                        "32px Retina vector bar + active app",
+                        self.settings.show_topbar,
+                        HitAction::ToggleTopBarSetting,
+                        22u32,
+                    ),
+                    (
+                        "Show Top Bar Date",
+                        "Display day & date next to clock",
+                        self.settings.show_topbar_date,
+                        HitAction::ToggleTopBarDateSetting,
+                        27u32,
+                    ),
+                    (
+                        "Show Battery %",
+                        "Display % beside battery gauge",
+                        self.settings.show_topbar_battery,
+                        HitAction::ToggleTopBarBatterySetting,
+                        28u32,
+                    ),
+                    (
+                        "Launch at Windows Startup",
+                        "Instant login boot (Zero Admin)",
+                        Win32Shell::is_launch_at_startup_enabled(),
+                        HitAction::ToggleStartupSetting,
+                        26u32,
+                    ),
+                ];
+                cur_y_log = draw_toggles(self, scene, cur_y_log, &sys_rows) + 10.0;
+
+                // Clean Keyboard Shortcuts Reference Card
+                scene.quads.push(UiQuad::squircle(
+                    ox + base_x_log * s,
+                    oy + cur_y_log * s,
+                    card_w_log * s,
+                    82.0 * s,
+                    8.0 * s,
+                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a),
+                    card_bdr,
+                    1.0 * s,
+                    0.0,
+                ));
+                scene.texts.push(UiTextRun::single_line(
+                    "GLOBAL SHORTCUTS & SAFETY".to_owned(),
+                    ox + (base_x_log + 12.0) * s,
+                    oy + (cur_y_log + 10.0) * s,
+                    (card_w_log - 24.0) * s,
+                    10.5 * s,
+                    14.0 * s,
+                    TEXT_SECONDARY,
+                ));
+                scene.texts.push(UiTextRun::single_line(
+                    "Alt + Space  Toggle Spotlight      Alt + `  Window Switcher      Ctrl + Alt + Q  Instant Safe Quit".to_owned(),
+                    ox + (base_x_log + 12.0) * s,
+                    oy + (cur_y_log + 32.0) * s,
+                    (card_w_log - 24.0) * s,
+                    12.0 * s,
+                    16.0 * s,
+                    TEXT_PRIMARY,
+                ));
+                scene.texts.push(UiTextRun::single_line(
+                    "Click any open app in the Dock again to minimize it. Empty areas above Dock stay 100% click & drag-through.".to_owned(),
+                    ox + (base_x_log + 12.0) * s,
+                    oy + (cur_y_log + 54.0) * s,
+                    (card_w_log - 24.0) * s,
+                    11.2 * s,
+                    15.0 * s,
+                    TEXT_SECONDARY,
+                ));
+            }
+        }
 
         let indexed = self.table.lock().map(|g| g.len()).unwrap_or(0);
         let info = format!(
@@ -2787,6 +3029,9 @@ struct ZlyApp {
     switcher_dirty: bool,
     last_indexed_count: usize,
     last_fg_hwnd: isize,
+    last_external_fg_hwnd: isize,
+    dock_click_through: bool,
+    external_drag_lock: bool,
     last_shell_poll: Instant,
     last_taskbar_guard: Instant,
     last_dock_frame: Instant,
@@ -3405,6 +3650,9 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         dock_win.set_outer_position(PhysicalPosition::new(dock_x, dock_y));
         let dock_hwnd = extract_hwnd(&dock_win);
         Win32Shell::configure_shell_overlay_window(dock_hwnd, true);
+        // Start Dock window click-through (`WS_EX_TRANSPARENT`) so empty areas above the pill
+        // NEVER block clicks or Desktop -> App file drag-and-drop!
+        Win32Shell::set_click_through(dock_hwnd, true);
         let mut dock_bundle =
             create_window_surface(&core, 2, dock_win, dock_hwnd, [dock_x, dock_y]);
         self.dock_state = init_dock_state;
@@ -3564,6 +3812,8 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         if self.state.settings.style_external_windows {
             let pal = self.state.settings.palette();
             Win32Shell::apply_macos_dwm_style_to_apps(&zly_hwnds, pal.surface, pal.border);
+        } else {
+            Win32Shell::reset_macos_dwm_style_on_apps(&zly_hwnds);
         }
 
         if self.state.settings.show_topbar {
@@ -3600,17 +3850,65 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             Win32Shell::enforce_native_taskbar_hidden();
         }
 
-        // 0b. Instant (~20ns) Foreground Focus Check: re-applies our themed DWM border IMMEDIATELY
-        //     when clicking any app so Windows 11 never flashes a white focus border!
-        if self.state.settings.style_external_windows && !self.game_yield_active {
+        // 0b. Instant (~20ns) Foreground Focus Tracker:
+        //     - Remembers `last_external_fg_hwnd` so clicking an open app in the Dock reliably minimizes it!
+        //     - Applies themed DWM border ONLY to genuine captioned user apps (never XAML popups/toasts!).
+        if !self.game_yield_active {
             let fg = Win32Shell::foreground_hwnd_raw();
             if fg != 0 && fg != self.last_fg_hwnd {
                 self.last_fg_hwnd = fg;
                 let hwnds = self.all_zly_hwnds();
                 if !hwnds.contains(&fg) {
-                    let pal = self.state.settings.palette();
-                    Win32Shell::apply_dwm_style_to_hwnd(fg, pal.surface, pal.border);
+                    self.last_external_fg_hwnd = fg;
+                    if self.state.settings.style_external_windows {
+                        let pal = self.state.settings.palette();
+                        Win32Shell::apply_dwm_style_to_hwnd(fg, pal.surface, pal.border);
+                    }
                 }
+            }
+        }
+
+        // 0c. Live OS Cursor Dock Hover & Dynamic `WS_EX_TRANSPARENT` Click/Drag-Through Controller:
+        //     - Directly tracks OS cursor (`GetCursorPos`) so hover magnification works 100% reliably
+        //       even when another app has focus!
+        //     - Keeps transparent areas above/beside the visible Dock pill 100% click-through &
+        //       OLE drag-and-drop-through (fixing Save buttons & Desktop->Antigravity file drops!).
+        if !self.game_yield_active
+            && let Some(dk) = &self.dock
+            && dk.visible
+            && let Some((cx, cy)) = Win32Platform::cursor_screen_pos()
+        {
+            let sf = dk.window.scale_factor() as f32;
+            let lx = (cx - dk.pos_phys[0]) as f32 / sf;
+            let ly = (cy - dk.pos_phys[1]) as f32 / sf;
+            let left_down = Win32Platform::is_left_mouse_down();
+            let on_dock = self.dock_state.is_cursor_over_visible_dock(lx, ly);
+
+            if !left_down {
+                self.external_drag_lock = false;
+            } else if !on_dock && self.dock_click_through {
+                // User pressed mouse button OUTSIDE Dock (e.g. dragging a file from Desktop to Antigravity)
+                // -> keep Dock 100% transparent to drag-and-drop until mouse button is released!
+                self.external_drag_lock = true;
+            }
+
+            let want_click_through = !on_dock || self.external_drag_lock;
+            if want_click_through != self.dock_click_through {
+                Win32Shell::set_click_through(dk.hwnd_raw, want_click_through);
+                self.dock_click_through = want_click_through;
+            }
+
+            if on_dock && !self.external_drag_lock {
+                let moved = (lx - self.dock_state.cursor_log[0]).abs() > 0.25
+                    || (ly - self.dock_state.cursor_log[1]).abs() > 0.25;
+                self.dock_state.cursor_log = [lx, ly];
+                if !self.dock_state.hovered || moved {
+                    self.dock_state.hovered = true;
+                    self.dock_dirty = true;
+                }
+            } else if self.dock_state.hovered {
+                self.dock_state.hovered = false;
+                self.dock_dirty = true;
             }
         }
         // 1. Non-modal 144Hz/240Hz custom Spotlight drag -> 0.00ms Liquid Glass tracking!
@@ -3648,8 +3946,12 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             }
         }
 
-        // 3. Periodic lightweight OS Shell sync (~450ms): active app, clock/battery, running apps, game auto-yield
-        if self.last_shell_poll.elapsed() >= Duration::from_millis(450) {
+        // 3. Periodic lightweight OS Shell sync (~450ms) — paused during active window drags or
+        //    minimize/open animations so window motion stays locked at silky 144Hz with ZERO stutter!
+        let busy_animating = self.state.dragging_window_offset.is_some()
+            || self.state.dragging_settings_slider.is_some()
+            || self.state.pending_op != PendingWindowOp::None;
+        if !busy_animating && self.last_shell_poll.elapsed() >= Duration::from_millis(450) {
             self.last_shell_poll = Instant::now();
             let hwnds = self.all_zly_hwnds();
 
@@ -3833,8 +4135,19 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             || self.state.dragging_settings_slider.is_some()
             || self.cc_state.dragging_slider.is_some();
 
-        if springs_active || dock_animating || cc_animating || uploaded_icons || is_dragging {
+        if springs_active
+            || dock_animating
+            || self.dock_state.hovered
+            || cc_animating
+            || uploaded_icons
+            || is_dragging
+        {
             event_loop.set_control_flow(ControlFlow::Poll);
+        } else if self.dock.as_ref().is_some_and(|w| w.visible) {
+            // Crisp 16ms OS cursor check so hovering onto the click-through Dock triggers instantly!
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(16),
+            ));
         } else if live_glass_running || uploaded_backdrop {
             event_loop.set_control_flow(ControlFlow::WaitUntil(
                 Instant::now() + Duration::from_millis(30),
@@ -4402,11 +4715,8 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                     }
                 }
                 WindowEvent::CursorLeft { .. } => {
-                    self.dock_state.hovered = false;
-                    self.dock_dirty = true;
-                    if let Some(dk) = &self.dock {
-                        dk.window.request_redraw();
-                    }
+                    // Hover leave is driven cleanly by live OS cursor bounds in `about_to_wait`
+                    // so dynamic `WS_EX_TRANSPARENT` toggling never causes hover flicker!
                 }
                 WindowEvent::MouseInput {
                     state: ElementState::Pressed,
@@ -4432,10 +4742,25 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                     {
                         match item.kind {
                             DockItemKind::Spotlight => self.toggle_spotlight(),
-                            DockItemKind::Settings => self.show_spotlight(true),
+                            DockItemKind::Settings => {
+                                let spot_open_on_settings = self
+                                    .spotlight
+                                    .as_ref()
+                                    .is_some_and(|w| w.visible)
+                                    && self.state.mode == ViewMode::Settings
+                                    && !self.state.is_minimized;
+                                if spot_open_on_settings {
+                                    self.state.start_macos_minimize();
+                                } else {
+                                    self.show_spotlight(true);
+                                }
+                            }
                             DockItemKind::PinnedApp { exe_path } => {
                                 if let Some(hwnd) = item.running_hwnd {
-                                    Win32Shell::focus_or_toggle_window(hwnd);
+                                    Win32Shell::focus_or_toggle_window_with_last(
+                                        hwnd,
+                                        self.last_external_fg_hwnd,
+                                    );
                                 } else {
                                     self.dock_state.trigger_launch_bounce(idx);
                                     self.dock_dirty = true;
@@ -4443,7 +4768,10 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                 }
                             }
                             DockItemKind::RunningApp { hwnd, .. } => {
-                                Win32Shell::focus_or_toggle_window(hwnd);
+                                Win32Shell::focus_or_toggle_window_with_last(
+                                    hwnd,
+                                    self.last_external_fg_hwnd,
+                                );
                             }
                         }
                     }
@@ -4571,6 +4899,15 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                             self.state.sync_backdrop_worker();
                             self.mark_all_dirty();
                         }
+                        SettingsDragSlider::TopBarGlass if self.state.topbar_glass_track.w > 1.0 => {
+                            let f = ((lx - self.state.topbar_glass_track.x)
+                                / self.state.topbar_glass_track.w)
+                                .clamp(0.0, 1.0);
+                            self.state.settings.topbar_glass_percent = (f * 100.0).round() as u8;
+                            save_settings(&self.state.settings);
+                            self.topbar_dirty = true;
+                            self.state.dirty = true;
+                        }
                         SettingsDragSlider::DockSize if self.state.dock_size_track.w > 1.0 => {
                             let f = ((lx - self.state.dock_size_track.x)
                                 / self.state.dock_size_track.w)
@@ -4585,9 +4922,33 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                 / self.state.dock_mag_track.w)
                                 .clamp(0.0, 1.0);
                             self.state.settings.dock_magnification = (f * 100.0).round() as u8;
+                            if self.state.settings.dock_magnification > 0 {
+                                self.state.settings.dock_mag_enabled = true;
+                            }
                             save_settings(&self.state.settings);
-                            self.sync_dock_window_bounds();
-                            self.mark_all_dirty();
+                            self.dock_state.trigger_settings_preview();
+                            self.dock_dirty = true;
+                            self.state.dirty = true;
+                        }
+                        SettingsDragSlider::DockMagSpread if self.state.dock_mag_spread_track.w > 1.0 => {
+                            let f = ((lx - self.state.dock_mag_spread_track.x)
+                                / self.state.dock_mag_spread_track.w)
+                                .clamp(0.0, 1.0);
+                            self.state.settings.dock_mag_spread = (10.0 + f * 90.0).round() as u8;
+                            save_settings(&self.state.settings);
+                            self.dock_state.trigger_settings_preview();
+                            self.dock_dirty = true;
+                            self.state.dirty = true;
+                        }
+                        SettingsDragSlider::DockMagLift if self.state.dock_mag_lift_track.w > 1.0 => {
+                            let f = ((lx - self.state.dock_mag_lift_track.x)
+                                / self.state.dock_mag_lift_track.w)
+                                .clamp(0.0, 1.0);
+                            self.state.settings.dock_mag_lift = (f * 20.0).round() as u8;
+                            save_settings(&self.state.settings);
+                            self.dock_state.trigger_settings_preview();
+                            self.dock_dirty = true;
+                            self.state.dirty = true;
                         }
                         _ => {}
                     }
@@ -4660,6 +5021,10 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                 self.state.navigate_to(ViewMode::Settings, true);
                             }
                         }
+                        HitAction::SelectSettingsTab(tab) => {
+                            self.state.settings_tab = tab;
+                            self.state.dirty = true;
+                        }
                         HitAction::NavBack => self.state.navigate_back(),
                         HitAction::ClearQuery => {
                             self.state.query.clear();
@@ -4712,6 +5077,30 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                 self.mark_all_dirty();
                             }
                         }
+                        HitAction::SetTopBarGlassSlider => {
+                            self.state.dragging_settings_slider =
+                                Some(SettingsDragSlider::TopBarGlass);
+                            if self.state.topbar_glass_track.w > 1.0 {
+                                let f = ((lx - self.state.topbar_glass_track.x)
+                                    / self.state.topbar_glass_track.w)
+                                    .clamp(0.0, 1.0);
+                                self.state.settings.topbar_glass_percent =
+                                    (f * 100.0).round() as u8;
+                                save_settings(&self.state.settings);
+                                self.topbar_dirty = true;
+                                self.state.dirty = true;
+                            }
+                        }
+                        HitAction::ToggleDockMagEnabled => {
+                            self.state.settings.dock_mag_enabled =
+                                !self.state.settings.dock_mag_enabled;
+                            save_settings(&self.state.settings);
+                            if self.state.settings.dock_mag_enabled {
+                                self.dock_state.trigger_settings_preview();
+                            }
+                            self.dock_dirty = true;
+                            self.state.dirty = true;
+                        }
                         HitAction::SetDockSizeSlider => {
                             self.state.dragging_settings_slider =
                                 Some(SettingsDragSlider::DockSize);
@@ -4733,9 +5122,42 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                     / self.state.dock_mag_track.w)
                                     .clamp(0.0, 1.0);
                                 self.state.settings.dock_magnification = (f * 100.0).round() as u8;
+                                if self.state.settings.dock_magnification > 0 {
+                                    self.state.settings.dock_mag_enabled = true;
+                                }
                                 save_settings(&self.state.settings);
-                                self.sync_dock_window_bounds();
-                                self.mark_all_dirty();
+                                self.dock_state.trigger_settings_preview();
+                                self.dock_dirty = true;
+                                self.state.dirty = true;
+                            }
+                        }
+                        HitAction::SetDockMagSpreadSlider => {
+                            self.state.dragging_settings_slider =
+                                Some(SettingsDragSlider::DockMagSpread);
+                            if self.state.dock_mag_spread_track.w > 1.0 {
+                                let f = ((lx - self.state.dock_mag_spread_track.x)
+                                    / self.state.dock_mag_spread_track.w)
+                                    .clamp(0.0, 1.0);
+                                self.state.settings.dock_mag_spread =
+                                    (10.0 + f * 90.0).round() as u8;
+                                save_settings(&self.state.settings);
+                                self.dock_state.trigger_settings_preview();
+                                self.dock_dirty = true;
+                                self.state.dirty = true;
+                            }
+                        }
+                        HitAction::SetDockMagLiftSlider => {
+                            self.state.dragging_settings_slider =
+                                Some(SettingsDragSlider::DockMagLift);
+                            if self.state.dock_mag_lift_track.w > 1.0 {
+                                let f = ((lx - self.state.dock_mag_lift_track.x)
+                                    / self.state.dock_mag_lift_track.w)
+                                    .clamp(0.0, 1.0);
+                                self.state.settings.dock_mag_lift = (f * 20.0).round() as u8;
+                                save_settings(&self.state.settings);
+                                self.dock_state.trigger_settings_preview();
+                                self.dock_dirty = true;
+                                self.state.dirty = true;
                             }
                         }
                         HitAction::SetSurfaceTheme(theme) => {
@@ -5100,6 +5522,7 @@ fn main() {
     let mut initial_query: Option<String> = None;
     let mut browse_folder: Option<PathBuf> = None;
     let mut open_settings = false;
+    let mut settings_tab_override: Option<SettingsTab> = None;
     let mut safe_preview = false;
     let mut glass_override: Option<GlassMode> = None;
     let mut liquid_override: Option<u8> = None;
@@ -5155,6 +5578,14 @@ fn main() {
             "--settings" => {
                 open_settings = true;
                 i += 1;
+            }
+            "--tab" if i + 1 < args.len() => {
+                settings_tab_override = match args[i + 1].as_str() {
+                    "1" | "dock" => Some(SettingsTab::Dock),
+                    "2" | "system" | "topbar" => Some(SettingsTab::TopBarSystem),
+                    _ => Some(SettingsTab::Appearance),
+                };
+                i += 2;
             }
             "--safe-preview" => {
                 safe_preview = true;
@@ -5360,6 +5791,9 @@ fn main() {
         let mut st = AppState::new(Arc::new(Mutex::new(table)), done, settings, places);
         st.snap_window_animations_settled();
         if open_settings {
+            if let Some(t) = settings_tab_override {
+                st.settings_tab = t;
+            }
             st.navigate_to(ViewMode::Settings, false);
             st.snap_window_animations_settled();
             if let Some(ty) = st.sidebar_target_y() {
@@ -5500,6 +5934,9 @@ fn main() {
         switcher_dirty: true,
         last_indexed_count: 0,
         last_fg_hwnd: 0,
+        last_external_fg_hwnd: 0,
+        dock_click_through: true,
+        external_drag_lock: false,
         last_shell_poll: Instant::now(),
         last_taskbar_guard: Instant::now(),
         last_dock_frame: Instant::now(),

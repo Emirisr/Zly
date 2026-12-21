@@ -54,17 +54,12 @@ fn lin_to_srgb(c: vec3<f32>) -> vec3<f32> {
 fn apply_macos_window_transform(pos: vec2<f32>) -> vec2<f32> {
     let vp = globals.viewport;
     let center = vp * 0.5;
-    var p = center + (pos - center) * globals.win_anim.x;
-
-    let genie = clamp(globals.win_anim.z, 0.0, 1.0);
-    if (genie > 0.001) {
-        let ny = clamp(p.y / max(vp.y, 1.0), 0.0, 1.0);
-        let funnel = mix(1.0, 0.16, genie * pow(ny, 1.35));
-        let shrink_x = mix(1.0, 0.25, genie * genie) * funnel;
-        p.x = center.x + (p.x - center.x) * shrink_x;
-        let shrink_y = mix(1.0, 0.12, genie * genie);
-        p.y = vp.y - (vp.y - p.y) * shrink_y + genie * 24.0;
-    }
+    // 100% identical to `shader.wgsl` -> icons and window frame glide in perfect unison!
+    let g = clamp(globals.win_anim.z, 0.0, 1.0);
+    let ease = g * g * (3.0 - 2.0 * g);
+    let scale = globals.win_anim.x * mix(1.0, 0.74, ease);
+    var p = center + (pos - center) * scale;
+    p.y += ease * vp.y * 0.24;
     return p;
 }
 

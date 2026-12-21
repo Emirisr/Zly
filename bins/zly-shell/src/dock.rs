@@ -30,18 +30,23 @@ const TEXT_DANGER: [u8; 4] = [0xF0, 0x71, 0x78, 0xFF];
 /// Maximum extra icon size (logical px) at the peak of the macOS magnification wave.
 #[inline]
 pub fn dock_max_boost(settings: &UserSettings) -> f32 {
+    if !settings.dock_mag_enabled || settings.dock_magnification == 0 {
+        return 0.0;
+    }
     let base = (settings.dock_icon_size as f32).clamp(36.0, 68.0);
     let mag_factor = (settings.dock_magnification as f32 / 100.0).clamp(0.0, 1.0);
-    (base * 0.88).clamp(30.0, 52.0) * mag_factor
+    (base * 0.96).clamp(32.0, 60.0) * mag_factor
 }
 
-/// Computes the exact Dock logical window height for the user's current `dock_icon_size` & `dock_magnification`,
-/// guaranteeing room for the 3D drop shadow underneath + magnified icon pop + 12px air gap + floating label!
+/// Computes a STABLE Dock logical window height based only on `dock_icon_size` (never resizes
+/// when sliding Magnification / Spread / Lift -> ZERO trembling!). All transparent pixels above
+/// the visible Dock pill are 100% `WS_EX_TRANSPARENT` click-through & drag-through!
 pub fn dock_window_height_log(settings: &UserSettings) -> f32 {
     let base = (settings.dock_icon_size as f32).clamp(36.0, 68.0);
-    let boost = dock_max_boost(settings);
-    let lift = 8.0 * (settings.dock_magnification as f32 / 100.0).clamp(0.0, 1.0);
-    let max_icon_top_from_bottom = PILL_BOTTOM_MARGIN + 11.0 + base + boost + lift;
+    let max_possible_boost = (base * 0.96).clamp(32.0, 60.0);
+    let max_possible_lift = 20.0f32;
+    let max_icon_top_from_bottom =
+        PILL_BOTTOM_MARGIN + 11.0 + base + max_possible_boost + max_possible_lift;
     (max_icon_top_from_bottom + TOOLTIP_GAP + TOOLTIP_H + 10.0).ceil()
 }
 
@@ -262,6 +267,10 @@ pub struct DockState {
     pub smooth_cursor_x: f32,
     pub was_hovered: bool,
     pub hovered: bool,
+    /// Brief live magnification preview timer when user drags Dock magnification sliders in Settings!
+    pub preview_timer: f32,
+    /// Exact visible Dock capsule rect `[x, y, w, h]` in logical window coordinates (for tight hit-testing).
+    pub pill_rect_log: [f32; 4],
     pub items: Vec<DockItem>,
     pub scales: Vec<f32>,
     /// Smooth macOS launch bounce phase (`0.0` = idle, `> 0.0` = decaying sinusoidal bounce).
@@ -282,6 +291,8 @@ impl DockState {
             smooth_cursor_x: -100.0,
             was_hovered: false,
             hovered: false,
+            preview_timer: 0.0,
+            pill_rect_log: [0.0, 0.0, width_log, 68.0],
             items: Vec::with_capacity(24),
             scales: Vec::with_capacity(24),
             bounce_timers: Vec::with_capacity(24),
@@ -299,18 +310,40 @@ impl DockState {
         }
     }
 
+    /// Triggers a smooth 1.4s live magnification wave preview on the center icon whenever
+    /// the user adjusts Magnification / Spread / Lift in Settings!
+    pub fn trigger_settings_preview(&mut self) {
+        self.preview_timer = 1.4;
+    }
+
+    /// Returns true ONLY when logical cursor `(lx, ly)` is physically over the visible Dock capsule
+    /// or a currently visible magnified icon — NEVER over the empty transparent area above or beside!
+    pub fn is_cursor_over_visible_dock(&self, lx: f32, ly: f32) -> bool {
+        let [px, py, pw, ph] = self.pill_rect_log;
+        if pw > 1.0
+            && ph > 1.0
+            && lx >= px - 2.0
+            && lx <= px + pw + 2.0
+            && ly >= py - 2.0
+            && ly <= py + ph + 4.0
+        {
+            return true;
+        }
+        self.hit_rects.iter().any(|r| r.contains(lx, ly))
+    }
+
     pub fn preferred_window_size_log(
         &self,
         settings: &UserSettings,
         max_mon_w_log: f32,
     ) -> (f32, f32) {
         let base = (settings.dock_icon_size as f32).clamp(36.0, 68.0);
-        let boost = dock_max_boost(settings);
+        // Reserve max wave room up-front so dragging Magnification sliders NEVER resizes or shakes the Dock!
+        let max_possible_boost = (base * 0.96).clamp(32.0, 60.0);
         let count = self.items.len().max(1);
         let sep_count = self.items.iter().filter(|i| i.is_separator_before).count();
         let rest_icons = count as f32 * (base + ICON_GAP) - ICON_GAP + sep_count as f32 * 18.0;
-        // Generous horizontal room for 3D drop shadow (22px each side) + raised-cosine wave expansion
-        let w = (rest_icons + 84.0 + boost * 3.4)
+        let w = (rest_icons + 84.0 + max_possible_boost * 3.2)
             .clamp(320.0, (max_mon_w_log - 16.0).max(400.0));
         let h = dock_window_height_log(settings);
         (w.ceil(), h)
@@ -441,8 +474,15 @@ impl DockState {
         }
 
         let dt = dt.clamp(0.0005, 0.05);
-        let smooth_alpha = 1.0 - (-22.0 * dt).exp();
-        let cursor_alpha = 1.0 - (-34.0 * dt).exp();
+        let smooth_alpha = 1.0 - (-20.0 * dt).exp();
+        let cursor_alpha = 1.0 - (-30.0 * dt).exp();
+
+        let preview_active = if self.preview_timer > 0.0 {
+            self.preview_timer = (self.preview_timer - dt).max(0.0);
+            true
+        } else {
+            false
+        };
 
         if self.hovered {
             if !self.was_hovered {
@@ -450,6 +490,8 @@ impl DockState {
             } else {
                 self.smooth_cursor_x += (self.cursor_log[0] - self.smooth_cursor_x) * cursor_alpha;
             }
+        } else if preview_active {
+            self.smooth_cursor_x = self.width_log * 0.5;
         }
         self.was_hovered = self.hovered;
 
@@ -462,27 +504,30 @@ impl DockState {
             count as f32 * (base + ICON_GAP) - ICON_GAP + sep_count as f32 * 18.0;
         let start_x = (self.width_log - rest_total_w) * 0.5;
 
-        // Generous full-height hover zone covering the entire magnified icon + lift (ZERO drop-out!)
-        let active_top_y = (pill_y - max_boost - 24.0).max(0.0);
-        let in_dock_y =
-            self.hovered && self.cursor_log[1] >= active_top_y && self.cursor_log[1] <= self.height_log;
+        let mag_active = (self.hovered || preview_active)
+            && settings.dock_mag_enabled
+            && settings.dock_magnification > 0
+            && (preview_active
+                || (self.cursor_log[1] >= (pill_y - max_boost - settings.dock_mag_lift as f32 - 12.0).max(0.0)
+                    && self.cursor_log[1] <= self.height_log));
 
-        // Finite-support raised-cosine kernel (exact 0.0 beyond ~2.15 icon widths -> zero distant jitter!)
-        let radius = base * 2.15;
+        // Customizable raised-cosine wave spread: 10% (focused 1.35x) -> 100% (wide 3.1x macOS wave)
+        let spread_norm = (settings.dock_mag_spread as f32 / 100.0).clamp(0.10, 1.0);
+        let radius = base * (1.15 + spread_norm * 1.95);
         let mut x = start_x;
-        let mut animating = false;
+        let mut animating = preview_active;
 
         for i in 0..count {
             if self.items[i].is_separator_before {
                 x += 18.0;
             }
             let cx = x + base * 0.5;
-            let target = if in_dock_y && settings.dock_magnification > 0 {
+            let target = if mag_active {
                 let dist = (self.smooth_cursor_x - cx).abs();
                 if dist < radius {
                     let norm = dist / radius;
                     let w = 0.5 * (1.0 + (std::f32::consts::PI * norm).cos());
-                    w.powf(1.22)
+                    w.powf(1.18)
                 } else {
                     0.0
                 }
@@ -492,7 +537,7 @@ impl DockState {
 
             let cur = self.scales[i];
             let next = cur + (target - cur) * smooth_alpha;
-            if (next - target).abs() > 0.0015 {
+            if (next - target).abs() > 0.0012 {
                 self.scales[i] = next;
                 animating = true;
             } else {
@@ -597,6 +642,7 @@ impl DockState {
         let max_pill_w = (self.width_log - 44.0).max(220.0); // Leave 22px each side for soft 3D shadow!
         let pill_w = (total_icons_w + pill_pad_x * 2.0).min(max_pill_w);
         let pill_x = (self.width_log - pill_w) * 0.5;
+        self.pill_rect_log = [pill_x, pill_y, pill_w, pill_h];
         // Authentic organic macOS curved 3D glass capsule radius!
         let pill_radius = (pill_h * 0.36).clamp(20.0, 28.0);
 
@@ -645,15 +691,16 @@ impl DockState {
             } else {
                 0.0
             };
-            let lift = 8.0 * mag * mag_factor + bounce_y;
+            let lift = (settings.dock_mag_lift as f32) * mag * mag_factor + bounce_y;
             let ix = cur_x;
             let iy = base_bottom_y - sz - lift;
 
+            // Tight per-icon hit rect strictly wrapping the visible icon (ZERO invisible top bleed!)
             let hit = DockHitRect {
-                x: ix - 4.0,
-                y: iy - 8.0,
-                w: sz + 8.0,
-                h: (pill_y + pill_h - iy) + 12.0,
+                x: ix - 3.0,
+                y: iy - 2.0,
+                w: sz + 6.0,
+                h: (pill_y + pill_h - iy) + 2.0,
                 item_idx: i,
             };
             if self.hovered && hit.contains(self.cursor_log[0], self.cursor_log[1]) {
