@@ -73,6 +73,8 @@ pub struct TopBarState {
     pub ping: PingTelemetry,
     pub recording_active: bool,
     pub recording_secs: u64,
+    pub color_picker_active: bool,
+    pub live_picked_rgb: Option<[u8; 3]>,
     pub focus_running: bool,
     pub focus_remaining_secs: u64,
     pub app_slots: Vec<CustomAppSlot>,
@@ -96,6 +98,8 @@ impl TopBarState {
             ping: PingTelemetry::default(),
             recording_active: false,
             recording_secs: 0,
+            color_picker_active: false,
+            live_picked_rgb: None,
             focus_running: false,
             focus_remaining_secs: 25 * 60,
             app_slots: Vec::new(),
@@ -611,12 +615,46 @@ impl TopBarState {
             ) - 2.0;
         }
 
-        // 9c. Independent Pixel Eyedropper Color Picker Module (HEX + RGB copy!)
+        // 9c. Independent Pixel Eyedropper Color Picker Module (live drag-to-pick HEX swatch pill!)
         if settings.show_topbar_color_picker && rx > x_log + 170.0 {
-            rx = self.push_icon_btn(
-                scene, s, pal, glass_mix, hov_fill_a, hov_bdr, rx, 26.0, 38, false,
-                TopBarAction::PickScreenColor,
-            ) - 2.0;
+            if self.color_picker_active {
+                let rgb = self.live_picked_rgb.unwrap_or([0x18, 0x18, 0x1C]);
+                let hex = format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
+                let pw = 88.0f32;
+                rx -= pw;
+                let r = TopBarHitRect {
+                    x: rx,
+                    y: 3.0,
+                    w: pw,
+                    h: 26.0,
+                    action: TopBarAction::PickScreenColor,
+                };
+                scene.quads.push(UiQuad::squircle(
+                    r.x * s, r.y * s, r.w * s, r.h * s, 6.0 * s,
+                    srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], 0.96),
+                    srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.85),
+                    1.0 * s, 0.0,
+                ));
+                scene.quads.push(UiQuad::squircle(
+                    (r.x + 7.0) * s, (r.y + 6.5) * s, 13.0 * s, 13.0 * s, 4.0 * s,
+                    srgb_rgba(rgb[0], rgb[1], rgb[2], 1.0),
+                    srgb_rgba(0xFF, 0xFF, 0xFF, 0.45),
+                    1.0 * s, 0.0,
+                ));
+                scene.texts.push(
+                    UiTextRun::single_line(
+                        hex, (r.x + 25.0) * s, 7.6 * s, 58.0 * s, 11.2 * s, 15.0 * s, TEXT_PRIMARY,
+                    )
+                    .bold(),
+                );
+                self.hit_rects.push(r);
+                rx -= 3.0;
+            } else {
+                rx = self.push_icon_btn(
+                    scene, s, pal, glass_mix, hov_fill_a, hov_bdr, rx, 26.0, 38, false,
+                    TopBarAction::PickScreenColor,
+                ) - 2.0;
+            }
         }
 
         // 9d. Independent Focus / Pomodoro Timer Module

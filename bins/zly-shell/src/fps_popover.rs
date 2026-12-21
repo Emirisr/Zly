@@ -68,6 +68,15 @@ impl FpsPopoverState {
             .map(|h| h.action)
     }
 
+    pub fn preferred_height_log(&self, settings: &UserSettings) -> f32 {
+        let mut h: f32 = 44.0 + 68.0; // Header + Hero FPS row
+        if settings.show_fps_graph { h += 102.0; }
+        if settings.show_fps_stutters { h += 64.0; }
+        if settings.show_fps_usage_strip { h += 72.0; }
+        if settings.show_fps_footer { h += 36.0; }
+        (h + 10.0).max(120.0)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn build_scene(
         &mut self,
@@ -89,8 +98,9 @@ impl FpsPopoverState {
         self.hits.clear();
 
         let s = scale;
+        let total_h = self.preferred_height_log(settings);
         let w = FPS_W_LOGICAL * s;
-        let h = FPS_H_LOGICAL * s;
+        let h = total_h * s;
         let mix = settings.popover_glass_mix();
         let pal = settings.palette();
         let card_a = 1.0 - mix * 0.56;
@@ -454,56 +464,59 @@ impl FpsPopoverState {
                 15.0 * s,
                 TEXT_SECONDARY,
             ));
+            y += uh + 10.0;
         }
 
-        // Footer Actions
-        let btn_y = FPS_H_LOGICAL - 46.0;
-        let btn_w = (inner_w - 8.0) * 0.5;
-        let btn_h = 32.0;
-        for (i, (label, action)) in [
-            ("Reset 1% / 0.1%", FpsAction::ResetCounters),
-            ("Configure Module", FpsAction::OpenConfigure),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let bx = px + i as f32 * (btn_w + 8.0);
-            let hr = FpsHit {
-                x: bx,
-                y: btn_y,
-                w: btn_w,
-                h: btn_h,
-                action,
-            };
-            let hov = self.hovered && hr.contains(self.cursor_log[0], self.cursor_log[1]);
-            scene.quads.push(UiQuad::squircle(
-                bx * s,
-                btn_y * s,
-                btn_w * s,
-                btn_h * s,
-                6.0 * s,
-                if hov {
-                    srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], 0.92)
-                } else {
-                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a)
-                },
-                bdr,
-                1.0 * s,
-                0.0,
-            ));
-            scene.texts.push(
-                UiTextRun::single_line(
-                    label.to_owned(),
+        // Optional Footer Actions (toggleable in Settings -> ZERO dead gap!)
+        if settings.show_fps_footer {
+            let btn_y = y + 2.0;
+            let btn_w = (inner_w - 8.0) * 0.5;
+            let btn_h = 30.0;
+            for (i, (label, action)) in [
+                ("Reset 1% / 0.1%", FpsAction::ResetCounters),
+                ("Configure Module", FpsAction::OpenConfigure),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let bx = px + i as f32 * (btn_w + 8.0);
+                let hr = FpsHit {
+                    x: bx,
+                    y: btn_y,
+                    w: btn_w,
+                    h: btn_h,
+                    action,
+                };
+                let hov = self.hovered && hr.contains(self.cursor_log[0], self.cursor_log[1]);
+                scene.quads.push(UiQuad::squircle(
                     bx * s,
-                    (btn_y + 8.0) * s,
+                    btn_y * s,
                     btn_w * s,
-                    12.0 * s,
-                    16.0 * s,
-                    TEXT_PRIMARY,
-                )
-                .centered(),
-            );
-            self.hits.push(hr);
+                    btn_h * s,
+                    6.0 * s,
+                    if hov {
+                        srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], 0.92)
+                    } else {
+                        srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a)
+                    },
+                    bdr,
+                    1.0 * s,
+                    0.0,
+                ));
+                scene.texts.push(
+                    UiTextRun::single_line(
+                        label.to_owned(),
+                        bx * s,
+                        (btn_y + 7.0) * s,
+                        btn_w * s,
+                        12.0 * s,
+                        16.0 * s,
+                        TEXT_PRIMARY,
+                    )
+                    .centered(),
+                );
+                self.hits.push(hr);
+            }
         }
     }
 }

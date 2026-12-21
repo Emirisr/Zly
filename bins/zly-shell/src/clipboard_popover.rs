@@ -59,6 +59,15 @@ impl ClipboardPopoverState {
             .map(|h| h.action)
     }
 
+    pub fn preferred_height_log(entry_count: usize) -> f32 {
+        let n = entry_count.min(7);
+        if n == 0 {
+            136.0
+        } else {
+            (46.0 + n as f32 * 57.0 + 10.0).min(CLIP_H_LOGICAL)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn build_scene(
         &mut self,
@@ -81,8 +90,9 @@ impl ClipboardPopoverState {
         self.hits.clear();
 
         let s = scale;
+        let total_h = Self::preferred_height_log(entries.len());
         let w = CLIP_W_LOGICAL * s;
-        let h = CLIP_H_LOGICAL * s;
+        let h = total_h * s;
         let mix = settings.popover_glass_mix();
         let pal = settings.palette();
         let card_a = 1.0 - mix * 0.56;
@@ -185,7 +195,7 @@ impl ClipboardPopoverState {
                 UiTextRun::single_line(
                     "Copy any text to capture it here".to_owned(),
                     px * s,
-                    196.0 * s,
+                    74.0 * s,
                     inner_w * s,
                     12.5 * s,
                     17.0 * s,

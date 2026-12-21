@@ -79,6 +79,26 @@ impl NetworkPopoverState {
             .map(|h| h.action.clone())
     }
 
+    pub fn preferred_height_log(&self, settings: &UserSettings) -> f32 {
+        let mut h = 14.0 + 28.0; // pad + header
+        if settings.show_net_speed || settings.show_net_ping { h += 58.0; }
+        if settings.show_net_stutters || settings.show_net_ip { h += 54.0; }
+        h += 54.0; // Active Wi-Fi status banner
+        if settings.show_net_wifi_list {
+            let max_nets = if settings.show_net_bluetooth { 4 } else { 7 };
+            let count = self.snapshot.networks.len().min(max_nets);
+            h += 16.0 + count as f32 * 34.0 + 6.0;
+        }
+        if settings.show_net_bluetooth {
+            let bt_count = self.snapshot.bt_devices.len().min(3);
+            h += 17.0 + if bt_count > 0 { bt_count as f32 * 31.0 } else { 22.0 } + 6.0;
+        }
+        if settings.show_net_footer {
+            h += 34.0;
+        }
+        (h + 10.0).clamp(140.0, NET_H_LOGICAL)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn build_scene(
         &mut self,
@@ -100,8 +120,9 @@ impl NetworkPopoverState {
         self.hits.clear();
 
         let s = scale;
+        let total_h = self.preferred_height_log(settings);
         let w = NET_W_LOGICAL * s;
-        let h = NET_H_LOGICAL * s;
+        let h = total_h * s;
         let glass_mix = settings.popover_glass_mix();
         let pal = settings.palette();
         let card_a = 1.0 - glass_mix * 0.54;
@@ -592,7 +613,7 @@ impl NetworkPopoverState {
         }
 
         // Modular Bluetooth Devices Section
-        if settings.show_net_bluetooth && y + 40.0 < NET_H_LOGICAL - 46.0 {
+        if settings.show_net_bluetooth {
             scene.quads.push(UiQuad::glyph(
                 (pad + 1.0) * s,
                 (y - 1.0) * s,
@@ -615,12 +636,8 @@ impl NetworkPopoverState {
             ));
             y += 17.0;
 
-            let max_bt_y = NET_H_LOGICAL - 52.0;
             let mut bt_drawn = 0usize;
             for dev in self.snapshot.bt_devices.iter().take(3) {
-                if y + 28.0 > max_bt_y {
-                    break;
-                }
                 bt_drawn += 1;
                 scene.quads.push(UiQuad::squircle(
                     pad * s,
@@ -656,7 +673,7 @@ impl NetworkPopoverState {
                 );
                 y += 31.0;
             }
-            if bt_drawn == 0 && y + 20.0 <= max_bt_y {
+            if bt_drawn == 0 {
                 scene.texts.push(UiTextRun::single_line(
                     "No paired Bluetooth devices".to_owned(),
                     (pad + 6.0) * s,
@@ -666,58 +683,62 @@ impl NetworkPopoverState {
                     15.0 * s,
                     TEXT_SECONDARY,
                 ));
+                y += 22.0;
             }
+            y += 6.0;
         }
 
-        // Bottom 2-column Native Windows Network/BT Settings
-        let btn_y = NET_H_LOGICAL - 42.0;
-        let btn_gap = 8.0f32;
-        let btn_w = (inner_w - btn_gap) * 0.5;
-        let btn_h = 28.0f32;
-        for (i, (label, act)) in [
-            ("Wi-Fi Settings", NetworkAction::OpenWindowsWifi),
-            ("Bluetooth Settings", NetworkAction::OpenWindowsBluetooth),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let bx = pad + i as f32 * (btn_w + btn_gap);
-            let hit = NetHit {
-                x: bx,
-                y: btn_y,
-                w: btn_w,
-                h: btn_h,
-                action: act,
-            };
-            let hov = self.hovered && hit.contains(self.cursor_log[0], self.cursor_log[1]);
-            scene.quads.push(UiQuad::squircle(
-                bx * s,
-                btn_y * s,
-                btn_w * s,
-                btn_h * s,
-                6.0 * s,
-                if hov {
-                    srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], (card_a + 0.16).min(1.0))
-                } else {
-                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a)
-                },
-                bdr,
-                1.0 * s,
-                0.0,
-            ));
-            scene.texts.push(
-                UiTextRun::single_line(
-                    label.to_owned(),
+        // Optional Bottom 2-column Native Windows Network/BT Settings (toggleable in Settings!)
+        if settings.show_net_footer {
+            let btn_y = y + 2.0;
+            let btn_gap = 8.0f32;
+            let btn_w = (inner_w - btn_gap) * 0.5;
+            let btn_h = 28.0f32;
+            for (i, (label, act)) in [
+                ("Wi-Fi Settings", NetworkAction::OpenWindowsWifi),
+                ("Bluetooth Settings", NetworkAction::OpenWindowsBluetooth),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let bx = pad + i as f32 * (btn_w + btn_gap);
+                let hit = NetHit {
+                    x: bx,
+                    y: btn_y,
+                    w: btn_w,
+                    h: btn_h,
+                    action: act,
+                };
+                let hov = self.hovered && hit.contains(self.cursor_log[0], self.cursor_log[1]);
+                scene.quads.push(UiQuad::squircle(
                     bx * s,
-                    (btn_y + 6.5) * s,
+                    btn_y * s,
                     btn_w * s,
-                    11.5 * s,
-                    15.0 * s,
-                    TEXT_PRIMARY,
-                )
-                .centered(),
-            );
-            self.hits.push(hit);
+                    btn_h * s,
+                    6.0 * s,
+                    if hov {
+                        srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], (card_a + 0.16).min(1.0))
+                    } else {
+                        srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a)
+                    },
+                    bdr,
+                    1.0 * s,
+                    0.0,
+                ));
+                scene.texts.push(
+                    UiTextRun::single_line(
+                        label.to_owned(),
+                        bx * s,
+                        (btn_y + 6.5) * s,
+                        btn_w * s,
+                        11.5 * s,
+                        15.0 * s,
+                        TEXT_PRIMARY,
+                    )
+                    .centered(),
+                );
+                self.hits.push(hit);
+            }
         }
     }
 }

@@ -3212,6 +3212,10 @@ struct ZlyApp {
     focus_remaining_secs: u64,
     last_focus_tick: Instant,
     last_clip_poll: Instant,
+    color_picking_active: bool,
+    color_picker_drag_started: bool,
+    color_picker_was_down: bool,
+    color_picker_start_pos: [i32; 2],
     last_monitor_frame: Option<(u32, u32, Vec<u8>)>,
     last_window_rects: HashMap<isize, [i32; 4]>,
     last_genie_hwnd: (isize, Instant),
@@ -3456,6 +3460,23 @@ impl ZlyApp {
         }
     }
 
+    fn sync_popover_height(
+        core: &Option<SharedGpuCore>,
+        surf: &mut Option<WindowSurface>,
+        w_log: f32,
+        h_log: f32,
+    ) {
+        if let (Some(core), Some(w)) = (core, surf) {
+            let sf = w.window.scale_factor() as f32;
+            let want_w = (w_log * sf).round().max(120.0) as u32;
+            let want_h = (h_log * sf).round().max(80.0) as u32;
+            if w.size_phys[0] != want_w || w.size_phys[1] != want_h {
+                let _ = w.window.request_inner_size(PhysicalSize::new(want_w, want_h));
+                w.handle_resize(core, PhysicalSize::new(want_w, want_h));
+            }
+        }
+    }
+
     fn toggle_network_popover(&mut self) {
         let was_open = self.net_pop.as_ref().is_some_and(|w| w.visible);
         self.close_all_top_popovers();
@@ -3464,6 +3485,8 @@ impl ZlyApp {
             self.net_pop_state.ping = self.ping_monitor.latest();
             self.net_pop_state.net_down_kbps = self.topbar_state.health.net_down_kbps;
             self.net_pop_state.net_up_kbps = self.topbar_state.health.net_up_kbps;
+            let want_h = self.net_pop_state.preferred_height_log(&self.state.settings);
+            Self::sync_popover_height(&self.gpu_core, &mut self.net_pop, NET_W_LOGICAL, want_h);
             self.net_pop_scale.snap_to(0.95);
             self.net_pop_scale.set_target(1.0);
             self.net_pop_opacity.snap_to(0.0);
@@ -3508,6 +3531,8 @@ impl ZlyApp {
             self.health_pop_state.disk = sample_system_disk();
             self.topbar_state.health = m;
             self.topbar_state.gpu = gpu;
+            let want_h = self.health_pop_state.preferred_height_log(&self.state.settings);
+            Self::sync_popover_height(&self.gpu_core, &mut self.health_pop, HEALTH_W_LOGICAL, want_h);
             self.health_pop_scale.snap_to(0.95);
             self.health_pop_scale.set_target(1.0);
             self.health_pop_opacity.snap_to(0.0);
@@ -3530,6 +3555,8 @@ impl ZlyApp {
             self.fps_pop_state.health = self.topbar_state.health;
             self.fps_pop_state.gpu = self.topbar_state.gpu.clone();
             self.fps_pop_state.ping = self.ping_monitor.latest();
+            let want_h = self.fps_pop_state.preferred_height_log(&self.state.settings);
+            Self::sync_popover_height(&self.gpu_core, &mut self.fps_pop, FPS_W_LOGICAL, want_h);
             self.fps_pop_scale.snap_to(0.95);
             self.fps_pop_scale.set_target(1.0);
             self.fps_pop_opacity.snap_to(0.0);
@@ -3549,6 +3576,8 @@ impl ZlyApp {
         self.close_all_top_popovers();
         if !was_open {
             let _ = self.clipboard_history.poll();
+            let want_h = ClipboardPopoverState::preferred_height_log(self.clipboard_history.entries.len());
+            Self::sync_popover_height(&self.gpu_core, &mut self.clip_pop, CLIP_W_LOGICAL, want_h);
             self.clip_pop_scale.snap_to(0.95);
             self.clip_pop_scale.set_target(1.0);
             self.clip_pop_opacity.snap_to(0.0);
@@ -3563,8 +3592,35 @@ impl ZlyApp {
         self.sync_backdrop_exclude_rects();
     }
 
-    fn pick_screen_color_action(&mut self) {
-        if let Some(col) = pick_color_under_cursor() {
+    fn begin_color_picker(&mut self, from_mouse_press: bool) {
+        self.close_all_top_popovers();
+        let start = Win32Platform::cursor_screen_pos().unwrap_or((0, 0));
+        self.color_picking_active = true;
+        self.color_picker_drag_started = from_mouse_press;
+        self.color_picker_was_down = from_mouse_press;
+        self.color_picker_start_pos = [start.0, start.1];
+        self.topbar_state.color_picker_active = true;
+        self.topbar_dirty = true;
+        if let Some(tb) = &self.topbar
+            && tb.visible
+        {
+            tb.window.request_redraw();
+        }
+    }
+
+    fn finish_color_picker(&mut self, commit: bool) {
+        self.color_picking_active = false;
+        self.color_picker_drag_started = false;
+        self.color_picker_was_down = false;
+        self.topbar_state.color_picker_active = false;
+        self.topbar_state.live_picked_rgb = None;
+        self.topbar_dirty = true;
+        if let Some(tb) = &self.topbar
+            && tb.visible
+        {
+            tb.window.request_redraw();
+        }
+        if commit && let Some(col) = pick_color_under_cursor() {
             let _ = Win32Platform::copy_text_to_clipboard(&col.hex);
             let _ = self.clipboard_history.poll();
             self.push_zly_notification(CapturedNotification {
@@ -4171,9 +4227,9 @@ impl ZlyApp {
 
         let target_dock_x_norm = self.dock_target_x_norm_for(hwnd_raw, dock_item_idx, metrics);
 
-        // Grab crisp live snapshot of the window BEFORE minimizing it (with instant cached-frame fallback!)
+        // Grab razor-sharp 1:1 Retina snapshot BEFORE minimizing (zero initial blur!)
         let snap = zly_win32::LiveBackdropCapturer::new()
-            .and_then(|mut cap| cap.capture_region(wx, wy, ww as u32, wh as u32))
+            .and_then(|mut cap| cap.capture_region_sharp(wx, wy, ww as u32, wh as u32))
             .or_else(|| {
                 self.last_monitor_frame
                     .as_ref()
@@ -4288,7 +4344,20 @@ impl ZlyApp {
         rgba: &[u8],
         minimize_hwnd_after: Option<isize>,
     ) {
-        if let (Some(core), Some(go)) = (&mut self.gpu_core, &mut self.genie_overlay) {
+            if let (Some(core), Some(go)) = (&mut self.gpu_core, &mut self.genie_overlay) {
+            // Lock genie overlay strictly to `(mon_x, mon_y)` (`y = 0`) so Windows' Top Bar
+            // work-area shift NEVER offsets the window down by 32px!
+            if go.pos_phys != [metrics.mon_x, metrics.mon_y] {
+                go.window
+                    .set_outer_position(PhysicalPosition::new(metrics.mon_x, metrics.mon_y));
+                go.pos_phys = [metrics.mon_x, metrics.mon_y];
+            }
+            if go.size_phys != [metrics.mon_w, metrics.mon_h] {
+                let _ = go
+                    .window
+                    .request_inner_size(PhysicalSize::new(metrics.mon_w, metrics.mon_h));
+                go.handle_resize(core, PhysicalSize::new(metrics.mon_w, metrics.mon_h));
+            }
             let sf = go.window.scale_factor() as f32;
             core.renderer
                 .upload_genie_snapshot(&core.device, &core.queue, sw, sh, rgba);
@@ -4298,6 +4367,7 @@ impl ZlyApp {
                 ww as f32,
                 wh as f32,
             ];
+            self.last_dock_frame = Instant::now();
             self.active_genie = Some(ActiveExternalGenie {
                 win_rect_phys: win_rect,
                 target_dock_x_norm,
@@ -4344,6 +4414,8 @@ impl ZlyApp {
         let was_open = self.cc.as_ref().is_some_and(|w| w.visible);
         self.close_all_top_popovers();
         if !was_open {
+            let want_h = ControlCenterState::preferred_height_log(&self.state.settings);
+            Self::sync_popover_height(&self.gpu_core, &mut self.cc, CC_W_LOGICAL, want_h);
             self.cc_scale.snap_to(0.94);
             self.cc_scale.set_target(1.0);
             self.cc_opacity.snap_to(0.0);
@@ -4712,7 +4784,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 HotkeyActionId::ToggleScreenRecord => self.toggle_screen_recorder(),
                 HotkeyActionId::OpenRecordingsFolder => ScreenRecorder::open_recordings_folder(),
                 HotkeyActionId::ToggleClipboardHistory => self.toggle_clipboard_popover(),
-                HotkeyActionId::PickScreenColor => self.pick_screen_color_action(),
+                HotkeyActionId::PickScreenColor => self.begin_color_picker(false),
                 HotkeyActionId::ToggleFocusTimer => self.toggle_focus_timer(),
                 HotkeyActionId::ToggleKeepAwake => self.toggle_keep_awake(),
                 HotkeyActionId::ToggleDoNotDisturb => {
@@ -5725,6 +5797,37 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 });
             }
         }
+        // 0f4. Interactive Drag-to-Pick & Click-to-Pick Live Eyedropper Color Picker
+        if self.color_picking_active {
+            if let Some(col) = pick_color_under_cursor() {
+                let rgb = [col.r, col.g, col.b];
+                if self.topbar_state.live_picked_rgb != Some(rgb) {
+                    self.topbar_state.live_picked_rgb = Some(rgb);
+                    self.topbar_dirty = true;
+                }
+            }
+            let left_down = Win32Platform::is_left_mouse_down();
+            let pos = Win32Platform::cursor_screen_pos().unwrap_or((0, 0));
+            let moved_far = (pos.0 - self.color_picker_start_pos[0]).abs() > 14
+                || (pos.1 - self.color_picker_start_pos[1]).abs() > 14;
+            if self.color_picker_drag_started {
+                if !left_down {
+                    if moved_far {
+                        // Dragged away from Top Bar & released -> pick THAT exact pixel!
+                        self.finish_color_picker(true);
+                    } else {
+                        // Simple click on Top Bar icon -> stay armed so next click anywhere picks!
+                        self.color_picker_drag_started = false;
+                        self.color_picker_was_down = false;
+                    }
+                }
+            } else if left_down && !self.color_picker_was_down {
+                // Armed click-to-pick -> user clicked their target pixel!
+                self.finish_color_picker(true);
+            } else {
+                self.color_picker_was_down = left_down;
+            }
+        }
         // 0g. 144Hz Smooth Drag for Standalone Zly Settings Window
         if let Some((ox, oy)) = self.settings_win_state.dragging_window_offset {
             if !Win32Platform::is_left_mouse_down() {
@@ -6153,6 +6256,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             || desktop_menu_animating
             || notif_animating
             || genie_animating
+            || self.color_picking_active
             || uploaded_icons
             || is_dragging
         {
@@ -6329,9 +6433,27 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                     button: MouseButton::Right,
                     ..
                 } => {
-                    // Right-clicking Settings window header opens Power Menu!
                     let [lx, ly] = self.settings_win_state.cursor_log;
-                    if ly <= 44.0 {
+                    // Right-click while recording cancels cleanly (NEVER binds stray keys!)
+                    if self.settings_win_state.recording_hotkey.is_some() {
+                        self.settings_win_state.recording_hotkey = None;
+                        self.settings_win_state.recording_preview = None;
+                        self.chord_engine.set_recording(false);
+                        self.settings_win_dirty = true;
+                        return;
+                    }
+                    // Right-click directly on any shortcut badge clears it to Unassigned!
+                    if let Some(SettingsWinAction::StartRecordHotkey(action_id)) =
+                        self.settings_win_state.hit_test(lx, ly)
+                    {
+                        if let Some(b) = self.hotkeys.iter_mut().find(|b| b.action == action_id) {
+                            b.chord = KeyChord::new(Vec::new());
+                        }
+                        save_hotkeys(&self.hotkeys);
+                        self.chord_engine.update_bindings(self.hotkeys.clone());
+                        self.settings_win_state.hotkey_warning = None;
+                        self.settings_win_dirty = true;
+                    } else if ly <= 44.0 {
                         let ax = self
                             .settings_win
                             .as_ref()
@@ -6346,7 +6468,16 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                     ..
                 } => {
                     let [lx, ly] = self.settings_win_state.cursor_log;
-                    if let Some(act) = self.settings_win_state.hit_test(lx, ly) {
+                    let hit = self.settings_win_state.hit_test(lx, ly);
+                    if self.settings_win_state.recording_hotkey.is_some()
+                        && !matches!(hit, Some(SettingsWinAction::StartRecordHotkey(_)))
+                    {
+                        self.settings_win_state.recording_hotkey = None;
+                        self.settings_win_state.recording_preview = None;
+                        self.chord_engine.set_recording(false);
+                        self.settings_win_dirty = true;
+                    }
+                    if let Some(act) = hit {
                         match act {
                             SettingsWinAction::CloseWindow => {
                                 self.settings_win_state.recording_hotkey = None;
@@ -6510,6 +6641,30 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                             }
                             SettingsWinAction::ToggleMonDisk => {
                                 self.state.settings.show_mon_disk = !self.state.settings.show_mon_disk;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleHealthFooter => {
+                                self.state.settings.show_health_footer =
+                                    !self.state.settings.show_health_footer;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleFpsFooter => {
+                                self.state.settings.show_fps_footer =
+                                    !self.state.settings.show_fps_footer;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleNetFooter => {
+                                self.state.settings.show_net_footer =
+                                    !self.state.settings.show_net_footer;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleCcFooter => {
+                                self.state.settings.show_cc_footer =
+                                    !self.state.settings.show_cc_footer;
                                 save_settings(&self.state.settings);
                                 self.mark_all_dirty();
                             }
@@ -7655,6 +7810,16 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         // Route Fullscreen 12x24 Curved macOS Genie Minimize Overlay events
         if self.genie_overlay.as_ref().is_some_and(|w| w.window.id() == id) {
             match event {
+                WindowEvent::Moved(pos) => {
+                    let metrics = Win32Shell::primary_monitor_metrics();
+                    if (pos.x != metrics.mon_x || pos.y != metrics.mon_y)
+                        && let Some(go) = &mut self.genie_overlay
+                    {
+                        go.window
+                            .set_outer_position(PhysicalPosition::new(metrics.mon_x, metrics.mon_y));
+                        go.pos_phys = [metrics.mon_x, metrics.mon_y];
+                    }
+                }
                 WindowEvent::Resized(new_size) => {
                     if let (Some(core), Some(go)) = (&self.gpu_core, &mut self.genie_overlay) {
                         go.handle_resize(core, new_size);
@@ -8263,7 +8428,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                             TopBarAction::ToggleHealthPopover => self.toggle_health_popover(),
                             TopBarAction::ToggleFpsPopover => self.toggle_fps_popover(),
                             TopBarAction::ToggleClipboardPopover => self.toggle_clipboard_popover(),
-                            TopBarAction::PickScreenColor => self.pick_screen_color_action(),
+                            TopBarAction::PickScreenColor => self.begin_color_picker(true),
                             TopBarAction::ToggleFocusTimer => self.toggle_focus_timer(),
                             TopBarAction::ToggleSwitcher => self.toggle_switcher(),
                             TopBarAction::TakeScreenshot => self.take_screenshot_action(),
@@ -9823,8 +9988,6 @@ fn main() {
     // Offscreen visual audit: FPS & Frame-Time Telemetry Popover
     if let Some(out_png) = screenshot_fps {
         let scale = 2.0f32;
-        let w = (FPS_W_LOGICAL * scale) as u32;
-        let h = (FPS_H_LOGICAL * scale) as u32;
         let mut sampler = SystemHealthSampler::new();
         let nvml = NvmlSampler::try_new();
         let mut fp = FpsPopoverState::new();
@@ -9855,6 +10018,8 @@ fn main() {
             online: true,
             history_ms: vec![14, 15, 13, 14, 16, 14],
         };
+        let w = (FPS_W_LOGICAL * scale) as u32;
+        let h = (fp.preferred_height_log(&settings) * scale) as u32;
         render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
             if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
                 renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
@@ -9870,8 +10035,6 @@ fn main() {
     // Offscreen visual audit: Clipboard History Popover
     if let Some(out_png) = screenshot_clipboard {
         let scale = 2.0f32;
-        let w = (CLIP_W_LOGICAL * scale) as u32;
-        let h = (CLIP_H_LOGICAL * scale) as u32;
         let mut cp = ClipboardPopoverState::new();
         let entries = vec![
             zly_win32::ClipboardEntry {
@@ -9899,6 +10062,8 @@ fn main() {
                 time_label: "01:55".into(),
             },
         ];
+        let w = (CLIP_W_LOGICAL * scale) as u32;
+        let h = (ClipboardPopoverState::preferred_height_log(entries.len()) * scale) as u32;
         render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
             if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
                 renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
@@ -9914,8 +10079,6 @@ fn main() {
     // Offscreen visual audit: Dedicated Wi-Fi, Ping & Bluetooth Popover
     if let Some(out_png) = screenshot_network {
         let scale = 2.0f32;
-        let w = (NET_W_LOGICAL * scale) as u32;
-        let h = (NET_H_LOGICAL * scale) as u32;
         let mut np = NetworkPopoverState::new();
         np.refresh();
         np.net_down_kbps = 1840.0;
@@ -9931,6 +10094,8 @@ fn main() {
             online: true,
             history_ms: vec![14, 15, 13, 14],
         };
+        let w = (NET_W_LOGICAL * scale) as u32;
+        let h = (np.preferred_height_log(&settings) * scale) as u32;
         render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
             if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
                 renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
@@ -9974,14 +10139,14 @@ fn main() {
     // Offscreen visual audit: Pure Hardware System Monitor Popover (Real NVML GPU!)
     if let Some(out_png) = screenshot_health {
         let scale = 2.0f32;
-        let w = (HEALTH_W_LOGICAL * scale) as u32;
-        let h = (HEALTH_H_LOGICAL * scale) as u32;
         let mut sampler = SystemHealthSampler::new();
         let nvml = NvmlSampler::try_new();
         let mut hp = HealthPopoverState::new();
         hp.metrics = sampler.sample();
         hp.gpu = nvml.as_ref().map(|n| n.sample()).unwrap_or_default();
         hp.disk = sample_system_disk();
+        let w = (HEALTH_W_LOGICAL * scale) as u32;
+        let h = (hp.preferred_height_log(&settings) * scale) as u32;
         render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
             if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
                 renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
@@ -10492,6 +10657,10 @@ fn main() {
         focus_remaining_secs: init_focus_secs,
         last_focus_tick: Instant::now(),
         last_clip_poll: Instant::now(),
+        color_picking_active: false,
+        color_picker_drag_started: false,
+        color_picker_was_down: false,
+        color_picker_start_pos: [0, 0],
         last_monitor_frame: None,
         last_window_rects: HashMap::with_capacity(32),
         last_genie_hwnd: (0, Instant::now() - Duration::from_secs(5)),

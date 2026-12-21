@@ -256,8 +256,13 @@ impl Win32Platform {
                     .ok()?
             };
 
-            let result = hbitmap_to_rgba(hbmp);
+            let mut result = hbitmap_to_rgba(hbmp);
             let _ = DeleteObject(hbmp.into());
+            if !prefer_thumbnail
+                && let Some(ref mut bmp) = result
+            {
+                normalize_icon_visual_bounds(bmp);
+            }
             result
         }
     }
@@ -523,6 +528,91 @@ unsafe fn hbitmap_to_rgba(hbmp: HBITMAP) -> Option<NativeBitmap> {
     })
 }
 
+/// Auto-trims oversized transparent margins on Windows Shell / UWP / Win32 app icons (e.g. Snipping Tool,
+/// Notepad, Terminal) and centers the tight visual icon uniformly at 90% optical fill so EVERY pinned
+/// AND unpinned running app in the Dock shares the EXACT same visual size and horizontal baseline!
+fn normalize_icon_visual_bounds(bmp: &mut NativeBitmap) {
+    let w = bmp.width as usize;
+    let h = bmp.height as usize;
+    if w < 16 || h < 16 || bmp.rgba.len() < w * h * 4 {
+        return;
+    }
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    for y in 0..h {
+        let row = y * w * 4;
+        for x in 0..w {
+            if bmp.rgba[row + x * 4 + 3] > 20 {
+                if x < min_x { min_x = x; }
+                if x > max_x { max_x = x; }
+                if y < min_y { min_y = y; }
+                if y > max_y { max_y = y; }
+            }
+        }
+    }
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+    let bw = max_x - min_x + 1;
+    let bh = max_y - min_y + 1;
+    let content_span = bw.max(bh) as f32;
+    let canvas_span = w.max(h) as f32;
+    let fill_ratio = content_span / canvas_span;
+    let cx_off = (((min_x + max_x) as f32 * 0.5) - (w as f32 * 0.5)).abs() / canvas_span;
+    let cy_off = (((min_y + max_y) as f32 * 0.5) - (h as f32 * 0.5)).abs() / canvas_span;
+
+    // Only normalize if the icon is visibly undersized (<85% fill) or off-center (>4% drift)
+    if fill_ratio >= 0.85 && cx_off <= 0.04 && cy_off <= 0.04 {
+        return;
+    }
+
+    let out_sz = w.max(h);
+    let target_span = (out_sz as f32 * 0.90).max(8.0);
+    let scale = target_span / content_span.max(1.0);
+    let dst_w = (bw as f32 * scale).round().clamp(1.0, out_sz as f32);
+    let dst_h = (bh as f32 * scale).round().clamp(1.0, out_sz as f32);
+    let off_x = ((out_sz as f32 - dst_w) * 0.5).floor();
+    let off_y = ((out_sz as f32 - dst_h) * 0.5).floor();
+
+    let mut out = vec![0u8; out_sz * out_sz * 4];
+    for dy in 0..out_sz {
+        let ny = (dy as f32 - off_y) / dst_h;
+        if !(0.0..1.0).contains(&ny) {
+            continue;
+        }
+        let sy = min_y as f32 + ny * (bh as f32 - 1.0).max(0.0);
+        let y0 = (sy.floor() as usize).min(h - 1);
+        let y1 = (y0 + 1).min(h - 1);
+        let fy = sy - y0 as f32;
+        for dx in 0..out_sz {
+            let nx = (dx as f32 - off_x) / dst_w;
+            if !(0.0..1.0).contains(&nx) {
+                continue;
+            }
+            let sx = min_x as f32 + nx * (bw as f32 - 1.0).max(0.0);
+            let x0 = (sx.floor() as usize).min(w - 1);
+            let x1 = (x0 + 1).min(w - 1);
+            let fx = sx - x0 as f32;
+
+            let i00 = (y0 * w + x0) * 4;
+            let i10 = (y0 * w + x1) * 4;
+            let i01 = (y1 * w + x0) * 4;
+            let i11 = (y1 * w + x1) * 4;
+            let dst = (dy * out_sz + dx) * 4;
+            for c in 0..4 {
+                let top = bmp.rgba[i00 + c] as f32 * (1.0 - fx) + bmp.rgba[i10 + c] as f32 * fx;
+                let bot = bmp.rgba[i01 + c] as f32 * (1.0 - fx) + bmp.rgba[i11 + c] as f32 * fx;
+                out[dst + c] = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    bmp.width = out_sz as u32;
+    bmp.height = out_sz as u32;
+    bmp.rgba = out;
+}
+
 impl WindowBackend for Win32Platform {
     fn is_fullscreen_3d_active(&self) -> bool {
         unsafe {
@@ -776,13 +866,42 @@ impl LiveBackdropCapturer {
     }
 
     /// Captures the live desktop region `(x, y, w, h)` in physical screen pixels at 1/2 scale
-    /// into tightly packed RGBA8. Returns `(cap_w, cap_h, &[u8])`.
+    /// into tightly packed RGBA8. Returns `(cap_w, cap_h, Vec<u8>)`.
     pub fn capture_region(&mut self, x: i32, y: i32, w: u32, h: u32) -> Option<(u32, u32, Vec<u8>)> {
+        let dw = (w / 2).clamp(64, 960);
+        let dh = (h / 2).clamp(64, 540);
+        self.capture_region_sized(x, y, w, h, dw, dh)
+    }
+
+    /// Captures a 1:1 razor-sharp Retina window snapshot (up to `1920x1200`) specifically for
+    /// macOS Quartz Genie animations -> ZERO initial blur!
+    pub fn capture_region_sharp(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let scale = (1920.0 / w.max(1) as f32)
+            .min(1200.0 / h.max(1) as f32)
+            .min(1.0);
+        let dw = ((w as f32 * scale).round() as u32).clamp(64, 1920);
+        let dh = ((h as f32 * scale).round() as u32).clamp(64, 1200);
+        self.capture_region_sized(x, y, w, h, dw, dh)
+    }
+
+    fn capture_region_sized(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        dw: u32,
+        dh: u32,
+    ) -> Option<(u32, u32, Vec<u8>)> {
         if w < 16 || h < 16 {
             return None;
         }
-        let dw = (w / 2).clamp(64, 960);
-        let dh = (h / 2).clamp(64, 540);
         if !self.ensure_surface(dw, dh) {
             return None;
         }
@@ -792,9 +911,6 @@ impl LiveBackdropCapturer {
             if screen_dc.is_invalid() {
                 return None;
             }
-            // IMPORTANT: Use pure `SRCCOPY` WITHOUT `CAPTUREBLT`!
-            // Passing `CAPTUREBLT` forces Windows DWM to hide/software-blit the hardware mouse
-            // cursor on every capture frame, causing severe cursor flickering & blacking!
             let ok = StretchBlt(
                 self.mem_dc,
                 0,
@@ -816,7 +932,6 @@ impl LiveBackdropCapturer {
 
             let byte_len = (dw * dh * 4) as usize;
             let src = std::slice::from_raw_parts(self.bits_ptr, byte_len);
-            // Convert BGRA -> opaque RGBA tightly
             for (dst_px, src_px) in self.rgba_scratch[..byte_len]
                 .chunks_exact_mut(4)
                 .zip(src.chunks_exact(4))

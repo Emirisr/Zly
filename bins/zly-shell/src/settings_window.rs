@@ -184,6 +184,7 @@ pub enum SettingsSliderKind {
 pub enum SettingsWinAction {
     CloseWindow,
     NavBack,
+    #[allow(dead_code)]
     NavForward,
     SelectSection(SettingsSection),
     SelectShortcutCategory(ShortcutCategory),
@@ -214,6 +215,7 @@ pub enum SettingsWinAction {
     ToggleMonRam,
     ToggleMonTempsFan,
     ToggleMonDisk,
+    ToggleHealthFooter,
     CycleTelemetryPollRate,
     // FPS Telemetry Module
     ToggleTopBarFps,
@@ -224,6 +226,7 @@ pub enum SettingsWinAction {
     ToggleFpsLows,
     ToggleFpsStutters,
     ToggleFpsUsageStrip,
+    ToggleFpsFooter,
     ResetFpsStats,
     // Network & Ping Module
     ToggleTopBarWifi,
@@ -237,6 +240,8 @@ pub enum SettingsWinAction {
     ToggleNetIp,
     ToggleNetWifiList,
     ToggleNetBluetooth,
+    ToggleNetFooter,
+    ToggleCcFooter,
     // Media & Audio Module
     ToggleTopBarMedia,
     ToggleMediaPrevNext,
@@ -628,7 +633,7 @@ impl SettingsWindowState {
         );
         self.hits.push(ws_hit);
 
-        // 3. Content Header with `<` Back, `>` Forward Navigation Buttons + Breadcrumb!
+        // 3. Content Header with ONE Single Sleek Frameless Back Arrow (glows on hover!) + Breadcrumb!
         let cx = SIDEBAR_W + 22.0;
         let cw = SETTINGS_W_LOGICAL - SIDEBAR_W - 44.0;
         scene.quads.push(UiQuad::squircle(
@@ -644,62 +649,52 @@ impl SettingsWindowState {
         ));
 
         let can_back = !self.nav_back.is_empty();
-        let can_fwd = !self.nav_fwd.is_empty();
-        for (i, (label, enabled, action)) in [
-            ("<", can_back, SettingsWinAction::NavBack),
-            (">", can_fwd, SettingsWinAction::NavForward),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let bx = cx + i as f32 * 30.0;
+        let title_x = if can_back {
             let nr = SettingsHit {
-                x: bx,
-                y: 10.0,
-                w: 26.0,
-                h: 26.0,
-                action,
+                x: cx - 6.0,
+                y: 8.0,
+                w: 30.0,
+                h: 30.0,
+                action: SettingsWinAction::NavBack,
             };
-            let hov = enabled && self.hovered && nr.contains(self.cursor_log[0], self.cursor_log[1]);
-            scene.quads.push(UiQuad::squircle(
-                nr.x * s,
-                nr.y * s,
-                nr.w * s,
-                nr.h * s,
-                6.0 * s,
-                if hov {
-                    srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], 0.92)
-                } else {
-                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], if enabled { card_a } else { 0.32 })
-                },
-                bdr,
-                1.0 * s,
-                0.0,
-            ));
-            scene.texts.push(
-                UiTextRun::single_line(
-                    label.to_owned(),
+            let hov = self.hovered && nr.contains(self.cursor_log[0], self.cursor_log[1]);
+            // Completely frameless & integrated with header at rest; softly illuminates on hover!
+            if hov {
+                scene.quads.push(UiQuad::squircle(
                     nr.x * s,
-                    (nr.y + 4.5) * s,
+                    nr.y * s,
                     nr.w * s,
-                    13.0 * s,
-                    17.0 * s,
-                    if enabled { TEXT_PRIMARY } else { [0x52, 0x52, 0x5B, 0xFF] },
-                )
-                .bold()
-                .centered(),
-            );
-            if enabled {
-                self.hits.push(nr);
+                    nr.h * s,
+                    7.0 * s,
+                    srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], 0.85),
+                    srgb_rgba(0xFF, 0xFF, 0xFF, 0.14),
+                    1.0 * s,
+                    0.0,
+                ));
             }
-        }
+            scene.quads.push(UiQuad::glyph(
+                (nr.x + 8.0) * s,
+                (nr.y + 8.0) * s,
+                14.0 * s,
+                5, // Crisp left vector back arrow!
+                if hov {
+                    srgb_rgba(0xFF, 0xFF, 0xFF, 1.0)
+                } else {
+                    srgb_rgba(0xA1, 0xA1, 0xAA, 0.92)
+                },
+            ));
+            self.hits.push(nr);
+            cx + 32.0
+        } else {
+            cx
+        };
 
         scene.texts.push(
             UiTextRun::single_line(
                 self.section.breadcrumb(),
-                (cx + 68.0) * s,
+                title_x * s,
                 14.0 * s,
-                (cw - 76.0) * s,
+                (cw - (title_x - cx) - 12.0) * s,
                 14.8 * s,
                 20.0 * s,
                 TEXT_PRIMARY,
@@ -759,6 +754,14 @@ impl SettingsWindowState {
                     "Soft rounded tiles behind app icons",
                     settings.squircle_icons,
                     SettingsWinAction::ToggleSquircleIcons,
+                );
+                y += 56.0;
+                self.draw_toggle_card(
+                    scene, s, pal, card_a, bdr, cx, y, cw,
+                    "Show Control Center Footer Tiles",
+                    "Show or hide the bottom quick-layout tiles in Appearance & Shell popover",
+                    settings.show_cc_footer,
+                    SettingsWinAction::ToggleCcFooter,
                 );
             }
             SettingsSection::Dock => {
@@ -1012,14 +1015,15 @@ impl SettingsWindowState {
                     ("System RAM Card", "Used / Total GB memory bar", settings.show_mon_ram, SettingsWinAction::ToggleMonRam),
                     ("Temp, Fan & Power Trio", "°C · Fan RPM/Auto · Wattage", settings.show_mon_temps_fan, SettingsWinAction::ToggleMonTempsFan),
                     ("Disk Storage Card (C:)", "Used / Total & Free GB", settings.show_mon_disk, SettingsWinAction::ToggleMonDisk),
+                    ("Footer Action Buttons", "Task Manager & Customize buttons", settings.show_health_footer, SettingsWinAction::ToggleHealthFooter),
                 ];
                 for (i, (t, sub, on, act)) in pop_items.into_iter().enumerate() {
                     let tx = cx + (i % 2) as f32 * (half + col_gap);
                     let ty = y + (i / 2) as f32 * 52.0;
                     self.draw_toggle_card(scene, s, pal, card_a, bdr, tx, ty, half, t, sub, on, act);
                 }
-                y += 3.0 * 52.0 + 10.0;
-                self.draw_inline_shortcuts(scene, s, pal, card_a, bdr, hotkeys, &[HotkeyActionId::ToggleSystemMonitor, HotkeyActionId::OpenTaskManager], cx, y, half, col_gap);
+                // Put inline shortcut right next to Footer Action Buttons cleanly!
+                self.draw_inline_shortcuts(scene, s, pal, card_a, bdr, hotkeys, &[HotkeyActionId::ToggleSystemMonitor], cx + half + col_gap, y + 3.0 * 52.0 + 5.0, half, col_gap);
             }
             ModuleSubPage::FpsTelemetry => {
                 self.draw_section_lbl(scene, s, cx, y, "TOP BAR READOUTS (ALL OFF = SPEEDOMETER ICON ONLY)");
@@ -1044,15 +1048,15 @@ impl SettingsWindowState {
                     ("Live Frame-Time Sparkline", "48-sample real-time pacing graph", settings.show_fps_graph, SettingsWinAction::ToggleFpsGraph),
                     ("Stutters & Ping Spikes Card", "Frame hitches + network stutters", settings.show_fps_stutters, SettingsWinAction::ToggleFpsStutters),
                     ("Hardware & Net Strip", "CPU · GPU · RAM · Ping · ↑/↓ speed", settings.show_fps_usage_strip, SettingsWinAction::ToggleFpsUsageStrip),
+                    ("Footer Action Buttons", "Reset & Configure buttons at bottom", settings.show_fps_footer, SettingsWinAction::ToggleFpsFooter),
                 ];
                 for (i, (t, sub, on, act)) in pop_items.into_iter().enumerate() {
                     let tx = cx + (i % 2) as f32 * (half + col_gap);
                     let ty = y + (i / 2) as f32 * 54.0;
                     self.draw_toggle_card(scene, s, pal, card_a, bdr, tx, ty, half, t, sub, on, act);
                 }
-                y += 2.0 * 54.0 + 14.0;
-                self.draw_action_btn(scene, s, pal, card_a, bdr, cx, y, half, 34.0, "Reset 1% / 0.1% / Stutter Counters", SettingsWinAction::ResetFpsStats);
-                y += 46.0;
+                self.draw_action_btn(scene, s, pal, card_a, bdr, cx + half + col_gap, y + 2.0 * 54.0 + 7.0, half, 34.0, "Reset 1% / 0.1% / Stutter Counters", SettingsWinAction::ResetFpsStats);
+                y += 3.0 * 54.0 + 14.0;
                 self.draw_section_lbl(scene, s, cx, y, "MODULE SHORTCUTS");
                 y += 18.0;
                 self.draw_inline_shortcuts(scene, s, pal, card_a, bdr, hotkeys, &[HotkeyActionId::ToggleFpsPopover, HotkeyActionId::ResetFpsStats], cx, y, half, col_gap);
@@ -1082,17 +1086,15 @@ impl SettingsWindowState {
                     ("Local IPv4 Copy Card", "1-click LAN IP copy for devs", settings.show_net_ip, SettingsWinAction::ToggleNetIp),
                     ("Nearby Wi-Fi List", "Scannable connect/disconnect list", settings.show_net_wifi_list, SettingsWinAction::ToggleNetWifiList),
                     ("Bluetooth Devices", "Paired & connected BT gear", settings.show_net_bluetooth, SettingsWinAction::ToggleNetBluetooth),
+                    ("Footer Action Buttons", "Wi-Fi & Bluetooth Settings buttons", settings.show_net_footer, SettingsWinAction::ToggleNetFooter),
                 ];
                 for (i, (t, sub, on, act)) in pop_items.into_iter().enumerate() {
                     let tx = cx + (i % 2) as f32 * (half + col_gap);
                     let ty = y + (i / 2) as f32 * 52.0;
                     self.draw_toggle_card(scene, s, pal, card_a, bdr, tx, ty, half, t, sub, on, act);
                 }
-                y += 3.0 * 52.0 + 12.0;
-                let tgt = format!("Ping Target: {} (Click to Cycle)", PingMonitor::target_name(settings.ping_target_idx));
-                self.draw_action_btn(scene, s, pal, card_a, bdr, cx, y, cw, 34.0, &tgt, SettingsWinAction::CyclePingTarget);
-                y += 44.0;
-                self.draw_inline_shortcuts(scene, s, pal, card_a, bdr, hotkeys, &[HotkeyActionId::ToggleNetworkPopover, HotkeyActionId::CopyLocalIp], cx, y, half, col_gap);
+                let tgt = format!("Ping Target: {} (Click)", PingMonitor::target_name(settings.ping_target_idx));
+                self.draw_action_btn(scene, s, pal, card_a, bdr, cx + half + col_gap, y + 3.0 * 52.0 + 7.0, half, 34.0, &tgt, SettingsWinAction::CyclePingTarget);
             }
             ModuleSubPage::MediaAudio => {
                 self.draw_section_lbl(scene, s, cx, y, "MEDIA TRANSPORT & CONFIGURABLE SEEKING");

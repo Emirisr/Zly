@@ -361,6 +361,10 @@ pub struct UserSettings {
     pub show_mon_ram: bool,
     pub show_mon_temps_fan: bool,
     pub show_mon_disk: bool,
+    pub show_health_footer: bool,
+    pub show_fps_footer: bool,
+    pub show_net_footer: bool,
+    pub show_cc_footer: bool,
     /// Modular sub-UI toggles INSIDE Network & Ping popover:
     pub show_net_speed: bool,
     pub show_net_ping: bool,
@@ -467,6 +471,10 @@ impl Default for UserSettings {
             show_mon_ram: true,
             show_mon_temps_fan: true,
             show_mon_disk: true,
+            show_health_footer: true,
+            show_fps_footer: true,
+            show_net_footer: true,
+            show_cc_footer: true,
             show_net_speed: true,
             show_net_ping: true,
             show_net_stutters: true,
@@ -683,6 +691,10 @@ pub fn load_settings() -> UserSettings {
                 "show_mon_ram" => s.show_mon_ram = b,
                 "show_mon_temps_fan" => s.show_mon_temps_fan = b,
                 "show_mon_disk" => s.show_mon_disk = b,
+                "show_health_footer" => s.show_health_footer = b,
+                "show_fps_footer" => s.show_fps_footer = b,
+                "show_net_footer" => s.show_net_footer = b,
+                "show_cc_footer" => s.show_cc_footer = b,
                 "show_net_speed" => s.show_net_speed = b,
                 "show_net_ping" => s.show_net_ping = b,
                 "show_net_stutters" => s.show_net_stutters = b,
@@ -806,6 +818,13 @@ pub fn save_settings(s: &UserSettings) {
         b(s.show_mon_disk),
         b(s.show_net_stutters),
         b(s.show_net_ip),
+    ));
+    body.push_str(&format!(
+        "show_health_footer={}\nshow_fps_footer={}\nshow_net_footer={}\nshow_cc_footer={}\n",
+        b(s.show_health_footer),
+        b(s.show_fps_footer),
+        b(s.show_net_footer),
+        b(s.show_cc_footer),
     ));
     let _ = fs::write(dir.join("settings.txt"), body);
 }

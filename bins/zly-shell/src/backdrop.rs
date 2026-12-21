@@ -22,34 +22,55 @@ pub struct CapturedFrame {
     pub bottom_app_rgb: [u8; 3],
 }
 
-/// Samples a clean horizontal strip across the bottom chrome of the screen just above the Dock
-/// (`~82%..87%` down the monitor height) to match the active maximized app's exact tone!
+/// Samples the active maximized app's TRUE UI theme/chrome color strictly from its outer side
+/// gutters (`0.5%..4.5%` left sidebar + `95.5%..99.5%` right margin) and upper header strip
+/// (`4.5%..6.5%` right below Zly Top Bar) — completely IGNORING center scrolling content like
+/// YouTube video thumbnails! Also damps chroma by 68% so scrolling bright media NEVER turns
+/// the Dock rainbow-colored!
 fn sample_bottom_app_rgb(rgba: &[u8], cw: u32, ch: u32) -> [u8; 3] {
-    if cw < 16 || ch < 16 {
+    if cw < 32 || ch < 32 {
         return [0x14, 0x14, 0x18];
     }
-    let y0 = ((ch as f32 * 0.82).round() as u32).clamp(1, ch - 2);
-    let y1 = ((ch as f32 * 0.87).round() as u32).clamp(y0, ch - 1);
-    let x0 = (cw as f32 * 0.12).round() as u32;
-    let x1 = (cw as f32 * 0.88).round() as u32;
-    let step_x = ((x1 - x0) / 36).max(1);
-    let mut rs = Vec::with_capacity(128);
-    let mut gs = Vec::with_capacity(128);
-    let mut bs = Vec::with_capacity(128);
-    let mut y = y0;
-    while y <= y1 {
-        let mut x = x0;
-        while x < x1 {
-            let i = ((y * cw + x) * 4) as usize;
-            if i + 2 < rgba.len() {
-                rs.push(rgba[i]);
-                gs.push(rgba[i + 1]);
-                bs.push(rgba[i + 2]);
-            }
-            x += step_x;
+    let mut rs = Vec::with_capacity(256);
+    let mut gs = Vec::with_capacity(256);
+    let mut bs = Vec::with_capacity(256);
+
+    let mut push_px = |x: u32, y: u32| {
+        let i = ((y * cw + x) * 4) as usize;
+        if i + 2 < rgba.len() {
+            rs.push(rgba[i]);
+            gs.push(rgba[i + 1]);
+            bs.push(rgba[i + 2]);
         }
-        y += 1;
+    };
+
+    // 1. Left & right outer chrome margins (20%..84% vertically — skips center YouTube thumbnails!)
+    let y_start = ((ch as f32 * 0.20) as u32).clamp(1, ch - 2);
+    let y_end = ((ch as f32 * 0.84) as u32).clamp(y_start, ch - 1);
+    let y_step = ((y_end - y_start) / 28).max(1);
+    let lx0 = ((cw as f32 * 0.008) as u32).clamp(0, cw - 1);
+    let lx1 = ((cw as f32 * 0.036) as u32).clamp(lx0, cw - 1);
+    let rx0 = ((cw as f32 * 0.964) as u32).clamp(0, cw - 1);
+    let rx1 = ((cw as f32 * 0.992) as u32).clamp(rx0, cw - 1);
+
+    let mut y = y_start;
+    while y <= y_end {
+        push_px(lx0, y);
+        push_px((lx0 + lx1) / 2, y);
+        push_px(rx0, y);
+        push_px((rx0 + rx1) / 2, y);
+        y += y_step;
     }
+
+    // 2. Top app header / titlebar chrome (4.2%..6.2% down, right under Zly Top Bar)
+    let hy = ((ch as f32 * 0.052) as u32).clamp(1, ch - 2);
+    let x_step = (cw / 24).max(1);
+    let mut x = (cw / 10).max(1);
+    while x < cw - (cw / 10).max(1) {
+        push_px(x, hy);
+        x += x_step;
+    }
+
     if rs.is_empty() {
         return [0x14, 0x14, 0x18];
     }
@@ -57,7 +78,18 @@ fn sample_bottom_app_rgb(rgba: &[u8], cw: u32, ch: u32) -> [u8; 3] {
     gs.sort_unstable();
     bs.sort_unstable();
     let mid = rs.len() / 2;
-    [rs[mid], gs[mid], bs[mid]]
+    let r = rs[mid] as f32;
+    let g = gs[mid] as f32;
+    let b = bs[mid] as f32;
+    // Damp excess saturation by 68% so UI stays calm architectural neutral (e.g. YouTube #0F0F0F,
+    // Antigravity #181818, light mode soft matte slate) — NEVER garish neon rainbow!
+    let luma = r * 0.299 + g * 0.587 + b * 0.114;
+    let keep_sat = 0.32;
+    [
+        (luma + (r - luma) * keep_sat).round().clamp(0.0, 255.0) as u8,
+        (luma + (g - luma) * keep_sat).round().clamp(0.0, 255.0) as u8,
+        (luma + (b - luma) * keep_sat).round().clamp(0.0, 255.0) as u8,
+    ]
 }
 
 struct SharedState {

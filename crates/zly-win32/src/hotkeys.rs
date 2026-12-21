@@ -10,15 +10,16 @@
 //! - Emits real-time `RecordingPreview(KeyChord)` while recording and auto-locks cleanly the instant
 //!   you lift your fingers (no mouse click required!).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VIRTUAL_KEY, VK_CONTROL, VK_LEFT, VK_RIGHT, VK_W,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
+    VK_CONTROL, VK_LEFT, VK_RIGHT, VK_W,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, MSG, PostThreadMessageW,
@@ -328,7 +329,7 @@ pub enum ChordHookEvent {
 
 struct SharedChordState {
     bindings: Mutex<Vec<HotkeyBinding>>,
-    pressed: Mutex<BTreeSet<u16>>,
+    pressed: Mutex<BTreeMap<u16, Instant>>,
     recording: AtomicBool,
     record_peak: Mutex<BTreeSet<u16>>,
     last_fired: Mutex<Option<HotkeyActionId>>,
@@ -349,7 +350,7 @@ impl GlobalChordEngine {
     {
         let state = Arc::new(SharedChordState {
             bindings: Mutex::new(initial_bindings),
-            pressed: Mutex::new(BTreeSet::new()),
+            pressed: Mutex::new(BTreeMap::new()),
             recording: AtomicBool::new(false),
             record_peak: Mutex::new(BTreeSet::new()),
             last_fired: Mutex::new(None),
@@ -481,24 +482,24 @@ impl Drop for GlobalChordEngine {
     }
 }
 
-#[inline]
-fn is_vk_physically_down(vk: u16) -> bool {
-    unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
-}
-
 unsafe extern "system" fn chord_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0
         && let Some(st) = CHORD_STATE.get()
     {
         let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        // Ignore our own `SendInput` synthetic keys so they NEVER corrupt chord state!
+        // Ignore our own `SendInput` synthetic keys & any mouse/packet virtual keys!
         if (kb.flags.0 & LLKHF_INJECTED_FLAG) != 0 {
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
         let vk = kb.vkCode as u16;
+        if vk <= 0x07 || vk == 0xE7 || vk >= 0xFF {
+            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+        }
         let msg = wparam.0 as u32;
         let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
         let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+        let now = Instant::now();
+        let stale_limit = Duration::from_secs(6);
 
         if st.recording.load(Ordering::Acquire) {
             if is_down {
@@ -515,8 +516,8 @@ unsafe extern "system" fn chord_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     return LRESULT(1);
                 }
                 let preview = if let Ok(mut pr) = st.pressed.lock() {
-                    pr.retain(|&v| v == vk || is_vk_physically_down(v));
-                    pr.insert(vk);
+                    pr.retain(|_, t| now.duration_since(*t) < stale_limit);
+                    pr.insert(vk, now);
                     if let Ok(mut peak) = st.record_peak.lock() {
                         peak.insert(vk);
                         Some(KeyChord::new(peak.iter().copied().collect()))
@@ -529,16 +530,13 @@ unsafe extern "system" fn chord_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 if let Some(ch) = preview {
                     (st.callback)(ChordHookEvent::RecordingPreview(ch));
                 }
-                // Let modifier key-downs reach Windows so `GetAsyncKeyState` stays 100% accurate;
-                // swallow non-modifier keys so typing during recording doesn't beep or type into apps!
                 if !is_modifier_vk(vk) {
                     return LRESULT(1);
                 }
             } else if is_up {
                 let finish = if let Ok(mut pr) = st.pressed.lock() {
                     pr.remove(&vk);
-                    // Prune any key Windows already marked released (prevents AltGr/SysKeyUp hangs!)
-                    pr.retain(|&v| is_vk_physically_down(v));
+                    pr.retain(|_, t| now.duration_since(*t) < stale_limit);
                     pr.is_empty()
                 } else {
                     false
@@ -558,21 +556,19 @@ unsafe extern "system" fn chord_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
                         (st.callback)(ChordHookEvent::Recorded(KeyChord::new(recorded)));
                     }
                 }
-                // CRITICAL: NEVER swallow WM_KEYUP / WM_SYSKEYUP! Passing key-up to Windows
-                // prevents LCtrl/LAlt/LShift from EVER getting stuck down in the OS!
             }
         } else if is_down {
             let mut matched: Option<(HotkeyActionId, bool)> = None;
             if let Ok(mut pr) = st.pressed.lock() {
-                // Prune any stale keys no longer physically held -> 0.000% phantom key jams!
-                pr.retain(|&v| v == vk || is_vk_physically_down(v));
-                pr.insert(vk);
+                pr.retain(|_, t| now.duration_since(*t) < stale_limit);
+                pr.insert(vk, now);
+                let held_set: BTreeSet<u16> = pr.keys().copied().collect();
                 if let Ok(bindings) = st.bindings.lock() {
                     let mut best_len = 0usize;
                     for b in bindings.iter() {
                         if !b.chord.is_empty()
                             && b.chord.vks.len() > best_len
-                            && chord_matches_exact(&b.chord.vks, &pr)
+                            && chord_matches_exact(&b.chord.vks, &held_set)
                         {
                             best_len = b.chord.vks.len();
                             let all_mods = b.chord.vks.iter().all(|&v| is_modifier_vk(v));
@@ -591,8 +587,6 @@ unsafe extern "system" fn chord_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 }
                 if fire {
                     (st.callback)(ChordHookEvent::Triggered(act));
-                    // Swallow non-modifier trigger keys (e.g. Space/Z/Q) cleanly; let pure modifier
-                    // combos (like LCtrl+LAlt) pass to OS so modifier state never sticks!
                     if !all_mods && !is_modifier_vk(vk) {
                         return LRESULT(1);
                     }
@@ -601,7 +595,7 @@ unsafe extern "system" fn chord_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
         } else if is_up {
             if let Ok(mut pr) = st.pressed.lock() {
                 pr.remove(&vk);
-                pr.retain(|&v| is_vk_physically_down(v));
+                pr.retain(|_, t| now.duration_since(*t) < stale_limit);
             }
             if let Ok(mut lf) = st.last_fired.lock() {
                 *lf = None;

@@ -101,12 +101,13 @@ fn apply_external_genie(c: vec2<f32>, rect: vec4<f32>) -> vec3<f32> {
     let corridor_t = clamp((py - top0) / max(dock_y - top0, 1.0), 0.0, 1.0);
     let s_curve = quartz_curve(corridor_t);
 
-    // As the final 25% of the tail enters the Dock, taper the mouth width gently into the icon
-    let tail_taper = smoothstep(0.68, 1.0, g);
-    let dock_half = mix(22.0, 6.0, tail_taper) * globals.scale;
+    // Tight, silky late-stage taper: final 35% narrows smoothly down to a 2px thread entering the
+    // Dock icon so there is ZERO harsh wide-ribbon flash at the end!
+    let tail_taper = smoothstep(0.58, 1.0, g);
+    let dock_half = mix(17.0, 2.0, tail_taper) * globals.scale;
 
-    // Combine wall pinch with smooth late-stage funnel narrowing so top corners curve gracefully too
-    let pinch = clamp(s_curve * p_pinch + tail_taper * 0.22 * (1.0 - s_curve), 0.0, 1.0);
+    // Combine wall pinch with strong graceful funnel convergence as the trailing edge pours in
+    let pinch = clamp(s_curve * p_pinch + tail_taper * tail_taper * 0.62 * (1.0 - s_curve), 0.0, 1.0);
 
     let left_cur = mix(left0, dock_x - dock_half, pinch);
     let right_cur = mix(right0, dock_x + dock_half, pinch);

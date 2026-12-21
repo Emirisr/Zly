@@ -69,6 +69,21 @@ impl HealthPopoverState {
             .map(|h| h.action)
     }
 
+    /// Computes exact dynamic height strictly from enabled cards & footer -> ZERO dead empty gap!
+    pub fn preferred_height_log(&self, settings: &UserSettings) -> f32 {
+        let mut h: f32 = 14.0 + 28.0; // Top pad + header
+        if settings.show_mon_cpu { h += 56.0; }
+        if settings.show_mon_gpu { h += 56.0; }
+        if settings.show_mon_vram && self.gpu.available { h += 56.0; }
+        if settings.show_mon_ram { h += 56.0; }
+        if settings.show_mon_temps_fan { h += 62.0; }
+        if settings.show_mon_disk && self.disk.total_gb > 0.1 { h += 56.0; }
+        if settings.show_health_footer {
+            h += 4.0 + 28.0;
+        }
+        (h + 14.0).max(96.0)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn build_scene(
         &mut self,
@@ -90,8 +105,9 @@ impl HealthPopoverState {
         self.hits.clear();
 
         let s = scale;
+        let total_h = self.preferred_height_log(settings);
         let w = HEALTH_W_LOGICAL * s;
-        let h = HEALTH_H_LOGICAL * s;
+        let h = total_h * s;
         let glass_mix = settings.popover_glass_mix();
         let pal = settings.palette();
         let card_a = 1.0 - glass_mix * 0.54;
@@ -343,57 +359,60 @@ impl HealthPopoverState {
                 &format!("{}%", self.disk.used_percent),
                 self.disk.used_percent as f32 / 100.0,
             );
+            y += 56.0;
         }
 
-        // Bottom 2-column action footer: Task Manager + Customize Monitor
-        let btn_y = HEALTH_H_LOGICAL - 42.0;
-        let gap = 8.0f32;
-        let tw = (inner_w - gap) * 0.5;
-        let th = 28.0f32;
-        for (i, (label, act)) in [
-            ("Task Manager", HealthAction::OpenTaskManager),
-            ("Customize UI", HealthAction::OpenCustomize),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let bx = pad + i as f32 * (tw + gap);
-            let hit = HealthHit {
-                x: bx,
-                y: btn_y,
-                w: tw,
-                h: th,
-                action: act,
-            };
-            let hov = self.hovered && hit.contains(self.cursor_log[0], self.cursor_log[1]);
-            scene.quads.push(UiQuad::squircle(
-                bx * s,
-                btn_y * s,
-                tw * s,
-                th * s,
-                6.0 * s,
-                if hov {
-                    srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], (card_a + 0.16).min(1.0))
-                } else {
-                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a)
-                },
-                bdr,
-                1.0 * s,
-                0.0,
-            ));
-            scene.texts.push(
-                UiTextRun::single_line(
-                    label.to_owned(),
+        // Optional Bottom 2-column action footer (customizable in Settings -> ZERO dead gap!)
+        if settings.show_health_footer {
+            let btn_y = y + 4.0;
+            let gap = 8.0f32;
+            let tw = (inner_w - gap) * 0.5;
+            let th = 28.0f32;
+            for (i, (label, act)) in [
+                ("Task Manager", HealthAction::OpenTaskManager),
+                ("Customize UI", HealthAction::OpenCustomize),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let bx = pad + i as f32 * (tw + gap);
+                let hit = HealthHit {
+                    x: bx,
+                    y: btn_y,
+                    w: tw,
+                    h: th,
+                    action: act,
+                };
+                let hov = self.hovered && hit.contains(self.cursor_log[0], self.cursor_log[1]);
+                scene.quads.push(UiQuad::squircle(
                     bx * s,
-                    (btn_y + 6.5) * s,
+                    btn_y * s,
                     tw * s,
-                    11.5 * s,
-                    15.0 * s,
-                    TEXT_PRIMARY,
-                )
-                .centered(),
-            );
-            self.hits.push(hit);
+                    th * s,
+                    6.0 * s,
+                    if hov {
+                        srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], (card_a + 0.16).min(1.0))
+                    } else {
+                        srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a)
+                    },
+                    bdr,
+                    1.0 * s,
+                    0.0,
+                ));
+                scene.texts.push(
+                    UiTextRun::single_line(
+                        label.to_owned(),
+                        bx * s,
+                        (btn_y + 6.5) * s,
+                        tw * s,
+                        11.5 * s,
+                        15.0 * s,
+                        TEXT_PRIMARY,
+                    )
+                    .centered(),
+                );
+                self.hits.push(hit);
+            }
         }
     }
 }

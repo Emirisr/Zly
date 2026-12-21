@@ -85,6 +85,14 @@ impl ControlCenterState {
         ((lx - track[0]) / track[2]).clamp(0.0, 1.0)
     }
 
+    pub fn preferred_height_log(settings: &UserSettings) -> f32 {
+        if settings.show_cc_footer {
+            CC_H_LOGICAL
+        } else {
+            320.0
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn build_scene(
         &mut self,
@@ -106,8 +114,9 @@ impl ControlCenterState {
         self.hits.clear();
 
         let s = scale;
+        let total_h = Self::preferred_height_log(settings);
         let w = CC_W_LOGICAL * s;
-        let h = CC_H_LOGICAL * s;
+        let h = total_h * s;
         let glass_mix = settings.popover_glass_mix();
         let pal = settings.palette();
 
@@ -265,80 +274,82 @@ impl ControlCenterState {
         }
         y += 72.0;
 
-        // 5. 2x2 Shell Layout Tiles (strictly appearance/layout — zero feature duplication!)
-        let tile_gap = 8.0f32;
-        let tile_w = (card_w - tile_gap) * 0.5;
-        let tile_h = 34.0f32;
-        let tiles = [
-            (
-                settings.dock_style.label(),
-                settings.dock_style.is_full_width(),
-                ControlCenterAction::CycleDockStyle,
-            ),
-            (
-                "App Harmony",
-                settings.dock_app_harmony,
-                ControlCenterAction::ToggleAppHarmony,
-            ),
-            (
-                "Theme App Frames",
-                settings.style_external_windows,
-                ControlCenterAction::ToggleExternalBorders,
-            ),
-            ("Zly Settings", false, ControlCenterAction::OpenSettings),
-        ];
+        // 5. Optional 2x2 Shell Layout Tiles (toggleable in Settings!)
+        if settings.show_cc_footer {
+            let tile_gap = 8.0f32;
+            let tile_w = (card_w - tile_gap) * 0.5;
+            let tile_h = 34.0f32;
+            let tiles = [
+                (
+                    settings.dock_style.label(),
+                    settings.dock_style.is_full_width(),
+                    ControlCenterAction::CycleDockStyle,
+                ),
+                (
+                    "App Harmony",
+                    settings.dock_app_harmony,
+                    ControlCenterAction::ToggleAppHarmony,
+                ),
+                (
+                    "Theme App Frames",
+                    settings.style_external_windows,
+                    ControlCenterAction::ToggleExternalBorders,
+                ),
+                ("Zly Settings", false, ControlCenterAction::OpenSettings),
+            ];
 
-        for (i, (label, on, action)) in tiles.into_iter().enumerate() {
-            let col = (i % 2) as f32;
-            let row = (i / 2) as f32;
-            let tx = pad + col * (tile_w + tile_gap);
-            let ty = y + row * (tile_h + tile_gap);
-            let hit = CcHit {
-                x: tx,
-                y: ty,
-                w: tile_w,
-                h: tile_h,
-                action,
-            };
-            let hov = self.hovered && hit.contains(self.cursor_log[0], self.cursor_log[1]);
-            let fill = if hov {
-                srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], (card_a + 0.16).min(1.0))
-            } else if on {
-                srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], (card_a + 0.10).min(1.0))
-            } else {
-                srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a)
-            };
-            let bdr = if on {
-                srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.72)
-            } else if hov {
-                srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], 1.0)
-            } else {
-                card_bdr
-            };
-            scene.quads.push(UiQuad::squircle(
-                tx * s,
-                ty * s,
-                tile_w * s,
-                tile_h * s,
-                6.0 * s,
-                fill,
-                bdr,
-                1.0 * s,
-                0.0,
-            ));
-            scene.texts.push(
-                UiTextRun::single_line(
-                    label.to_owned(),
+            for (i, (label, on, action)) in tiles.into_iter().enumerate() {
+                let col = (i % 2) as f32;
+                let row = (i / 2) as f32;
+                let tx = pad + col * (tile_w + tile_gap);
+                let ty = y + row * (tile_h + tile_gap);
+                let hit = CcHit {
+                    x: tx,
+                    y: ty,
+                    w: tile_w,
+                    h: tile_h,
+                    action,
+                };
+                let hov = self.hovered && hit.contains(self.cursor_log[0], self.cursor_log[1]);
+                let fill = if hov {
+                    srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], (card_a + 0.16).min(1.0))
+                } else if on {
+                    srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], (card_a + 0.10).min(1.0))
+                } else {
+                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a)
+                };
+                let bdr = if on {
+                    srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.72)
+                } else if hov {
+                    srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], 1.0)
+                } else {
+                    card_bdr
+                };
+                scene.quads.push(UiQuad::squircle(
                     tx * s,
-                    (ty + 9.0) * s,
+                    ty * s,
                     tile_w * s,
-                    11.8 * s,
-                    16.0 * s,
-                    if on || hov { TEXT_PRIMARY } else { TEXT_SECONDARY },
-                )
-                .centered(),
-            );
-            self.hits.push(hit);
+                    tile_h * s,
+                    6.0 * s,
+                    fill,
+                    bdr,
+                    1.0 * s,
+                    0.0,
+                ));
+                scene.texts.push(
+                    UiTextRun::single_line(
+                        label.to_owned(),
+                        tx * s,
+                        (ty + 9.0) * s,
+                        tile_w * s,
+                        11.8 * s,
+                        16.0 * s,
+                        if on || hov { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                    )
+                    .centered(),
+                );
+                self.hits.push(hit);
+            }
         }
     }
 
