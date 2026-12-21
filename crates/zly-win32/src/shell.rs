@@ -13,12 +13,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_CLOAKED, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_NONE,
-    DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmGetWindowAttribute,
-    DwmSetWindowAttribute,
+    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_NONE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+    DwmExtendFrameIntoClientArea, DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::Graphics::Gdi::{
@@ -41,23 +41,25 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
-    VK_OEM_3, VK_Q, VK_SPACE,
+    GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey,
+    UnregisterHotKey, VK_OEM_3, VK_Q, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{
     ABE_TOP, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABM_SETSTATE,
-    ABS_AUTOHIDE, APPBARDATA, QUNS_RUNNING_D3D_FULL_SCREEN, SHAppBarMessage,
-    SHQueryUserNotificationState,
+    ABS_AUTOHIDE, APPBARDATA, QUNS_RUNNING_D3D_FULL_SCREEN, SHAppBarMessage, SHCNE_ASSOCCHANGED,
+    SHCNF_IDLIST, SHChangeNotify, SHQueryUserNotificationState,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW,
-    GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindowVisible, MSG, PostMessageW,
-    PostThreadMessageW, SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
-    SW_SHOW, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, WM_CLOSE, WM_HOTKEY, WM_QUIT, WS_CAPTION, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
+    CallNextHookEx, EnumWindows, FindWindowW, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
+    GetClassNameW, GetForegroundWindow, GetMessageW, GetParent, GetWindowLongW, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, HHOOK, HWND_TOPMOST, IsIconic, IsWindowVisible,
+    IsZoomed, MSG, MSLLHOOKSTRUCT, PostMessageW, PostThreadMessageW, SPI_SETWORKAREA,
+    SPIF_SENDCHANGE, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
+    SetWindowLongW, SetWindowPos, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
+    UnhookWindowsHookEx, WH_MOUSE_LL, WM_CLOSE, WM_HOTKEY, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_THICKFRAME, WindowFromPoint,
 };
 use windows::core::{BOOL, PWSTR, w};
 
@@ -111,6 +113,91 @@ impl Drop for GlobalHotkeyHandle {
             }
         }
     }
+}
+
+/// RAII handle for the Ring-3 low-level Desktop Right-Click hook (`WH_MOUSE_LL`).
+/// Intercepts right-click ONLY on the Windows Desktop (`SHELLDLL_DefView`/`SysListView32`/`Progman`/`WorkerW`)
+/// when enabled and `Shift` is NOT held — ZERO DLL injection, holding `Shift` always opens native Windows menu!
+pub struct DesktopRightClickHook {
+    thread_id: Arc<AtomicU32>,
+    shutdown: Arc<AtomicBool>,
+    enabled: Arc<AtomicBool>,
+}
+
+impl DesktopRightClickHook {
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
+    }
+}
+
+impl Drop for DesktopRightClickHook {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        let tid = self.thread_id.load(Ordering::Acquire);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+type RClickCallback = Box<dyn Fn(i32, i32) + Send + Sync + 'static>;
+static RCLICK_STATE: std::sync::OnceLock<(Arc<AtomicBool>, std::sync::Mutex<Option<RClickCallback>>)> =
+    std::sync::OnceLock::new();
+static RCLICK_SUPPRESS_UP: AtomicBool = AtomicBool::new(false);
+
+fn is_point_on_desktop(pt: POINT) -> bool {
+    let hwnd = unsafe { WindowFromPoint(pt) };
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let cls = window_class_name(hwnd);
+    if matches!(cls.as_str(), "Progman" | "WorkerW" | "SHELLDLL_DefView") {
+        return true;
+    }
+    if cls == "SysListView32" {
+        if let Ok(parent) = unsafe { GetParent(hwnd) }
+            && !parent.is_invalid()
+            && window_class_name(parent) == "SHELLDLL_DefView"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+unsafe extern "system" fn desktop_rclick_ll_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0
+        && let Some((enabled, cb_mutex)) = RCLICK_STATE.get()
+        && enabled.load(Ordering::Acquire)
+    {
+        let msg = wparam.0 as u32;
+        if msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP {
+            let shift_down = unsafe { (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+            if !shift_down {
+                let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+                if msg == WM_RBUTTONDOWN && is_point_on_desktop(info.pt) {
+                    RCLICK_SUPPRESS_UP.store(true, Ordering::Release);
+                    if let Ok(guard) = cb_mutex.lock()
+                        && let Some(ref cb) = *guard
+                    {
+                        cb(info.pt.x, info.pt.y);
+                    }
+                    return LRESULT(1);
+                } else if msg == WM_RBUTTONUP && RCLICK_SUPPRESS_UP.swap(false, Ordering::AcqRel) {
+                    return LRESULT(1);
+                }
+            } else if msg == WM_RBUTTONUP {
+                RCLICK_SUPPRESS_UP.store(false, Ordering::Release);
+            }
+        }
+    }
+    unsafe { CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam) }
 }
 
 pub struct Win32Shell;
@@ -925,6 +1012,245 @@ impl Win32Shell {
             }
         }
         true
+    }
+
+    /// Spawns a Ring-3 `WH_MOUSE_LL` hook that intercepts right-click ONLY on the Windows Desktop
+    /// to open Zly's Liquid Glass Desktop Context Menu (hold `Shift + Right Click` for Windows menu).
+    pub fn spawn_desktop_rclick_hook<F>(initial_enabled: bool, on_rclick: F) -> DesktopRightClickHook
+    where
+        F: Fn(i32, i32) + Send + Sync + 'static,
+    {
+        let (enabled, cb_mutex) = RCLICK_STATE.get_or_init(|| {
+            (
+                Arc::new(AtomicBool::new(initial_enabled)),
+                std::sync::Mutex::new(None),
+            )
+        });
+        enabled.store(initial_enabled, Ordering::Release);
+        if let Ok(mut guard) = cb_mutex.lock() {
+            *guard = Some(Box::new(on_rclick));
+        }
+
+        let thread_id = Arc::new(AtomicU32::new(0));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let tid_bg = Arc::clone(&thread_id);
+        let shut_bg = Arc::clone(&shutdown);
+
+        let _ = std::thread::Builder::new()
+            .name("zly-desktop-rclick".into())
+            .spawn(move || {
+                let tid = unsafe { GetCurrentThreadId() };
+                tid_bg.store(tid, Ordering::Release);
+
+                let Ok(hook) = (unsafe {
+                    SetWindowsHookExW(WH_MOUSE_LL, Some(desktop_rclick_ll_proc), None, 0)
+                }) else {
+                    return;
+                };
+
+                let mut msg = MSG::default();
+                while !shut_bg.load(Ordering::Acquire) {
+                    let res = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+                    if res.0 <= 0 {
+                        break;
+                    }
+                }
+                let _ = unsafe { UnhookWindowsHookEx(hook) };
+            });
+
+        DesktopRightClickHook {
+            thread_id,
+            shutdown,
+            enabled: Arc::clone(enabled),
+        }
+    }
+
+    /// Scrubs any stale `DWMWA_BORDER_COLOR` / `DWMWA_CAPTION_COLOR` from ALL Windows shell
+    /// popups, XAML context menus, and notification toast host HWNDs (`Windows.UI.Core.CoreWindow`,
+    /// `ShellExperienceHost.exe`, `Xaml_WindowedPopupClass`, etc.) so zero stray black boxes remain!
+    pub fn scrub_all_shell_popup_dwm_borders() {
+        unsafe extern "system" fn scrub_proc(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+            let class = window_class_name(hwnd);
+            let is_shell_popup = matches!(
+                class.as_str(),
+                "Windows.UI.Core.CoreWindow"
+                    | "Xaml_WindowedPopupClass"
+                    | "Windows.UI.Input.InputSite.WindowClass"
+                    | "TopLevelWindowForOverflowXamlIsland"
+                    | "PopupHost"
+                    | "#32768"
+                    | "NotifyIconOverflowWindow"
+            ) || class.contains("Xaml")
+                || class.contains("Popup");
+
+            let is_shell_exe = query_window_exe_path(hwnd).is_some_and(|exe| {
+                let l = exe.to_ascii_lowercase();
+                l.ends_with("\\shellexperiencehost.exe")
+                    || l.ends_with("\\startmenuexperiencehost.exe")
+                    || l.ends_with("\\searchhost.exe")
+                    || l.ends_with("\\textinputhost.exe")
+                    || l.ends_with("\\screenclippinghost.exe")
+                    || l.ends_with("\\snippingtool.exe")
+            });
+
+            if is_shell_popup || is_shell_exe {
+                let default_color: u32 = 0xFFFF_FFFF; // DWMWA_COLOR_DEFAULT
+                unsafe {
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_BORDER_COLOR,
+                        &default_color as *const _ as *const _,
+                        std::mem::size_of_val(&default_color) as u32,
+                    );
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_CAPTION_COLOR,
+                        &default_color as *const _ as *const _,
+                        std::mem::size_of_val(&default_color) as u32,
+                    );
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_TEXT_COLOR,
+                        &default_color as *const _ as *const _,
+                        std::mem::size_of_val(&default_color) as u32,
+                    );
+                }
+            }
+            BOOL(1)
+        }
+        unsafe {
+            let _ = EnumWindows(Some(scrub_proc), LPARAM(0));
+        }
+    }
+
+    /// Returns true if `hwnd_raw` is a normal visible non-fullscreen user app window eligible
+    /// for Zly's floating macOS Traffic-Light window controls (`● ● ●`).
+    pub fn is_chrome_eligible_window(hwnd_raw: isize, exclude_hwnds: &[isize]) -> bool {
+        if hwnd_raw == 0 || exclude_hwnds.contains(&hwnd_raw) {
+            return false;
+        }
+        let hwnd = HWND(hwnd_raw as *mut _);
+        if !Self::is_styleable_app_window(hwnd) {
+            return false;
+        }
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                return false;
+            }
+        }
+        let Some([_, _, w, h]) = Self::window_extended_frame_bounds(hwnd_raw) else {
+            return false;
+        };
+        w >= 320 && h >= 160
+    }
+
+    /// Returns the exact visible outer bounds `[x, y, w, h]` of `hwnd_raw` in physical pixels
+    /// (`DWMWA_EXTENDED_FRAME_BOUNDS` strips Windows 11's invisible 7px resize shadow margins!).
+    pub fn window_extended_frame_bounds(hwnd_raw: isize) -> Option<[i32; 4]> {
+        if hwnd_raw == 0 {
+            return None;
+        }
+        let hwnd = HWND(hwnd_raw as *mut _);
+        let mut r = RECT::default();
+        let ok = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut r as *mut _ as *mut _,
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_ok()
+                || GetWindowRect(hwnd, &mut r).is_ok()
+        };
+        if !ok {
+            return None;
+        }
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        Some([r.left, r.top, w, h])
+    }
+
+    /// Toggles maximize/restore on an external application window (Green macOS traffic light).
+    pub fn toggle_maximize_window(hwnd_raw: isize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_raw as *mut _);
+        unsafe {
+            if IsZoomed(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+
+    /// Minimizes an external application window immediately (paired with Zly's live Genie animation).
+    pub fn minimize_window_instant(hwnd_raw: isize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        unsafe {
+            let _ = ShowWindow(HWND(hwnd_raw as *mut _), SW_MINIMIZE);
+        }
+    }
+
+    /// Restores and focuses an external application window.
+    pub fn restore_and_focus_window(hwnd_raw: isize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_raw as *mut _);
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+
+    /// Returns true if `hwnd_raw` is currently the active focused window (so clicking its Dock
+    /// icon should trigger Genie Minimize rather than Focus).
+    pub fn is_window_active_for_toggle(hwnd_raw: isize, last_external_fg: isize) -> bool {
+        if hwnd_raw == 0 {
+            return false;
+        }
+        let hwnd = HWND(hwnd_raw as *mut _);
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                return false;
+            }
+            let fg = GetForegroundWindow();
+            let fg_raw = fg.0 as isize;
+            let fg_root = if !fg.is_invalid() {
+                GetAncestor(fg, GA_ROOTOWNER).0 as isize
+            } else {
+                0
+            };
+            let mut target_pid = 0u32;
+            let mut fg_pid = 0u32;
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut target_pid));
+            if !fg.is_invalid() {
+                let _ = GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+            }
+            fg_raw == hwnd_raw
+                || fg_root == hwnd_raw
+                || (target_pid != 0 && fg_pid == target_pid)
+                || (last_external_fg != 0 && last_external_fg == hwnd_raw)
+        }
+    }
+
+    /// Triggers a clean Windows Explorer desktop refresh (`SHChangeNotify`).
+    pub fn refresh_desktop() {
+        unsafe {
+            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+        }
     }
 
     /// Returns the raw foreground HWND (fast 20ns check for instant border styling on focus change).

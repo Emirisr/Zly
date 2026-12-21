@@ -54,12 +54,28 @@ fn lin_to_srgb(c: vec3<f32>) -> vec3<f32> {
 fn apply_macos_window_transform(pos: vec2<f32>) -> vec2<f32> {
     let vp = globals.viewport;
     let center = vp * 0.5;
-    // 100% identical to `shader.wgsl` -> icons and window frame glide in perfect unison!
+    var p = center + (pos - center) * globals.win_anim.x;
+
+    // 100% identical to `shader.wgsl` 12x24 curved Apple macOS Genie funnel!
     let g = clamp(globals.win_anim.z, 0.0, 1.0);
-    let ease = g * g * (3.0 - 2.0 * g);
-    let scale = globals.win_anim.x * mix(1.0, 0.74, ease);
-    var p = center + (pos - center) * scale;
-    p.y += ease * vp.y * 0.24;
+    if (g > 0.001) {
+        let dock_x_norm = select(0.5, clamp(globals.win_anim.w, 0.06, 0.94), globals.win_anim.w > 0.001);
+        let dock_x = vp.x * dock_x_norm;
+        let dock_y = vp.y - 16.0 * globals.scale;
+
+        let ny = clamp(p.y / max(vp.y, 1.0), 0.0, 1.0);
+        let stage1 = smoothstep(0.0, 0.54, g);
+        let stage2 = smoothstep(0.22, 1.0, g);
+
+        let waist = ny * ny * (3.0 - 2.0 * ny);
+        let funnel_w = mix(1.0, 0.07, stage1 * waist) * mix(1.0, 0.09, stage2 * stage2);
+        let axis_x = mix(center.x, dock_x, clamp(stage1 * waist * 0.85 + stage2 * 0.25, 0.0, 1.0));
+        p.x = axis_x + (p.x - center.x) * funnel_w;
+
+        let top_y = mix(0.0, dock_y, stage2 * stage2);
+        let bot_y = mix(vp.y, dock_y, smoothstep(0.0, 0.72, g));
+        p.y = mix(top_y, bot_y, ny);
+    }
     return p;
 }
 
@@ -73,7 +89,17 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: SpriteInstance) -> VertexOutpu
         vec2<f32>(1.0, 1.0),
         vec2<f32>(0.0, 1.0),
     );
-    let c = corners[vid];
+    let genie_active = globals.win_anim.z > 0.001;
+    var c: vec2<f32>;
+    if (genie_active) {
+        let cell = vid / 6u;
+        let ci = vid % 6u;
+        let gx = cell % 12u;
+        let gy = cell / 12u;
+        c = (vec2<f32>(f32(gx), f32(gy)) + corners[ci]) / vec2<f32>(12.0, 24.0);
+    } else {
+        c = corners[vid % 6u];
+    }
     let raw_pos = inst.rect.xy + c * inst.rect.zw;
     let half_size = inst.rect.zw * 0.5;
     let local_pos = raw_pos - (inst.rect.xy + half_size);

@@ -17,10 +17,10 @@
 ### 3D Curved Liquid Glass Dock & Raised-Cosine Magnification
 ![Zly 3D Liquid Glass Dock](docs/assets/dock-liquid-glass.png)
 
-### Liquid Glass Spotlight, Quick Look & Settings
-| Spotlight & Live Quick Look | Real-Time Shell & Glass Settings |
-| :---: | :---: |
-| ![Zly Spotlight Liquid Glass](docs/assets/spotlight-liquid-glass.png) | ![Zly Settings Liquid Glass](docs/assets/settings-liquid-glass.png) |
+### Liquid Glass Spotlight, Quick Look, Settings & Desktop Menu
+| Spotlight & Live Quick Look | Real-Time Shell & Glass Settings | Liquid Glass Desktop Menu |
+| :---: | :---: | :---: |
+| ![Zly Spotlight Liquid Glass](docs/assets/spotlight-liquid-glass.png) | ![Zly Settings Liquid Glass](docs/assets/settings-liquid-glass.png) | ![Zly Desktop Context Menu](docs/assets/context-menu-liquid-glass.png) |
 
 ---
 
@@ -54,7 +54,8 @@ Traditional Windows desktop customization stacks combine 5–6 separate WebView,
 - **Retina Vector Chrome:** Crisp 1px `fwidth`-antialiased analytical SDF vector icons (Zly mark, Search, Window Switcher, Wi-Fi, Core Audio Speaker/Mute, live Battery gauge, Control Center toggles, and Safe Quit) paired with pixel-snapped `Inter SemiBold` / `Inter Medium` typography.
 - **Live Control Center:** Real-time Core Audio master volume slider + mute toggle, continuous Global & Dock Liquid Glass sliders, Dock Scale slider, unified theme swatches, and shell toggles.
 - **Window Switcher (`Alt + \``):** Centered 3D glass pill with large `256×256` app icons, keyboard navigation, and hover-to-close buttons.
-- **Zero-Injection App Window Styling:** Optional instant DWM rounded corners, dark title bar, and themed hairline borders on external Windows 11 apps.
+- **Liquid Glass Desktop Context Menu (`bins/zly-shell/src/context_menu.rs`):** Replaces the Desktop right-click menu via a pure Ring-3 `WH_MOUSE_LL` Desktop-only hook (`Shift + Right-Click` always passes through to the native Windows menu).
+- **Floating macOS Traffic-Light Window Controls & 12×24 Genie Minimize (`bins/zly-shell/src/window_chrome.rs`):** Zero-injection overlay tracking the active Windows 11 app via `DWMWA_EXTENDED_FRAME_BOUNDS` with authentic circular Red/Yellow/Green controls and a 12×24 GPU-subdivided curved macOS Genie minimize funnel into the Dock.
 
 ### Hardware-Limit Spotlight Search, File Browser & Quick Look (`zly-index` + `zly-core`)
 - **Structure-of-Arrays (SoA) Index:** Packs **1,000,000 files into ~37 MB RAM** (`~38.8 bytes/entry`) using contiguous UTF-8 `StringArena` and zero per-entry heap allocations.
@@ -98,6 +99,7 @@ Zly/
 | :--- | :--- |
 | `Alt + Space` *(fallback `Ctrl + Space`)* | Toggle Spotlight & File Browser |
 | `Alt + \`` | Toggle Liquid Glass Window Switcher |
+| `Right-Click Desktop` / `Shift + Right-Click` | Open Zly Liquid Glass Desktop Menu / Native Windows Menu |
 | `Ctrl + Alt + Q` | Emergency Safe Quit (instantly restores native Windows taskbar & work area) |
 | `Enter` / `Ctrl + Enter` | Open selected item / Reveal in Explorer |
 | `→` / `Tab` · `←` / `Backspace` | Browse into folder / Navigate back or up |

@@ -12,7 +12,10 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 pub mod shell;
-pub use shell::{GlobalHotkeyHandle, MonitorMetrics, RunningAppInfo, SystemStatus, Win32Shell};
+pub use shell::{
+    DesktopRightClickHook, GlobalHotkeyHandle, MonitorMetrics, RunningAppInfo, SystemStatus,
+    Win32Shell,
+};
 
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::DirectComposition::{

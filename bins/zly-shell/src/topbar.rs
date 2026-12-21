@@ -121,17 +121,17 @@ impl TopBarState {
             scene.quads.push(UiQuad::backdrop_preview(w, h));
         }
 
-        // Full-width Top Bar surface (strictly matches chosen ThemePalette + continuous Liquid %)
+        // Full-width Top Bar surface (100% solid at 0% Matte; calm zero-glare glass above 0%)
         scene.quads.push(UiQuad::squircle(
             0.0,
             0.0,
             w,
             h,
             0.0,
-            srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 0.96),
+            srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 1.0),
             [0.0; 4],
             0.0,
-            if glass_mix > 0.005 { 0.85 } else { 0.0 },
+            if glass_mix > 0.005 { 1.0 } else { 0.0 },
         ));
         // Crisp 1px bottom hairline divider (delicate translucent glass edge when liquid > 0)
         scene.quads.push(UiQuad::squircle(

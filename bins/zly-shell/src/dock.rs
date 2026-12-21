@@ -21,8 +21,10 @@ const PILL_BOTTOM_MARGIN: f32 = 16.0; // Room for soft 3D floating ambient drop 
 const TOOLTIP_H: f32 = 24.0;
 const TOOLTIP_GAP: f32 = 12.0;
 
-pub const DOCK_MENU_W_LOGICAL: f32 = 168.0;
-pub const DOCK_MENU_H_LOGICAL: f32 = 98.0;
+pub const DOCK_MENU_W_LOGICAL: f32 = 216.0;
+pub const DOCK_MENU_H_LOGICAL: f32 = 148.0;
+const DOCK_MENU_PAD_X: f32 = 22.0; // Room for soft 3D floating drop shadow!
+const DOCK_MENU_PAD_BOT: f32 = 20.0;
 
 const TEXT_PRIMARY: [u8; 4] = [0xF4, 0xF4, 0xF5, 0xFF];
 const TEXT_DANGER: [u8; 4] = [0xF0, 0x71, 0x78, 0xFF];
@@ -206,56 +208,62 @@ impl DockMenuState {
             ));
         }
 
-        let mh = entries.len() as f32 * 28.0 + 10.0;
-        let my = (DOCK_MENU_H_LOGICAL - mh).max(0.0);
+        let mh = entries.len() as f32 * 30.0 + 12.0;
+        let mw = DOCK_MENU_W_LOGICAL - DOCK_MENU_PAD_X * 2.0;
+        let mx = DOCK_MENU_PAD_X;
+        let my = (DOCK_MENU_H_LOGICAL - DOCK_MENU_PAD_BOT - mh).max(8.0);
 
-        scene.quads.push(UiQuad::squircle(
-            0.0,
+        scene.quads.push(UiQuad::glass_capsule(
+            mx * s,
             my * s,
-            DOCK_MENU_W_LOGICAL * s,
+            mw * s,
             mh * s,
-            11.0 * s,
+            13.0 * s,
             srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
             srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
             1.0 * s,
-            if mix > 0.005 { 0.90 } else { 0.0 },
+            if mix > 0.005 { 1.0 } else { 0.0 },
         ));
 
-        let mut ry = my + 5.0;
+        let mut ry = my + 6.0;
         for (label, color, action) in entries {
             let row = DockMenuRow {
-                x: 5.0,
+                x: mx + 6.0,
                 y: ry,
-                w: DOCK_MENU_W_LOGICAL - 10.0,
-                h: 26.0,
+                w: mw - 12.0,
+                h: 28.0,
                 action,
             };
             let hov = self.hovered && row.contains(self.cursor_log[0], self.cursor_log[1]);
             if hov {
-                let ha = if mix > 0.05 { 0.55 } else { 1.0 };
+                let ha = if mix > 0.05 { 0.48 } else { 1.0 };
                 scene.quads.push(UiQuad::squircle(
                     row.x * s,
                     row.y * s,
                     row.w * s,
                     row.h * s,
-                    6.0 * s,
+                    7.0 * s,
                     srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], ha),
-                    srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], ha),
+                    if mix > 0.05 {
+                        srgb_rgba(0xFF, 0xFF, 0xFF, 0.16)
+                    } else {
+                        srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], 1.0)
+                    },
                     1.0 * s,
                     0.0,
                 ));
             }
             scene.texts.push(UiTextRun::single_line(
                 label.to_owned(),
-                (row.x + 10.0) * s,
-                (row.y + 5.0) * s,
-                (row.w - 16.0) * s,
+                (row.x + 11.0) * s,
+                (row.y + 6.0) * s,
+                (row.w - 18.0) * s,
                 12.5 * s,
                 16.0 * s,
                 color,
             ));
             self.rows.push(row);
-            ry += 28.0;
+            ry += 30.0;
         }
     }
 }
@@ -646,15 +654,15 @@ impl DockState {
         // Authentic organic macOS curved 3D glass capsule radius!
         let pill_radius = (pill_h * 0.36).clamp(20.0, 28.0);
 
-        // 1. Authentic 3D Sculpted Floating macOS Liquid Glass Capsule (with soft 3D shadow & curved rim!)
+        // 1. Authentic 3D Sculpted Floating macOS Liquid Glass Capsule (100% solid at 0% Matte!)
         scene.quads.push(UiQuad::glass_capsule(
             pill_x * s,
             pill_y * s,
             pill_w * s,
             pill_h * s,
             pill_radius * s,
-            srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 0.96),
-            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 0.90),
+            srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
+            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
             1.0 * s,
             if dock_mix > 0.005 { 1.0 } else { 0.0 },
         ));

@@ -23,7 +23,8 @@ const ATLAS_SIZE: u32 = ICON_CELL * ATLAS_GRID;
 const PREVIEW_TEX_SIZE: u32 = 256;
 const MAX_INSTANCES: usize = 1024;
 const MAX_SPRITES: usize = 256;
-const NUM_WINDOW_SLOTS: usize = 6;
+const NUM_WINDOW_SLOTS: usize = 9; // Spotlight, TopBar, Dock, DockMenu, CC, Switcher, DesktopMenu, WinChrome, GenieOverlay
+const GENIE_VERTS: u32 = 12 * 24 * 6; // 12x24 subdivided curved macOS Genie funnel mesh!
 
 // Embedded official Inter v4.1 geometric sans (SIL OFL) — Linear / Vercel / macOS SF Pro lineage.
 const INTER_REGULAR_TTF: &[u8] = include_bytes!("../assets/Inter-Regular.ttf");
@@ -251,6 +252,8 @@ pub struct UiScene {
     pub quads: Vec<UiQuad>,
     pub icon_sprites: Vec<UiSprite>,
     pub preview_sprite: Option<UiSprite>,
+    /// Dedicated live snapshot texture for real 12x24 curved macOS Genie minimize on ANY Windows app!
+    pub genie_sprite: Option<UiSprite>,
     pub texts: Vec<UiTextRun>,
     pub caret: Option<UiCaret>,
 }
@@ -305,6 +308,7 @@ struct WindowRenderSlot {
     instance_buf: wgpu::Buffer,
     sprite_instance_buf: wgpu::Buffer,
     preview_instance_buf: wgpu::Buffer,
+    genie_instance_buf: wgpu::Buffer,
     viewport: Viewport,
     text_renderer: TextRenderer,
 }
@@ -334,6 +338,8 @@ pub struct GlassRenderer {
     preview_tex: wgpu::Texture,
     preview_bg: wgpu::BindGroup,
     preview_aspect: f32,
+
+    genie_tex: Option<(u32, u32, wgpu::Texture, wgpu::BindGroup)>,
 
     font_system: FontSystem,
     swash_cache: SwashCache,
@@ -708,6 +714,12 @@ impl GlassRenderer {
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
+            let genie_instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("zly_genie_instance_slot"),
+                size: std::mem::size_of::<UiSprite>() as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
             let viewport = Viewport::new(device, &cache);
             let text_renderer =
                 TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
@@ -717,6 +729,7 @@ impl GlassRenderer {
                 instance_buf,
                 sprite_instance_buf,
                 preview_instance_buf,
+                genie_instance_buf,
                 viewport,
                 text_renderer,
             });
@@ -745,6 +758,7 @@ impl GlassRenderer {
             preview_tex,
             preview_bg,
             preview_aspect: 1.0,
+            genie_tex: None,
             font_system,
             swash_cache,
             atlas,
@@ -1019,6 +1033,77 @@ impl GlassRenderer {
         self.preview_aspect
     }
 
+    /// Uploads a live captured window snapshot for smooth 12x24 curved macOS Genie minimize!
+    pub fn upload_genie_snapshot(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) {
+        if width < 8 || height < 8 || rgba.len() < (width * height * 4) as usize {
+            return;
+        }
+        let need_new = self
+            .genie_tex
+            .as_ref()
+            .is_none_or(|(w, h, _, _)| *w != width || *h != height);
+        if need_new {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("zly_genie_snapshot_tex"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("zly_genie_snapshot_bg"),
+                layout: &self.tex_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            });
+            self.genie_tex = Some((width, height, tex, bg));
+        }
+        if let Some((_, _, ref tex, _)) = self.genie_tex {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &rgba[..(width * height * 4) as usize],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 4),
+                    rows_per_image: Some(height),
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+
     /// Renders `scene` into `target_view` using slot 0 (convenience wrapper).
     pub fn render(
         &mut self,
@@ -1159,6 +1244,10 @@ impl GlassRenderer {
             queue.write_buffer(&slot.preview_instance_buf, 0, bytemuck::bytes_of(&prev));
         }
 
+        if let Some(genie_sp) = scene.genie_sprite {
+            queue.write_buffer(&slot.genie_instance_buf, 0, bytemuck::bytes_of(&genie_sp));
+        }
+
         // Fade text smoothly during macOS Genie minimize / open / close animations
         let text_alpha_scale = (win_anim[1] * (1.0 - win_anim[2] * 1.4)).clamp(0.0, 1.0);
         let text_areas: Vec<TextArea<'_>> = if text_alpha_scale > 0.02 {
@@ -1231,6 +1320,9 @@ impl GlassRenderer {
                 multiview_mask: None,
             });
 
+            // Use 12x24 subdivided mesh when macOS Genie funnel is active -> 100% smooth curved silk!
+            let quad_verts = if win_anim[2] > 0.001 { GENIE_VERTS } else { 6 };
+
             if instance_count > 0 {
                 let active_backdrop = self
                     .kawase_pyramid
@@ -1241,7 +1333,7 @@ impl GlassRenderer {
                 pass.set_bind_group(0, &slot.globals_bind_group, &[]);
                 pass.set_bind_group(1, active_backdrop, &[]);
                 pass.set_vertex_buffer(0, slot.instance_buf.slice(..));
-                pass.draw(0..6, 0..instance_count as u32);
+                pass.draw(0..quad_verts, 0..instance_count as u32);
             }
 
             if sprite_count > 0 {
@@ -1249,7 +1341,7 @@ impl GlassRenderer {
                 pass.set_bind_group(0, &slot.globals_bind_group, &[]);
                 pass.set_bind_group(1, &self.icon_atlas_bg, &[]);
                 pass.set_vertex_buffer(0, slot.sprite_instance_buf.slice(..));
-                pass.draw(0..6, 0..sprite_count as u32);
+                pass.draw(0..quad_verts, 0..sprite_count as u32);
             }
 
             if scene.preview_sprite.is_some() {
@@ -1257,7 +1349,17 @@ impl GlassRenderer {
                 pass.set_bind_group(0, &slot.globals_bind_group, &[]);
                 pass.set_bind_group(1, &self.preview_bg, &[]);
                 pass.set_vertex_buffer(0, slot.preview_instance_buf.slice(..));
-                pass.draw(0..6, 0..1);
+                pass.draw(0..quad_verts, 0..1);
+            }
+
+            if scene.genie_sprite.is_some()
+                && let Some((_, _, _, ref genie_bg)) = self.genie_tex
+            {
+                pass.set_pipeline(&self.sprite_pipeline);
+                pass.set_bind_group(0, &slot.globals_bind_group, &[]);
+                pass.set_bind_group(1, genie_bg, &[]);
+                pass.set_vertex_buffer(0, slot.genie_instance_buf.slice(..));
+                pass.draw(0..quad_verts, 0..1);
             }
 
             let _ = slot

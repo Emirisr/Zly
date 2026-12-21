@@ -204,6 +204,12 @@ pub struct UserSettings {
     pub show_dock: bool,
     pub hide_native_taskbar: bool,
     pub style_external_windows: bool,
+    /// Replaces Windows Desktop right-click with Zly's Liquid Glass Context Menu (Shift+RClick for Windows).
+    pub enable_desktop_context_menu: bool,
+    /// Floats macOS Traffic-Light (`● ● ●`) window controls on the active app's title bar.
+    pub enable_macos_window_chrome: bool,
+    /// Plays real 12x24 curved macOS Genie minimize funnel into the Dock when minimizing windows.
+    pub enable_genie_animation: bool,
 }
 
 impl Default for UserSettings {
@@ -228,6 +234,9 @@ impl Default for UserSettings {
             show_dock: true,
             hide_native_taskbar: true,
             style_external_windows: false,
+            enable_desktop_context_menu: true,
+            enable_macos_window_chrome: true,
+            enable_genie_animation: true,
         }
     }
 }
@@ -332,6 +341,9 @@ pub fn load_settings() -> UserSettings {
                 "show_dock" => s.show_dock = b,
                 "hide_native_taskbar" if version >= 2 => s.hide_native_taskbar = b,
                 "style_external_windows" if version >= 5 => s.style_external_windows = b,
+                "enable_desktop_context_menu" => s.enable_desktop_context_menu = b,
+                "enable_macos_window_chrome" => s.enable_macos_window_chrome = b,
+                "enable_genie_animation" => s.enable_genie_animation = b,
                 _ => {}
             }
         }
@@ -343,7 +355,7 @@ pub fn save_settings(s: &UserSettings) {
     let dir = config_dir();
     let _ = fs::create_dir_all(&dir);
     let body = format!(
-        "settings_version=5\nsquircle_icons={}\nglass_mode={}\nliquid_percent={}\ndock_liquid_percent={}\nsurface_theme={}\ndock_theme={}\ndock_icon_size={}\ndock_mag_enabled={}\ndock_magnification={}\ndock_mag_spread={}\ndock_mag_lift={}\ntopbar_glass_percent={}\nshow_topbar_battery={}\nshow_topbar_date={}\nshow_hidden={}\nshow_topbar={}\nshow_dock={}\nhide_native_taskbar={}\nstyle_external_windows={}\n",
+        "settings_version=6\nsquircle_icons={}\nglass_mode={}\nliquid_percent={}\ndock_liquid_percent={}\nsurface_theme={}\ndock_theme={}\ndock_icon_size={}\ndock_mag_enabled={}\ndock_magnification={}\ndock_mag_spread={}\ndock_mag_lift={}\ntopbar_glass_percent={}\nshow_topbar_battery={}\nshow_topbar_date={}\nshow_hidden={}\nshow_topbar={}\nshow_dock={}\nhide_native_taskbar={}\nstyle_external_windows={}\nenable_desktop_context_menu={}\nenable_macos_window_chrome={}\nenable_genie_animation={}\n",
         if s.squircle_icons { 1 } else { 0 },
         s.glass_mode.as_u8(),
         s.liquid_percent,
@@ -363,6 +375,9 @@ pub fn save_settings(s: &UserSettings) {
         if s.show_dock { 1 } else { 0 },
         if s.hide_native_taskbar { 1 } else { 0 },
         if s.style_external_windows { 1 } else { 0 },
+        if s.enable_desktop_context_menu { 1 } else { 0 },
+        if s.enable_macos_window_chrome { 1 } else { 0 },
+        if s.enable_genie_animation { 1 } else { 0 },
     );
     let _ = fs::write(dir.join("settings.txt"), body);
 }

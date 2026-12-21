@@ -11,6 +11,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod backdrop;
+mod context_menu;
 mod control_center;
 mod dock;
 mod icons;
@@ -18,6 +19,7 @@ mod preview;
 mod storage;
 mod switcher;
 mod topbar;
+mod window_chrome;
 
 use std::collections::HashSet;
 use std::fs;
@@ -46,10 +48,14 @@ use zly_index::{
 };
 use zly_pal::FsIndexBackend;
 use zly_win32::{
-    GlobalHotkeyHandle, MonitorMetrics, SafeRecoveryGuard, Win32Platform, Win32Shell,
+    DesktopRightClickHook, GlobalHotkeyHandle, MonitorMetrics, SafeRecoveryGuard, Win32Platform,
+    Win32Shell,
 };
 
 use crate::backdrop::LiveBackdropWorker;
+use crate::context_menu::{
+    CTX_MENU_H_LOGICAL, CTX_MENU_W_LOGICAL, DesktopContextMenuState, DesktopMenuAction,
+};
 use crate::control_center::{
     CC_H_LOGICAL, CC_W_LOGICAL, CcDragSlider, ControlCenterAction, ControlCenterState,
 };
@@ -67,6 +73,9 @@ use crate::switcher::{
     SWITCHER_H_LOGICAL, SWITCHER_W_LOGICAL, SwitcherAction, SwitcherState,
 };
 use crate::topbar::{TOPBAR_H_LOGICAL, TopBarAction, TopBarState};
+use crate::window_chrome::{
+    CHROME_H_LOGICAL, CHROME_W_LOGICAL, ChromeAction, WindowChromeState,
+};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -208,6 +217,9 @@ enum HitAction {
     ToggleStartupSetting,
     ToggleTopBarDateSetting,
     ToggleTopBarBatterySetting,
+    ToggleDesktopMenuSetting,
+    ToggleWindowChromeSetting,
+    ToggleGenieAnimSetting,
     ResetPlacesSetting,
 }
 
@@ -1007,6 +1019,9 @@ impl AppState {
             HitAction::ToggleStartupSetting => 26,
             HitAction::ToggleTopBarDateSetting => 27,
             HitAction::ToggleTopBarBatterySetting => 28,
+            HitAction::ToggleDesktopMenuSetting => 37,
+            HitAction::ToggleWindowChromeSetting => 38,
+            HitAction::ToggleGenieAnimSetting => 39,
         }
     }
 
@@ -1123,7 +1138,7 @@ impl AppState {
         let header_h = HEADER_H * s;
         let footer_h = FOOTER_H * s;
 
-        // 1. Main Frame: Unified True 3D Liquid Glass / Matte Window
+        // 1. Main Frame: Unified True 3D Liquid Glass / 100% Solid Matte Window
         let panel_radius = if offscreen_backdrop { 14.0 * s } else { 12.0 * s };
         scene.quads.push(UiQuad::squircle(
             ox,
@@ -1131,7 +1146,7 @@ impl AppState {
             w,
             h,
             panel_radius,
-            srgb_rgba(surf[0], surf[1], surf[2], 0.96),
+            srgb_rgba(surf[0], surf[1], surf[2], 1.0),
             srgb_rgba(border[0], border[1], border[2], 1.0),
             1.0 * s,
             if glass { 1.0 } else { 0.0 },
@@ -2672,6 +2687,27 @@ impl AppState {
 
                 let sys_rows = [
                     (
+                        "Liquid Glass Desktop Menu",
+                        "Custom right-click menu (Shift for Win)",
+                        self.settings.enable_desktop_context_menu,
+                        HitAction::ToggleDesktopMenuSetting,
+                        37u32,
+                    ),
+                    (
+                        "macOS Traffic-Light Controls",
+                        "Floating Red/Yellow/Green on active app",
+                        self.settings.enable_macos_window_chrome,
+                        HitAction::ToggleWindowChromeSetting,
+                        38u32,
+                    ),
+                    (
+                        "macOS Genie Minimize Funnel",
+                        "Curved 12x24 pull into Dock on minimize",
+                        self.settings.enable_genie_animation,
+                        HitAction::ToggleGenieAnimSetting,
+                        39u32,
+                    ),
+                    (
                         "macOS Top Menu Bar",
                         "32px Retina vector bar + active app",
                         self.settings.show_topbar,
@@ -2700,14 +2736,14 @@ impl AppState {
                         26u32,
                     ),
                 ];
-                cur_y_log = draw_toggles(self, scene, cur_y_log, &sys_rows) + 10.0;
+                cur_y_log = draw_toggles(self, scene, cur_y_log, &sys_rows) + 6.0;
 
                 // Clean Keyboard Shortcuts Reference Card
                 scene.quads.push(UiQuad::squircle(
                     ox + base_x_log * s,
                     oy + cur_y_log * s,
                     card_w_log * s,
-                    82.0 * s,
+                    58.0 * s,
                     8.0 * s,
                     srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a),
                     card_bdr,
@@ -2715,30 +2751,21 @@ impl AppState {
                     0.0,
                 ));
                 scene.texts.push(UiTextRun::single_line(
-                    "GLOBAL SHORTCUTS & SAFETY".to_owned(),
+                    "Alt + Space  Spotlight      Alt + `  Switcher      Ctrl + Alt + Q  Safe Quit      Shift + RClick  Windows Menu".to_owned(),
                     ox + (base_x_log + 12.0) * s,
-                    oy + (cur_y_log + 10.0) * s,
+                    oy + (cur_y_log + 12.0) * s,
                     (card_w_log - 24.0) * s,
-                    10.5 * s,
-                    14.0 * s,
-                    TEXT_SECONDARY,
-                ));
-                scene.texts.push(UiTextRun::single_line(
-                    "Alt + Space  Toggle Spotlight      Alt + `  Window Switcher      Ctrl + Alt + Q  Instant Safe Quit".to_owned(),
-                    ox + (base_x_log + 12.0) * s,
-                    oy + (cur_y_log + 32.0) * s,
-                    (card_w_log - 24.0) * s,
-                    12.0 * s,
-                    16.0 * s,
+                    11.5 * s,
+                    15.0 * s,
                     TEXT_PRIMARY,
                 ));
                 scene.texts.push(UiTextRun::single_line(
-                    "Click any open app in the Dock again to minimize it. Empty areas above Dock stay 100% click & drag-through.".to_owned(),
+                    "Click any open app in the Dock again (or the Yellow traffic light) to play macOS Genie minimize into Dock.".to_owned(),
                     ox + (base_x_log + 12.0) * s,
-                    oy + (cur_y_log + 54.0) * s,
+                    oy + (cur_y_log + 34.0) * s,
                     (card_w_log - 24.0) * s,
-                    11.2 * s,
-                    15.0 * s,
+                    11.0 * s,
+                    14.0 * s,
                     TEXT_SECONDARY,
                 ));
             }
@@ -2824,7 +2851,15 @@ fn format_thousands(n: usize) -> String {
 enum ZlyUserEvent {
     ToggleSpotlightHotkey,
     ToggleSwitcherHotkey,
+    DesktopRightClick(i32, i32),
     EmergencyQuit,
+}
+
+/// Active live 12x24 curved macOS Genie minimize animation playing for an external app window.
+struct ActiveExternalGenie {
+    win_rect_phys: [f32; 4], // [x, y, w, h] relative to primary monitor origin
+    target_dock_x_norm: f32,
+    progress: f32,           // 0.0 -> 1.0 over ~360ms
 }
 
 /// Shared DX12 GPU core + ONE single `GlassRenderer` (1× FontSystem, 1× Dual Kawase pyramid,
@@ -3008,6 +3043,7 @@ struct ZlyApp {
     state: AppState,
     guard: SafeRecoveryGuard,
     _hotkey: GlobalHotkeyHandle,
+    desktop_rclick_hook: DesktopRightClickHook,
     gpu_core: Option<SharedGpuCore>,
     spotlight: Option<WindowSurface>,
     topbar: Option<WindowSurface>,
@@ -3027,6 +3063,16 @@ struct ZlyApp {
     switcher: Option<WindowSurface>,
     switcher_state: SwitcherState,
     switcher_dirty: bool,
+    desktop_menu: Option<WindowSurface>,
+    desktop_menu_state: DesktopContextMenuState,
+    desktop_menu_scale: Spring,
+    desktop_menu_opacity: Spring,
+    desktop_menu_dirty: bool,
+    win_chrome: Option<WindowSurface>,
+    win_chrome_state: WindowChromeState,
+    win_chrome_dirty: bool,
+    genie_overlay: Option<WindowSurface>,
+    active_genie: Option<ActiveExternalGenie>,
     last_indexed_count: usize,
     last_fg_hwnd: isize,
     last_external_fg_hwnd: isize,
@@ -3045,24 +3091,21 @@ impl ZlyApp {
     }
 
     fn all_zly_hwnds(&self) -> Vec<isize> {
-        let mut out = Vec::with_capacity(5);
-        if let Some(w) = &self.spotlight {
-            out.push(w.hwnd_raw);
-        }
-        if let Some(w) = &self.topbar {
-            out.push(w.hwnd_raw);
-        }
-        if let Some(w) = &self.dock {
-            out.push(w.hwnd_raw);
-        }
-        if let Some(w) = &self.dock_menu {
-            out.push(w.hwnd_raw);
-        }
-        if let Some(w) = &self.cc {
-            out.push(w.hwnd_raw);
-        }
-        if let Some(w) = &self.switcher {
-            out.push(w.hwnd_raw);
+        let mut out = Vec::with_capacity(9);
+        for opt in [
+            &self.spotlight,
+            &self.topbar,
+            &self.dock,
+            &self.dock_menu,
+            &self.cc,
+            &self.switcher,
+            &self.desktop_menu,
+            &self.win_chrome,
+            &self.genie_overlay,
+        ] {
+            if let Some(w) = opt {
+                out.push(w.hwnd_raw);
+            }
         }
         out
     }
@@ -3074,13 +3117,15 @@ impl ZlyApp {
         self.dock_menu_dirty = true;
         self.cc_dirty = true;
         self.switcher_dirty = true;
+        self.desktop_menu_dirty = true;
+        self.win_chrome_dirty = true;
     }
 
     /// Publishes all visible Zly window rectangles to `LiveBackdropWorker` so it cleanly
     /// inpaints them from surrounding live screen + wallpaper (ZERO mirror feedback AND
     /// ZERO `WDA_EXCLUDEFROMCAPTURE`, keeping Zly 100% visible in screenshots & recordings!).
     fn sync_backdrop_exclude_rects(&self) {
-        let mut rects = Vec::with_capacity(6);
+        let mut rects = Vec::with_capacity(8);
         for opt in [
             &self.spotlight,
             &self.topbar,
@@ -3088,6 +3133,8 @@ impl ZlyApp {
             &self.dock_menu,
             &self.cc,
             &self.switcher,
+            &self.desktop_menu,
+            &self.win_chrome,
         ] {
             if let Some(w) = opt
                 && w.visible
@@ -3150,6 +3197,7 @@ impl ZlyApp {
             return;
         };
         let icon_cx_log = self.dock_state.icon_center_x(item_idx);
+        let pill_top_log = self.dock_state.pill_rect_log[1];
         let (dk_pos, sf) = match &self.dock {
             Some(dk) => (dk.pos_phys, dk.window.scale_factor() as f32),
             None => return,
@@ -3161,14 +3209,258 @@ impl ZlyApp {
             let metrics = Win32Shell::primary_monitor_metrics();
             let mw_phys = dm.size_phys[0] as i32;
             let mh_phys = dm.size_phys[1] as i32;
+            // Anchor bottom of the visible glass menu EXACTLY 8px above the visible Dock pill top!
+            // (Account for `DOCK_MENU_PAD_BOT = 20.0` transparent drop-shadow padding at bottom of dm window.)
             let raw_x = dk_pos[0] + (icon_cx_log * sf).round() as i32 - mw_phys / 2;
-            let mx = raw_x.clamp(metrics.mon_x + 8, metrics.mon_x + metrics.mon_w as i32 - mw_phys - 8);
-            let my = (dk_pos[1] - mh_phys + (18.0 * sf).round() as i32).max(metrics.mon_y + 32);
+            let mx = raw_x.clamp(
+                metrics.mon_x + 4,
+                metrics.mon_x + metrics.mon_w as i32 - mw_phys - 4,
+            );
+            let visible_pill_top_phys = dk_pos[1] + (pill_top_log * sf).round() as i32;
+            let pad_bot_phys = (20.0 * sf).round() as i32;
+            let my = (visible_pill_top_phys - (mh_phys - pad_bot_phys) - (8.0 * sf).round() as i32)
+                .max(metrics.mon_y + 34);
             dm.window.set_outer_position(PhysicalPosition::new(mx, my));
             dm.pos_phys = [mx, my];
             dm.set_shown(true);
             dm.window.focus_window();
             dm.window.request_redraw();
+        }
+        self.sync_backdrop_exclude_rects();
+    }
+
+    /// Opens Zly's own Liquid Glass Desktop Right-Click Context Menu right at physical cursor `(px, py)`!
+    fn open_desktop_context_menu(&mut self, px: i32, py: i32) {
+        let metrics = Win32Shell::primary_monitor_metrics();
+        if let Some(dm) = &mut self.desktop_menu {
+            let sf = dm.window.scale_factor() as f32;
+            let pad_x = (22.0 * sf).round() as i32;
+            let pad_y = (20.0 * sf).round() as i32;
+            let mw = dm.size_phys[0] as i32;
+            let mh = dm.size_phys[1] as i32;
+            let mut x = px - pad_x;
+            let mut y = py - pad_y;
+            let max_x = metrics.mon_x + metrics.mon_w as i32 - mw + pad_x - 6;
+            let max_y = metrics.mon_y + metrics.mon_h as i32 - mh + pad_y - 6;
+            if x > max_x {
+                x = (px - mw + pad_x).max(metrics.mon_x - pad_x + 6);
+            }
+            if y > max_y {
+                y = (py - mh + pad_y).max(metrics.mon_y + (TOPBAR_H_LOGICAL * sf) as i32 - pad_y);
+            }
+            dm.window.set_outer_position(PhysicalPosition::new(x, y));
+            dm.pos_phys = [x, y];
+            self.desktop_menu_scale.snap_to(0.93);
+            self.desktop_menu_scale.set_target(1.0);
+            self.desktop_menu_opacity.snap_to(0.0);
+            self.desktop_menu_opacity.set_target(1.0);
+            self.desktop_menu_state.hovered = false;
+            self.desktop_menu_dirty = true;
+            dm.set_shown(true);
+            dm.window.focus_window();
+            dm.window.request_redraw();
+        }
+        self.sync_backdrop_exclude_rects();
+    }
+
+    fn execute_desktop_menu_action(&mut self, action: DesktopMenuAction) {
+        let desktop_dir = std::env::var("USERPROFILE")
+            .map(|p| {
+                let od = PathBuf::from(&p).join("OneDrive").join("Desktop");
+                if od.exists() {
+                    od
+                } else {
+                    PathBuf::from(p).join("Desktop")
+                }
+            })
+            .unwrap_or_else(|_| PathBuf::from("C:\\"));
+
+        match action {
+            DesktopMenuAction::NewFolder => {
+                let mut idx = 0usize;
+                loop {
+                    let name = if idx == 0 {
+                        "New Folder".to_owned()
+                    } else {
+                        format!("New Folder ({})", idx + 1)
+                    };
+                    let target = desktop_dir.join(&name);
+                    if !target.exists() {
+                        let _ = fs::create_dir(&target);
+                        break;
+                    }
+                    idx += 1;
+                }
+                Win32Shell::refresh_desktop();
+            }
+            DesktopMenuAction::NewTextFile => {
+                let mut idx = 0usize;
+                loop {
+                    let name = if idx == 0 {
+                        "New Note.txt".to_owned()
+                    } else {
+                        format!("New Note ({}).txt", idx + 1)
+                    };
+                    let target = desktop_dir.join(&name);
+                    if !target.exists() {
+                        let _ = fs::write(&target, "");
+                        break;
+                    }
+                    idx += 1;
+                }
+                Win32Shell::refresh_desktop();
+            }
+            DesktopMenuAction::OpenSpotlight => self.show_spotlight(false),
+            DesktopMenuAction::OpenTerminal => {
+                let _ = std::process::Command::new("wt.exe")
+                    .arg("-d")
+                    .arg(&desktop_dir)
+                    .spawn()
+                    .or_else(|_| {
+                        std::process::Command::new("powershell.exe")
+                            .current_dir(&desktop_dir)
+                            .spawn()
+                    });
+            }
+            DesktopMenuAction::OpenDesktopExplorer => {
+                let _ = self.state.platform.open_path(&desktop_dir);
+            }
+            DesktopMenuAction::CycleLiquidGlass => {
+                let next = if self.state.settings.liquid_percent < 20 {
+                    45
+                } else if self.state.settings.liquid_percent < 85 {
+                    100
+                } else {
+                    0
+                };
+                self.state.settings.liquid_percent = next;
+                self.state.settings.dock_liquid_percent = next;
+                save_settings(&self.state.settings);
+                self.state.sync_backdrop_worker();
+                self.mark_all_dirty();
+            }
+            DesktopMenuAction::OpenZlySettings => self.show_spotlight(true),
+            DesktopMenuAction::OpenPersonalize => {
+                let _ = self
+                    .state
+                    .platform
+                    .open_path(Path::new("ms-settings:personalization"));
+            }
+            DesktopMenuAction::RefreshDesktop => {
+                Win32Shell::refresh_desktop();
+            }
+        }
+    }
+
+    /// Minimizes ANY external Windows app with our genuine 12x24 curved macOS Genie funnel
+    /// pulling a crisp live GPU snapshot of that window straight down into its Dock icon!
+    fn trigger_external_genie_minimize(&mut self, hwnd_raw: isize, dock_item_idx: Option<usize>) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        if let Some(wc) = &mut self.win_chrome {
+            wc.set_shown(false);
+        }
+        if !self.state.settings.enable_genie_animation {
+            Win32Shell::minimize_window_instant(hwnd_raw);
+            return;
+        }
+
+        let metrics = Win32Shell::primary_monitor_metrics();
+        let Some([wx, wy, ww, wh]) = Win32Shell::window_extended_frame_bounds(hwnd_raw) else {
+            Win32Shell::minimize_window_instant(hwnd_raw);
+            return;
+        };
+
+        // Compute normalized target X on the Dock for this app's icon!
+        let target_dock_x_norm = if let (Some(idx), Some(dk)) = (dock_item_idx, &self.dock) {
+            let sf = dk.window.scale_factor() as f32;
+            let icon_screen_x = dk.pos_phys[0] as f32 + self.dock_state.icon_center_x(idx) * sf;
+            ((icon_screen_x - metrics.mon_x as f32) / metrics.mon_w.max(1) as f32).clamp(0.10, 0.90)
+        } else if let Some(dk) = &self.dock
+            && let Some(idx) = self
+                .dock_state
+                .items
+                .iter()
+                .position(|it| it.running_hwnd == Some(hwnd_raw))
+        {
+            let sf = dk.window.scale_factor() as f32;
+            let icon_screen_x = dk.pos_phys[0] as f32 + self.dock_state.icon_center_x(idx) * sf;
+            ((icon_screen_x - metrics.mon_x as f32) / metrics.mon_w.max(1) as f32).clamp(0.10, 0.90)
+        } else {
+            0.5
+        };
+
+        // Grab live snapshot of the window's screen rectangle (< 1.5ms), THEN minimize the real HWND!
+        let snap = zly_win32::LiveBackdropCapturer::new()
+            .and_then(|mut cap| cap.capture_region(wx, wy, ww as u32, wh as u32));
+        Win32Shell::minimize_window_instant(hwnd_raw);
+
+        if let (Some((sw, sh, rgba)), Some(core), Some(go)) =
+            (snap, &mut self.gpu_core, &mut self.genie_overlay)
+        {
+            core.renderer
+                .upload_genie_snapshot(&core.device, &core.queue, sw, sh, &rgba);
+            self.active_genie = Some(ActiveExternalGenie {
+                win_rect_phys: [
+                    (wx - metrics.mon_x) as f32,
+                    (wy - metrics.mon_y) as f32,
+                    ww as f32,
+                    wh as f32,
+                ],
+                target_dock_x_norm,
+                progress: 0.01,
+            });
+            go.set_shown(true);
+            go.window.request_redraw();
+        }
+    }
+
+    /// Synchronizes the floating macOS Traffic-Light (`● ● ●`) bar onto the active external app!
+    fn sync_window_chrome(&mut self) {
+        let enabled = self.state.settings.enable_macos_window_chrome && !self.game_yield_active;
+        if !enabled {
+            if let Some(wc) = &mut self.win_chrome {
+                wc.set_shown(false);
+            }
+            self.win_chrome_state.target_hwnd = 0;
+            return;
+        }
+        let hwnds = self.all_zly_hwnds();
+        let fg = Win32Shell::foreground_hwnd_raw();
+        let eligible = Win32Shell::is_chrome_eligible_window(fg, &hwnds);
+        if !eligible {
+            // Keep visible briefly if user is hovering the chrome bar itself; otherwise hide cleanly
+            if !self.win_chrome_state.hovered {
+                if let Some(wc) = &mut self.win_chrome {
+                    wc.set_shown(false);
+                }
+                self.win_chrome_state.target_hwnd = 0;
+            }
+            return;
+        }
+        let Some([wx, wy, ww, _wh]) = Win32Shell::window_extended_frame_bounds(fg) else {
+            return;
+        };
+        if let Some(wc) = &mut self.win_chrome {
+            let cw = wc.size_phys[0] as i32;
+            let sf = wc.window.scale_factor() as f32;
+            // Position neatly over Windows' native top-right caption buttons (`─ □ ×`)!
+            let nx = wx + ww - cw - (2.0 * sf).round() as i32;
+            let ny = wy + (2.0 * sf).round() as i32;
+            let moved = wc.pos_phys[0] != nx || wc.pos_phys[1] != ny;
+            if moved {
+                wc.window.set_outer_position(PhysicalPosition::new(nx, ny));
+                wc.pos_phys = [nx, ny];
+            }
+            let changed_target = self.win_chrome_state.target_hwnd != fg;
+            self.win_chrome_state.target_hwnd = fg;
+            if !wc.visible {
+                wc.set_shown(true);
+                self.win_chrome_dirty = true;
+            } else if moved || changed_target {
+                self.win_chrome_dirty = true;
+            }
         }
     }
 
@@ -3239,8 +3531,18 @@ impl ZlyApp {
         if let Some(w) = &mut self.switcher {
             w.set_shown(false);
         }
+        if let Some(w) = &mut self.desktop_menu {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.win_chrome {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.genie_overlay {
+            w.set_shown(false);
+        }
         let hwnds = self.all_zly_hwnds();
         Win32Shell::reset_macos_dwm_style_on_apps(&hwnds);
+        Win32Shell::scrub_all_shell_popup_dwm_borders();
         self.guard.restore_taskbar_now();
         self.guard.restore_work_area_now();
         event_loop.exit();
@@ -3452,6 +3754,11 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             }
             ZlyUserEvent::ToggleSwitcherHotkey => {
                 self.toggle_switcher();
+            }
+            ZlyUserEvent::DesktopRightClick(px, py) => {
+                if self.state.settings.enable_desktop_context_menu && !self.game_yield_active {
+                    self.open_desktop_context_menu(px, py);
+                }
             }
             ZlyUserEvent::EmergencyQuit => {
                 self.quit_shell(event_loop);
@@ -3726,6 +4033,70 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         Win32Shell::configure_shell_overlay_window(sw_hwnd, false);
         let sw_bundle = create_window_surface(&core, 5, sw_win, sw_hwnd, [sw_x, sw_y]);
 
+        // 4d. Create Zly Liquid Glass Desktop Right-Click Context Menu Window (slot 6)
+        let ctx_w_phys = (CTX_MENU_W_LOGICAL * sf).round() as u32;
+        let ctx_h_phys = (CTX_MENU_H_LOGICAL * sf).round() as u32;
+        let ctx_attrs = Window::default_attributes()
+            .with_title("Zly Desktop Menu")
+            .with_inner_size(PhysicalSize::new(ctx_w_phys, ctx_h_phys))
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_visible(false)
+            .with_resizable(false)
+            .with_skip_taskbar(true)
+            .with_no_redirection_bitmap(true);
+        let ctx_win = Arc::new(
+            event_loop
+                .create_window(ctx_attrs)
+                .expect("create desktop context menu window"),
+        );
+        let ctx_hwnd = extract_hwnd(&ctx_win);
+        Win32Shell::configure_shell_overlay_window(ctx_hwnd, false);
+        let ctx_bundle = create_window_surface(&core, 6, ctx_win, ctx_hwnd, [200, 200]);
+
+        // 4e. Create Floating macOS Traffic-Light Window Controls Overlay (slot 7, NOACTIVATE!)
+        let wc_w_phys = (CHROME_W_LOGICAL * sf).round() as u32;
+        let wc_h_phys = (CHROME_H_LOGICAL * sf).round() as u32;
+        let wc_attrs = Window::default_attributes()
+            .with_title("Zly Window Controls")
+            .with_inner_size(PhysicalSize::new(wc_w_phys, wc_h_phys))
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_visible(false)
+            .with_resizable(false)
+            .with_skip_taskbar(true)
+            .with_no_redirection_bitmap(true);
+        let wc_win = Arc::new(
+            event_loop
+                .create_window(wc_attrs)
+                .expect("create macos traffic-light chrome window"),
+        );
+        let wc_hwnd = extract_hwnd(&wc_win);
+        Win32Shell::configure_shell_overlay_window(wc_hwnd, true);
+        let wc_bundle = create_window_surface(&core, 7, wc_win, wc_hwnd, [0, 0]);
+
+        // 4f. Create Fullscreen Click-Through macOS Genie Minimize Animation Overlay (slot 8)
+        let go_attrs = Window::default_attributes()
+            .with_title("Zly Genie Overlay")
+            .with_inner_size(PhysicalSize::new(metrics.mon_w, metrics.mon_h))
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_visible(false)
+            .with_resizable(false)
+            .with_skip_taskbar(true)
+            .with_no_redirection_bitmap(true);
+        let go_win = Arc::new(
+            event_loop
+                .create_window(go_attrs)
+                .expect("create genie overlay window"),
+        );
+        go_win.set_outer_position(PhysicalPosition::new(metrics.mon_x, metrics.mon_y));
+        let go_hwnd = extract_hwnd(&go_win);
+        Win32Shell::configure_shell_overlay_window(go_hwnd, true);
+        Win32Shell::set_click_through(go_hwnd, true);
+        let go_bundle =
+            create_window_surface(&core, 8, go_win, go_hwnd, [metrics.mon_x, metrics.mon_y]);
+
         // 5. Seed initial live behind-monitor backdrop ONCE into the single shared `GlassRenderer`!
         let seed_backdrop = zly_win32::LiveBackdropCapturer::new()
             .and_then(|mut cap| {
@@ -3737,8 +4108,13 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 .upload_backdrop_and_blur(&core.device, &core.queue, bw, bh, &rgba);
         }
 
+        // Immediately scrub any stuck DWM border colors from Windows Notification Toast / XAML popups!
+        Win32Shell::scrub_all_shell_popup_dwm_borders();
+
         // Initial running apps + system status + real Windows audio volume sync
-        let zly_hwnds = [spot_hwnd, tb_hwnd, dock_hwnd, dm_hwnd, cc_hwnd, sw_hwnd];
+        let zly_hwnds = [
+            spot_hwnd, tb_hwnd, dock_hwnd, dm_hwnd, cc_hwnd, sw_hwnd, ctx_hwnd, wc_hwnd, go_hwnd,
+        ];
         self.topbar_state.active_app = Win32Shell::foreground_app_name(&zly_hwnds);
         self.topbar_state.status = Win32Shell::system_status();
         let (vol, muted) = Win32Shell::get_master_volume();
@@ -3836,6 +4212,9 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         self.dock_menu = Some(dm_bundle);
         self.cc = Some(cc_bundle);
         self.switcher = Some(sw_bundle);
+        self.desktop_menu = Some(ctx_bundle);
+        self.win_chrome = Some(wc_bundle);
+        self.genie_overlay = Some(go_bundle);
         self.sync_backdrop_exclude_rects();
     }
 
@@ -3911,6 +4290,9 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 self.dock_dirty = true;
             }
         }
+        // 0d. Synchronize floating macOS Traffic-Light window controls onto the active external app!
+        self.sync_window_chrome();
+
         // 1. Non-modal 144Hz/240Hz custom Spotlight drag -> 0.00ms Liquid Glass tracking!
         if let Some((ox, oy)) = self.state.dragging_window_offset {
             if !Win32Platform::is_left_mouse_down() {
@@ -4018,8 +4400,10 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 && (self.spotlight.as_ref().is_some_and(|w| w.visible && !self.state.is_minimized)
                     || self.topbar.as_ref().is_some_and(|w| w.visible)
                     || self.dock.as_ref().is_some_and(|w| w.visible)
+                    || self.dock_menu.as_ref().is_some_and(|w| w.visible)
                     || self.cc.as_ref().is_some_and(|w| w.visible)
-                    || self.switcher.as_ref().is_some_and(|w| w.visible));
+                    || self.switcher.as_ref().is_some_and(|w| w.visible)
+                    || self.desktop_menu.as_ref().is_some_and(|w| w.visible));
 
             if any_glass_visible
                 && let Some(frame) = self.state.backdrop_worker.take_latest()
@@ -4067,6 +4451,35 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         } else {
             false
         };
+        let desktop_menu_animating = if self.desktop_menu.as_ref().is_some_and(|w| w.visible) {
+            let a1 = self.desktop_menu_scale.step(dock_dt);
+            let a2 = self.desktop_menu_opacity.step(dock_dt);
+            if a1 || a2 {
+                self.desktop_menu_dirty = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        // 5b. Advance live 12x24 curved macOS Genie minimize funnel for external apps!
+        let mut genie_animating = false;
+        if let Some(g) = &mut self.active_genie {
+            g.progress += dock_dt * 2.75; // ~360ms silky macOS Genie funnel pull into Dock!
+            if g.progress >= 1.0 {
+                self.active_genie = None;
+                if let Some(go) = &mut self.genie_overlay {
+                    go.set_shown(false);
+                }
+            } else {
+                genie_animating = true;
+                if let Some(go) = &self.genie_overlay {
+                    go.window.request_redraw();
+                }
+            }
+        }
 
         // 6. Execute pending Spotlight Genie Minimize / Smooth Close
         match self.state.pending_op {
@@ -4124,13 +4537,27 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         {
             sw.window.request_redraw();
         }
+        if self.desktop_menu_dirty
+            && let Some(dm) = &self.desktop_menu
+            && dm.visible
+        {
+            dm.window.request_redraw();
+        }
+        if self.win_chrome_dirty
+            && let Some(wc) = &self.win_chrome
+            && wc.visible
+        {
+            wc.window.request_redraw();
+        }
 
         let live_glass_running = self.state.settings.any_live_glass()
             && (spot_visible
                 || self.topbar.as_ref().is_some_and(|w| w.visible)
                 || self.dock.as_ref().is_some_and(|w| w.visible)
+                || self.dock_menu.as_ref().is_some_and(|w| w.visible)
                 || self.cc.as_ref().is_some_and(|w| w.visible)
-                || self.switcher.as_ref().is_some_and(|w| w.visible));
+                || self.switcher.as_ref().is_some_and(|w| w.visible)
+                || self.desktop_menu.as_ref().is_some_and(|w| w.visible));
         let is_dragging = self.state.dragging_window_offset.is_some()
             || self.state.dragging_settings_slider.is_some()
             || self.cc_state.dragging_slider.is_some();
@@ -4139,6 +4566,8 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             || dock_animating
             || self.dock_state.hovered
             || cc_animating
+            || desktop_menu_animating
+            || genie_animating
             || uploaded_icons
             || is_dragging
         {
@@ -4166,6 +4595,218 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        // Route Fullscreen 12x24 Curved macOS Genie Minimize Overlay events
+        if self.genie_overlay.as_ref().is_some_and(|w| w.window.id() == id) {
+            match event {
+                WindowEvent::Resized(new_size) => {
+                    if let (Some(core), Some(go)) = (&self.gpu_core, &mut self.genie_overlay) {
+                        go.handle_resize(core, new_size);
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    if let (Some(core), Some(go)) = (&mut self.gpu_core, &mut self.genie_overlay) {
+                        let sf = go.window.scale_factor() as f32;
+                        go.scene.quads.clear();
+                        go.scene.icon_sprites.clear();
+                        go.scene.preview_sprite = None;
+                        go.scene.genie_sprite = None;
+                        go.scene.texts.clear();
+                        go.scene.caret = None;
+                        go.scene.scale_factor = sf;
+                        go.scene.clear_color = [0.0, 0.0, 0.0, 0.0];
+                        if let Some(g) = &self.active_genie {
+                            let opacity = (1.0 - g.progress * g.progress * 0.22).clamp(0.0, 1.0);
+                            go.scene.win_anim = [1.0, opacity, g.progress, g.target_dock_x_norm];
+                            go.scene.genie_sprite = Some(UiSprite {
+                                rect: g.win_rect_phys,
+                                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                                clip_rect: FULL_CLIP,
+                                params: [12.0 * sf, 1.0, 0.0, 0.0],
+                            });
+                        }
+                        go.render_and_present(core);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Route Zly Liquid Glass Desktop Right-Click Context Menu events (`zly-menu`)
+        if self.desktop_menu.as_ref().is_some_and(|w| w.window.id() == id) {
+            match event {
+                WindowEvent::Focused(false) => {
+                    if let Some(dm) = &mut self.desktop_menu {
+                        dm.set_shown(false);
+                    }
+                    self.sync_backdrop_exclude_rects();
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    if let Some(dm) = &self.desktop_menu {
+                        let sf = dm.window.scale_factor() as f32;
+                        self.desktop_menu_state.cursor_log =
+                            [position.x as f32 / sf, position.y as f32 / sf];
+                        self.desktop_menu_state.hovered = true;
+                        self.desktop_menu_dirty = true;
+                        dm.window.request_redraw();
+                    }
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    self.desktop_menu_state.hovered = false;
+                    self.desktop_menu_dirty = true;
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    let [lx, ly] = self.desktop_menu_state.cursor_log;
+                    let act = self.desktop_menu_state.hit_test(lx, ly);
+                    if let Some(dm) = &mut self.desktop_menu {
+                        dm.set_shown(false);
+                    }
+                    self.sync_backdrop_exclude_rects();
+                    if let Some(menu_act) = act {
+                        self.execute_desktop_menu_action(menu_act);
+                    }
+                }
+                WindowEvent::KeyboardInput {
+                    event:
+                        KeyEvent {
+                            logical_key: Key::Named(NamedKey::Escape),
+                            state: ElementState::Pressed,
+                            ..
+                        },
+                    ..
+                } => {
+                    if let Some(dm) = &mut self.desktop_menu {
+                        dm.set_shown(false);
+                    }
+                    self.sync_backdrop_exclude_rects();
+                }
+                WindowEvent::Resized(new_size) => {
+                    if let (Some(core), Some(dm)) = (&self.gpu_core, &mut self.desktop_menu) {
+                        if dm.handle_resize(core, new_size) {
+                            self.desktop_menu_dirty = true;
+                        }
+                    }
+                    self.sync_backdrop_exclude_rects();
+                }
+                WindowEvent::ScaleFactorChanged { .. } => {
+                    if let (Some(core), Some(dm)) = (&self.gpu_core, &mut self.desktop_menu) {
+                        let sz = dm.window.inner_size();
+                        dm.handle_resize(core, sz);
+                        self.desktop_menu_dirty = true;
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    if let (Some(core), Some(dm)) = (&mut self.gpu_core, &mut self.desktop_menu) {
+                        let sf = dm.window.scale_factor() as f32;
+                        let metrics = Win32Shell::primary_monitor_metrics();
+                        let norm = Self::win_rect_norm_for(dm.pos_phys, dm.size_phys, metrics);
+                        let t = self.state.start_time.elapsed().as_secs_f32();
+                        self.desktop_menu_state.build_scene(
+                            sf,
+                            &self.state.settings,
+                            norm,
+                            core.dcomp_supported,
+                            t,
+                            self.desktop_menu_scale.value,
+                            self.desktop_menu_opacity.value,
+                            &mut dm.scene,
+                        );
+                        dm.render_and_present(core);
+                        self.desktop_menu_dirty = false;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Route Floating macOS Traffic-Light Window Controls (`● ● ●`) events
+        if self.win_chrome.as_ref().is_some_and(|w| w.window.id() == id) {
+            match event {
+                WindowEvent::CursorMoved { position, .. } => {
+                    if let Some(wc) = &self.win_chrome {
+                        let sf = wc.window.scale_factor() as f32;
+                        self.win_chrome_state.cursor_log =
+                            [position.x as f32 / sf, position.y as f32 / sf];
+                        self.win_chrome_state.hovered = true;
+                        self.win_chrome_dirty = true;
+                        wc.window.request_redraw();
+                    }
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    self.win_chrome_state.hovered = false;
+                    self.win_chrome_dirty = true;
+                    if let Some(wc) = &self.win_chrome {
+                        wc.window.request_redraw();
+                    }
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    let target = self.win_chrome_state.target_hwnd;
+                    let [lx, ly] = self.win_chrome_state.cursor_log;
+                    if target != 0
+                        && let Some(act) = self.win_chrome_state.hit_test(lx, ly)
+                    {
+                        match act {
+                            ChromeAction::Close => {
+                                if let Some(wc) = &mut self.win_chrome {
+                                    wc.set_shown(false);
+                                }
+                                Win32Shell::close_external_window(target);
+                            }
+                            ChromeAction::MinimizeGenie => {
+                                self.trigger_external_genie_minimize(target, None);
+                            }
+                            ChromeAction::MaximizeToggle => {
+                                Win32Shell::toggle_maximize_window(target);
+                            }
+                        }
+                    }
+                }
+                WindowEvent::Resized(new_size) => {
+                    if let (Some(core), Some(wc)) = (&self.gpu_core, &mut self.win_chrome) {
+                        if wc.handle_resize(core, new_size) {
+                            self.win_chrome_dirty = true;
+                        }
+                    }
+                }
+                WindowEvent::ScaleFactorChanged { .. } => {
+                    if let (Some(core), Some(wc)) = (&self.gpu_core, &mut self.win_chrome) {
+                        let sz = wc.window.inner_size();
+                        wc.handle_resize(core, sz);
+                        self.win_chrome_dirty = true;
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    if let (Some(core), Some(wc)) = (&mut self.gpu_core, &mut self.win_chrome) {
+                        let sf = wc.window.scale_factor() as f32;
+                        let metrics = Win32Shell::primary_monitor_metrics();
+                        let norm = Self::win_rect_norm_for(wc.pos_phys, wc.size_phys, metrics);
+                        let t = self.state.start_time.elapsed().as_secs_f32();
+                        self.win_chrome_state.build_scene(
+                            sf,
+                            &self.state.settings,
+                            norm,
+                            core.dcomp_supported,
+                            t,
+                            &mut wc.scene,
+                        );
+                        wc.render_and_present(core);
+                        self.win_chrome_dirty = false;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
         // Route Control Center Popover events
         if self.cc.as_ref().is_some_and(|w| w.window.id() == id) {
             match event {
@@ -4757,10 +5398,14 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                             }
                             DockItemKind::PinnedApp { exe_path } => {
                                 if let Some(hwnd) = item.running_hwnd {
-                                    Win32Shell::focus_or_toggle_window_with_last(
+                                    if Win32Shell::is_window_active_for_toggle(
                                         hwnd,
                                         self.last_external_fg_hwnd,
-                                    );
+                                    ) {
+                                        self.trigger_external_genie_minimize(hwnd, Some(idx));
+                                    } else {
+                                        Win32Shell::restore_and_focus_window(hwnd);
+                                    }
                                 } else {
                                     self.dock_state.trigger_launch_bounce(idx);
                                     self.dock_dirty = true;
@@ -4768,10 +5413,14 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                 }
                             }
                             DockItemKind::RunningApp { hwnd, .. } => {
-                                Win32Shell::focus_or_toggle_window_with_last(
+                                if Win32Shell::is_window_active_for_toggle(
                                     hwnd,
                                     self.last_external_fg_hwnd,
-                                );
+                                ) {
+                                    self.trigger_external_genie_minimize(hwnd, Some(idx));
+                                } else {
+                                    Win32Shell::restore_and_focus_window(hwnd);
+                                }
                             }
                         }
                     }
@@ -5230,6 +5879,27 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                             self.topbar_dirty = true;
                             self.state.dirty = true;
                         }
+                        HitAction::ToggleDesktopMenuSetting => {
+                            self.state.settings.enable_desktop_context_menu =
+                                !self.state.settings.enable_desktop_context_menu;
+                            self.desktop_rclick_hook
+                                .set_enabled(self.state.settings.enable_desktop_context_menu);
+                            save_settings(&self.state.settings);
+                            self.state.dirty = true;
+                        }
+                        HitAction::ToggleWindowChromeSetting => {
+                            self.state.settings.enable_macos_window_chrome =
+                                !self.state.settings.enable_macos_window_chrome;
+                            save_settings(&self.state.settings);
+                            self.sync_window_chrome();
+                            self.state.dirty = true;
+                        }
+                        HitAction::ToggleGenieAnimSetting => {
+                            self.state.settings.enable_genie_animation =
+                                !self.state.settings.enable_genie_animation;
+                            save_settings(&self.state.settings);
+                            self.state.dirty = true;
+                        }
                         HitAction::ToggleStartupSetting => {
                             let next = !Win32Shell::is_launch_at_startup_enabled();
                             if Win32Shell::set_launch_at_startup(next) {
@@ -5519,6 +6189,8 @@ fn main() {
     let mut screenshot_dock: Option<PathBuf> = None;
     let mut screenshot_cc: Option<PathBuf> = None;
     let mut screenshot_switcher: Option<PathBuf> = None;
+    let mut screenshot_context_menu: Option<PathBuf> = None;
+    let mut screenshot_chrome: Option<PathBuf> = None;
     let mut initial_query: Option<String> = None;
     let mut browse_folder: Option<PathBuf> = None;
     let mut open_settings = false;
@@ -5549,6 +6221,14 @@ fn main() {
             }
             "--screenshot-switcher" if i + 1 < args.len() => {
                 screenshot_switcher = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--screenshot-context-menu" if i + 1 < args.len() => {
+                screenshot_context_menu = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--screenshot-chrome" if i + 1 < args.len() => {
+                screenshot_chrome = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--query" if i + 1 < args.len() => {
@@ -5726,6 +6406,62 @@ fn main() {
         return;
     }
 
+    // Offscreen visual audit: Zly Liquid Glass Desktop Right-Click Menu (`zly-menu`)
+    if let Some(out_png) = screenshot_context_menu {
+        let scale = 2.0f32;
+        let w = (CTX_MENU_W_LOGICAL * scale) as u32;
+        let h = (CTX_MENU_H_LOGICAL * scale) as u32;
+        let mut dm = DesktopContextMenuState::new();
+        dm.hovered = true;
+        dm.cursor_log = [120.0, 96.0];
+        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
+            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
+                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
+            }
+            let mut scene = UiScene::default();
+            dm.build_scene(
+                scale,
+                &settings,
+                [0.35, 0.25, 0.22, 0.36],
+                false,
+                0.0,
+                1.0,
+                1.0,
+                &mut scene,
+            );
+            scene
+        })
+        .expect("render desktop context menu audit PNG");
+        return;
+    }
+
+    // Offscreen visual audit: Floating macOS Traffic-Light Window Controls (`● ● ●`)
+    if let Some(out_png) = screenshot_chrome {
+        let scale = 2.0f32;
+        let w = (CHROME_W_LOGICAL * scale) as u32;
+        let h = (CHROME_H_LOGICAL * scale) as u32;
+        let mut wc = WindowChromeState::new();
+        wc.hovered = true;
+        wc.cursor_log = [88.0, 15.0];
+        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
+            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
+                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
+            }
+            let mut scene = UiScene::default();
+            wc.build_scene(
+                scale,
+                &settings,
+                [0.85, 0.08, 0.10, 0.04],
+                false,
+                0.0,
+                &mut scene,
+            );
+            scene
+        })
+        .expect("render macos window chrome audit PNG");
+        return;
+    }
+
     // Offscreen visual audit: Compact Floating Animated Dock (with guaranteed 10px tooltip air gap!)
     if let Some(out_png) = screenshot_dock {
         Win32Platform::init_com_thread();
@@ -5896,6 +6632,7 @@ fn main() {
     let proxy_spot = event_loop.create_proxy();
     let proxy_sw = event_loop.create_proxy();
     let proxy_quit = event_loop.create_proxy();
+    let proxy_rclick = event_loop.create_proxy();
     let hotkey = Win32Shell::spawn_global_hotkey_listener(
         move || {
             let _ = proxy_spot.send_event(ZlyUserEvent::ToggleSpotlightHotkey);
@@ -5907,12 +6644,19 @@ fn main() {
             let _ = proxy_quit.send_event(ZlyUserEvent::EmergencyQuit);
         },
     );
+    let desktop_rclick_hook = Win32Shell::spawn_desktop_rclick_hook(
+        state.settings.enable_desktop_context_menu,
+        move |x, y| {
+            let _ = proxy_rclick.send_event(ZlyUserEvent::DesktopRightClick(x, y));
+        },
+    );
 
     let init_dock_h = dock_window_height_log(&state.settings);
     let mut app = ZlyApp {
         state,
         guard,
         _hotkey: hotkey,
+        desktop_rclick_hook,
         gpu_core: None,
         spotlight: None,
         topbar: None,
@@ -5932,6 +6676,16 @@ fn main() {
         switcher: None,
         switcher_state: SwitcherState::new(),
         switcher_dirty: true,
+        desktop_menu: None,
+        desktop_menu_state: DesktopContextMenuState::new(),
+        desktop_menu_scale: Spring::new(1.0, SpringParams::FLUID),
+        desktop_menu_opacity: Spring::new(1.0, SpringParams::SNAPPY),
+        desktop_menu_dirty: true,
+        win_chrome: None,
+        win_chrome_state: WindowChromeState::new(),
+        win_chrome_dirty: true,
+        genie_overlay: None,
+        active_genie: None,
         last_indexed_count: 0,
         last_fg_hwnd: 0,
         last_external_fg_hwnd: 0,

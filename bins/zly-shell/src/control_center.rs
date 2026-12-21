@@ -147,14 +147,14 @@ impl ControlCenterState {
             srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
         };
 
-        // Main Liquid Glass Popover Panel (fully themed!)
+        // Main Liquid Glass Popover Panel (100% solid at 0% Matte!)
         scene.quads.push(UiQuad::squircle(
             0.0,
             0.0,
             w,
             h,
             16.0 * s,
-            srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 0.96),
+            srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
             srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
             1.0 * s,
             if glass_mix > 0.005 { 1.0 } else { 0.0 },

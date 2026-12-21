@@ -66,13 +66,30 @@ fn lin_to_srgb(c: vec3<f32>) -> vec3<f32> {
 fn apply_macos_window_transform(pos: vec2<f32>) -> vec2<f32> {
     let vp = globals.viewport;
     let center = vp * 0.5;
-    // Silky distortion-free macOS Scale-Glide minimize/open transform
-    // (100% identical to `sprite_shader.wgsl` -> ZERO diagonal triangle tearing or icon desync!)
+    var p = center + (pos - center) * globals.win_anim.x;
+
+    // Authentic 2-Stage Curved Apple macOS Genie Funnel (rendered on a 12x24 subdivided mesh
+    // whenever `genie > 0.001` so curved edges bend like liquid silk with ZERO triangle tearing!)
     let g = clamp(globals.win_anim.z, 0.0, 1.0);
-    let ease = g * g * (3.0 - 2.0 * g);
-    let scale = globals.win_anim.x * mix(1.0, 0.74, ease);
-    var p = center + (pos - center) * scale;
-    p.y += ease * vp.y * 0.24;
+    if (g > 0.001) {
+        let dock_x_norm = select(0.5, clamp(globals.win_anim.w, 0.06, 0.94), globals.win_anim.w > 0.001);
+        let dock_x = vp.x * dock_x_norm;
+        let dock_y = vp.y - 16.0 * globals.scale;
+
+        let ny = clamp(p.y / max(vp.y, 1.0), 0.0, 1.0);
+        let stage1 = smoothstep(0.0, 0.54, g);
+        let stage2 = smoothstep(0.22, 1.0, g);
+
+        // Smooth cubic S-curve waist profile pinching gracefully into the target Dock icon!
+        let waist = ny * ny * (3.0 - 2.0 * ny);
+        let funnel_w = mix(1.0, 0.07, stage1 * waist) * mix(1.0, 0.09, stage2 * stage2);
+        let axis_x = mix(center.x, dock_x, clamp(stage1 * waist * 0.85 + stage2 * 0.25, 0.0, 1.0));
+        p.x = axis_x + (p.x - center.x) * funnel_w;
+
+        let top_y = mix(0.0, dock_y, stage2 * stage2);
+        let bot_y = mix(vp.y, dock_y, smoothstep(0.0, 0.72, g));
+        p.y = mix(top_y, bot_y, ny);
+    }
     return p;
 }
 
@@ -86,7 +103,17 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstanceInput) -> VertexOutput
         vec2<f32>(1.0, 1.0),
         vec2<f32>(0.0, 1.0),
     );
-    let uv = corners[vid];
+    let genie_active = globals.win_anim.z > 0.001;
+    var uv: vec2<f32>;
+    if (genie_active) {
+        let cell = vid / 6u;
+        let ci = vid % 6u;
+        let gx = cell % 12u;
+        let gy = cell / 12u;
+        uv = (vec2<f32>(f32(gx), f32(gy)) + corners[ci]) / vec2<f32>(12.0, 24.0);
+    } else {
+        uv = corners[vid % 6u];
+    }
     let kind = i32(inst.params.z + 0.5);
     // 3D floating capsule (`kind == 22`) expands quad to accommodate soft ambient drop shadow
     let pad = select(2.0, 22.0 * globals.scale, kind == 22);
@@ -115,8 +142,14 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstanceInput) -> VertexOutput
 }
 
 fn sd_squircle_n(p: vec2<f32>, b: vec2<f32>, r_in: f32, n: f32) -> f32 {
-    let r = clamp(r_in, 0.0, min(b.x, b.y));
+    let min_b = min(b.x, b.y);
+    let r = clamp(r_in, 0.0, min_b);
     let q = abs(p) - b + vec2<f32>(r, r);
+    // True Euclidean circle / full stadium pill when corner radius reaches half-thickness
+    // (macOS Traffic-Light circles, slider knobs, pill capsules).
+    if (r >= min_b - 0.75) {
+        return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
+    }
     if (q.x > 0.0 && q.y > 0.0 && r > 0.001) {
         let u = q / r;
         let k = pow(pow(u.x, n) + pow(u.y, n), 1.0 / n);
@@ -214,35 +247,33 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             let grad = vec2<f32>(dpdx(d), dpdy(d));
             let n2 = grad / max(length(grad), 1e-4);
 
-            // Real 3D Convex Glass Bevel Heightfield:
-            // - Flat full-width bars (`r < 1.0`, e.g. Top Menu Bar) stay optically flat (zero diagonal
-            //   corner miters or cylinder banding!).
-            // - Rounded windows & 3D Dock capsule get a refined, proportional curved optical bevel
-            //   clamped strictly to <= 35% of half-size (zero X-crease on small pills!).
+            // Real 3D Convex Glass Bevel Heightfield — RAZOR-THIN & CLOSE TO THE PERIMETER!
+            // - Flat full-width bars (`r < 1.0`, Top Menu Bar) stay optically flat.
+            // - Windows & Menus: crisp tight 4.5px crystal rim hugging the outer edge cleanly.
+            // - 3D Dock Capsule: crisp tight 6.5px curved crystal lip (NEVER chunky inner fog!).
             let has_bevel = r >= 1.0;
-            let raw_bevel = select(10.0, 14.0, is_capsule) * globals.scale;
-            let max_bevel = min(in.half_size.x, in.half_size.y) * 0.36;
+            let raw_bevel = select(4.5, 6.5, is_capsule) * globals.scale;
+            let max_bevel = min(in.half_size.x, in.half_size.y) * 0.28;
             let bevel_px = select(1.0, min(raw_bevel, max(max_bevel, 1.0)), has_bevel);
             let inset_t = select(1.0, clamp(-d / bevel_px, 0.0, 1.0), has_bevel);
-            let dome_slope = 1.0 - inset_t; // 1.0 at curved outer rim -> 0.0 smoothly at bevel_px
+            let dome_slope = 1.0 - inset_t; // 1.0 at very edge -> 0.0 sharply within 4.5-6.5px!
             let dome_curve = dome_slope * dome_slope;
-            let nz = sqrt(max(1.0 - dome_curve * 0.90, 0.06));
-            let n3 = normalize(vec3<f32>(n2 * (dome_slope * 0.95), nz));
+            let nz = sqrt(max(1.0 - dome_curve * 0.92, 0.05));
+            let n3 = normalize(vec3<f32>(n2 * (dome_slope * 0.96), nz));
 
-            // Physical Glass Schlick Fresnel (n_glass = 1.52 -> F0 = 0.042)
+            // Sharp Physical Glass Schlick Fresnel hugging the tight curved edge!
             let fresnel = select(
-                0.042,
-                0.042 + 0.958 * pow(clamp(1.0 - n3.z, 0.0, 1.0), 4.0),
+                0.04,
+                0.04 + 0.96 * pow(clamp(1.0 - n3.z, 0.0, 1.0), 4.8),
                 has_bevel,
             );
 
-            // Real Snell Lens Refraction + subtle prism chromatic dispersion STRICTLY on curved bevel
-            let refract_px = mix(8.0, 26.0, eff_mix) * globals.scale;
-            let disp_px = mix(0.8, 3.2, eff_mix) * globals.scale;
+            // Real Snell Lens Refraction + tight chromatic micro-glint STRICTLY on the outer rim
+            let refract_px = mix(6.0, 20.0, eff_mix) * globals.scale;
+            let disp_px = mix(0.5, 2.2, eff_mix) * globals.scale;
             let refract_uv = -n2 * (dome_curve * refract_px) / vp * globals.win_rect_norm.zw;
-            let disp_uv = n2 * (dome_curve * disp_px) / vp * globals.win_rect_norm.zw;
+            let disp_uv = n2 * (dome_curve * dome_slope * disp_px) / vp * globals.win_rect_norm.zw;
 
-            // Sample crisp live environment for real reflections & lens edge bending
             let uv_r = clamp(base_uv + refract_uv - disp_uv, vec2<f32>(0.001), vec2<f32>(0.999));
             let uv_g = clamp(base_uv + refract_uv, vec2<f32>(0.001), vec2<f32>(0.999));
             let uv_b = clamp(base_uv + refract_uv + disp_uv, vec2<f32>(0.001), vec2<f32>(0.999));
@@ -252,8 +283,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 textureSample(backdrop_tex, backdrop_sampler, uv_b).b,
             );
 
-            // Reflected environment sample along grazing angle (real mirror reflection on curved rim!)
-            let refl_px = mix(16.0, 44.0, eff_mix) * globals.scale;
+            let refl_px = mix(12.0, 32.0, eff_mix) * globals.scale;
             let refl_uv = clamp(
                 base_uv + n2 * (dome_slope * refl_px) / vp * globals.win_rect_norm.zw,
                 vec2<f32>(0.001),
@@ -261,67 +291,57 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             );
             let env_reflect = textureSample(backdrop_tex, backdrop_sampler, refl_uv).rgb;
 
-            // Razor-sharp physical glass specular (tight high-exponent optical glint, NOT broad white haze!)
+            // Razor-thin optical glass specular strictly on the outer 1-2px curved lip
             let view_dir = vec3<f32>(0.0, 0.0, 1.0);
-            let l_top = normalize(vec3<f32>(-0.20, -0.90, 0.39));
-            let l_bot = normalize(vec3<f32>(0.16, 0.90, 0.40));
+            let l_top = normalize(vec3<f32>(-0.18, -0.92, 0.35));
+            let l_bot = normalize(vec3<f32>(0.15, 0.92, 0.36));
             let h_top = normalize(l_top + view_dir);
             let h_bot = normalize(l_bot + view_dir);
-            let spec_top = select(0.0, pow(max(dot(n3, h_top), 0.0), 76.0), has_bevel);
-            let spec_bot = select(0.0, pow(max(dot(n3, h_bot), 0.0), 58.0) * 0.34, has_bevel);
+            let spec_top = select(0.0, pow(max(dot(n3, h_top), 0.0), 92.0), has_bevel);
+            let spec_bot = select(0.0, pow(max(dot(n3, h_bot), 0.0), 72.0) * 0.30, has_bevel);
 
-            // Subtle interactive cursor reflection gliding along the curved 3D glass edge
-            let cur_delta = (globals.cursor - in.screen_pos) / max(160.0 * globals.scale, 1.0);
-            let cur_falloff = exp(-dot(cur_delta, cur_delta) * 1.6);
-            let spec_cursor = select(0.0, cur_falloff * dome_curve * 0.24, has_bevel);
+            let cur_delta = (globals.cursor - in.screen_pos) / max(140.0 * globals.scale, 1.0);
+            let cur_falloff = exp(-dot(cur_delta, cur_delta) * 1.8);
+            let spec_cursor = select(0.0, cur_falloff * dome_curve * dome_slope * 0.22, has_bevel);
 
-            // Razor-thin optical glass edge lip (1.6px) + subtle inner TIR glass-thickness depth band
-            let rim_lip = select(0.0, smoothstep(1.8 * globals.scale, 0.0, -d), has_bevel);
+            let rim_lip = select(0.0, smoothstep(1.4 * globals.scale, 0.0, -d), has_bevel);
             let tir_band = select(
                 0.0,
-                smoothstep(0.6 * globals.scale, 2.2 * globals.scale, -d)
-                    * (1.0 - smoothstep(2.2 * globals.scale, 6.0 * globals.scale, -d)),
+                smoothstep(0.5 * globals.scale, 1.6 * globals.scale, -d)
+                    * (1.0 - smoothstep(1.6 * globals.scale, 3.8 * globals.scale, -d)),
                 has_bevel,
             );
 
-            // Subtle 3D convex surface depth shading (refined satin, never chrome white!)
             let ny_norm = clamp((in.local_pos.y + in.half_size.y) / max(in.half_size.y * 2.0, 1.0), 0.0, 1.0);
-            let top_sheen = select(0.0, (1.0 - smoothstep(0.0, 0.35, ny_norm)) * 0.012, has_bevel);
-            let bot_depth = select(0.0, smoothstep(0.62, 1.0, ny_norm) * 0.014, has_bevel);
+            let top_sheen = select(0.0, (1.0 - smoothstep(0.0, 0.25, ny_norm)) * 0.008, has_bevel);
+            let bot_depth = select(0.0, smoothstep(0.70, 1.0, ny_norm) * 0.010, has_bevel);
 
             if (eff_mix > 0.005) {
                 if (!has_bevel) {
-                    // Flat full-width Top Menu Bar (`r < 1.0`): pure calm hardware DWM translucency!
-                    // ZERO backdrop texture injection -> NEVER smears white desktop icons onto the bar!
-                    alpha = mix(0.95, 0.46, eff_mix);
+                    alpha = mix(1.0, 0.46, eff_mix);
                 } else {
-                    // Rounded Windows & 3D Dock Capsule:
-                    // - Flat interior uses PURE hardware DWM transparency (`col` untouched by `backdrop_tex`),
-                    //   so you see ONLY the real live window/desktop actually behind Zly (ZERO ghost double-exposure!).
-                    // - Curved 3D bevel rim (`dome_slope > 0`) carries real refracted + Fresnel-reflected
-                    //   environment colors + razor-thin optical specular catchlight!
-                    let rim_env = mix(env_refract, env_reflect * 1.18, 0.58);
-                    let refl_contrib = rim_env * fresnel * dome_slope * (0.68 + 0.62 * eff_mix);
+                    let rim_env = mix(env_refract, env_reflect * 1.15, 0.56);
+                    let refl_contrib = rim_env * fresnel * dome_curve * (0.72 + 0.68 * eff_mix);
 
-                    let spec_color = mix(vec3<f32>(0.90, 0.93, 0.98), env_reflect * 1.10 + vec3<f32>(0.32), 0.48);
-                    let spec_light = (spec_top * 0.36 + spec_bot * 0.28 + spec_cursor) * (0.25 + 0.75 * eff_mix);
-                    let edge_catch = rim_lip * (0.05 + 0.15 * max(0.0, -n2.y)) * (0.30 + 0.70 * eff_mix);
+                    let spec_color = mix(vec3<f32>(0.92, 0.95, 1.0), env_reflect * 1.05 + vec3<f32>(0.35), 0.44);
+                    let spec_light = (spec_top * 0.42 + spec_bot * 0.28 + spec_cursor) * (0.25 + 0.75 * eff_mix);
+                    let edge_catch = rim_lip * (0.08 + 0.20 * max(0.0, -n2.y)) * (0.35 + 0.65 * eff_mix);
 
                     col = col + refl_contrib + spec_color * (spec_light + edge_catch) + vec3<f32>(top_sheen);
-                    col *= (1.0 - tir_band * 0.22 * eff_mix);
-                    col = max(col - vec3<f32>(bot_depth * 0.4), vec3<f32>(0.0));
+                    col *= (1.0 - tir_band * 0.20 * eff_mix);
+                    col = max(col - vec3<f32>(bot_depth * 0.35), vec3<f32>(0.0));
 
-                    let min_body_a = select(0.24, 0.14, is_capsule);
-                    let body_alpha = mix(alpha, min_body_a, pow(eff_mix, 0.85));
-                    let rim_boost = (fresnel * dome_slope * 0.60 + (spec_light + edge_catch) * 0.62) * eff_mix;
-                    alpha = clamp(body_alpha + rim_boost, body_alpha, 0.90);
+                    let min_body_a = select(0.22, 0.12, is_capsule);
+                    let body_alpha = mix(1.0, min_body_a, pow(eff_mix, 0.85));
+                    let rim_boost = (fresnel * dome_curve * 0.65 + (spec_light + edge_catch) * 0.70) * eff_mix;
+                    alpha = clamp(body_alpha + rim_boost, body_alpha, 0.92);
                 }
             } else if (is_capsule) {
-                // Matte 3D macOS Dock Capsule (0% Liquid): refined anodized Space Black 3D bevel!
-                let bevel_hi = spec_top * 0.045 + rim_lip * max(0.0, -n2.y) * 0.055 + top_sheen * 0.6;
-                let bevel_lo = rim_lip * max(0.0, n2.y) * 0.04 + bot_depth;
+                // 0% Matte 3D Dock Capsule: 100% SOLID OPAQUE (ZERO transparency bleed!) + subtle machined bevel!
+                let bevel_hi = spec_top * 0.04 + rim_lip * max(0.0, -n2.y) * 0.05 + top_sheen * 0.5;
+                let bevel_lo = rim_lip * max(0.0, n2.y) * 0.03 + bot_depth;
                 col = max(col + vec3<f32>(bevel_hi) - vec3<f32>(bevel_lo), vec3<f32>(0.0));
-                alpha = 0.96;
+                alpha = 1.0;
             }
         }
 
