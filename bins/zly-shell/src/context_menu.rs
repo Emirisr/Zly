@@ -9,7 +9,7 @@ use zly_gpu::{UiQuad, UiScene, UiTextRun, srgb_rgba};
 use crate::storage::UserSettings;
 
 pub const CTX_MENU_W_LOGICAL: f32 = 286.0; // 242px glass menu + 22px soft shadow each side
-pub const CTX_MENU_H_LOGICAL: f32 = 382.0; // 338px glass menu + 22px soft shadow top/bottom
+pub const CTX_MENU_H_LOGICAL: f32 = 412.0; // 372px glass menu + 20px soft shadow top/bottom
 const PAD_X: f32 = 22.0;
 const PAD_Y: f32 = 20.0;
 
@@ -24,6 +24,7 @@ pub enum DesktopMenuAction {
     OpenTerminal,
     OpenDesktopExplorer,
     CycleLiquidGlass,
+    ToggleRecycleBin,
     OpenZlySettings,
     OpenPersonalize,
     RefreshDesktop,
@@ -86,7 +87,7 @@ impl DesktopContextMenuState {
         self.rows.clear();
 
         let s = scale;
-        let glass_mix = settings.global_glass_mix();
+        let glass_mix = settings.popover_glass_mix();
         let pal = settings.palette();
 
         scene.scale_factor = scale;
@@ -135,6 +136,7 @@ impl DesktopContextMenuState {
             Divider,
         }
 
+        let rb_hidden = zly_win32::Win32Shell::is_recycle_bin_hidden();
         let items = [
             Entry::Item {
                 label: "New Folder",
@@ -173,6 +175,16 @@ impl DesktopContextMenuState {
                 hint: "Glass",
                 glyph: 20,
                 action: DesktopMenuAction::CycleLiquidGlass,
+            },
+            Entry::Item {
+                label: if rb_hidden {
+                    "Show Recycle Bin"
+                } else {
+                    "Hide Recycle Bin"
+                },
+                hint: if rb_hidden { "Hidden" } else { "Desktop" },
+                glyph: 8,
+                action: DesktopMenuAction::ToggleRecycleBin,
             },
             Entry::Item {
                 label: "Zly Settings...",

@@ -202,21 +202,27 @@ enum HitAction {
     ToggleSquircleSetting,
     SetGlobalLiquidSlider,
     SetDockLiquidSlider,
+    SetPopoverGlassSlider,
     SetTopBarGlassSlider,
+    SetDockCapsuleSlider,
     SetDockSizeSlider,
     ToggleDockMagEnabled,
     SetDockMagSlider,
     SetDockMagSpreadSlider,
     SetDockMagLiftSlider,
+    ToggleDockSpotlightSetting,
+    ToggleDockSettingsIconSetting,
+    RestoreDockAppsSetting,
     SetSurfaceTheme(SurfaceTheme),
     SetDockTheme(SurfaceTheme),
     ToggleTopBarSetting,
     ToggleDockSetting,
     ToggleHideTaskbarSetting,
+    ToggleBlockSnapBarSetting,
+    ToggleRecycleBinSetting,
     ToggleExternalWindowStyleSetting,
     ToggleStartupSetting,
     ToggleTopBarDateSetting,
-    ToggleTopBarBatterySetting,
     ToggleDesktopMenuSetting,
     ToggleWindowChromeSetting,
     ToggleGenieAnimSetting,
@@ -227,7 +233,9 @@ enum HitAction {
 enum SettingsDragSlider {
     GlobalLiquid,
     DockLiquid,
+    PopoverGlass,
     TopBarGlass,
+    DockCapsule,
     DockSize,
     DockMag,
     DockMagSpread,
@@ -282,7 +290,9 @@ struct AppState {
     dragging_settings_slider: Option<SettingsDragSlider>,
     global_liquid_track: RectF,
     dock_liquid_track: RectF,
+    popover_glass_track: RectF,
     topbar_glass_track: RectF,
+    dock_capsule_track: RectF,
     dock_size_track: RectF,
     dock_mag_track: RectF,
     dock_mag_spread_track: RectF,
@@ -367,7 +377,9 @@ impl AppState {
             dragging_settings_slider: None,
             global_liquid_track: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
             dock_liquid_track: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+            popover_glass_track: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
             topbar_glass_track: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+            dock_capsule_track: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
             dock_size_track: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
             dock_mag_track: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
             dock_mag_spread_track: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
@@ -1003,22 +1015,28 @@ impl AppState {
             HitAction::ToggleSquircleSetting => 18,
             HitAction::SetGlobalLiquidSlider => 30,
             HitAction::SetDockLiquidSlider => 31,
+            HitAction::SetPopoverGlassSlider => 70,
             HitAction::SetTopBarGlassSlider => 34,
+            HitAction::SetDockCapsuleSlider => 71,
             HitAction::SetDockSizeSlider => 32,
             HitAction::ToggleDockMagEnabled => 29,
             HitAction::SetDockMagSlider => 33,
             HitAction::SetDockMagSpreadSlider => 35,
             HitAction::SetDockMagLiftSlider => 36,
+            HitAction::ToggleDockSpotlightSetting => 72,
+            HitAction::ToggleDockSettingsIconSetting => 73,
+            HitAction::RestoreDockAppsSetting => 74,
             HitAction::SetSurfaceTheme(t) => 40 + t.as_u8() as u32,
             HitAction::SetDockTheme(t) => 50 + t.as_u8() as u32,
             HitAction::ResetPlacesSetting => 21,
             HitAction::ToggleTopBarSetting => 22,
             HitAction::ToggleDockSetting => 23,
             HitAction::ToggleHideTaskbarSetting => 24,
+            HitAction::ToggleBlockSnapBarSetting => 75,
+            HitAction::ToggleRecycleBinSetting => 76,
             HitAction::ToggleExternalWindowStyleSetting => 25,
             HitAction::ToggleStartupSetting => 26,
             HitAction::ToggleTopBarDateSetting => 27,
-            HitAction::ToggleTopBarBatterySetting => 28,
             HitAction::ToggleDesktopMenuSetting => 37,
             HitAction::ToggleWindowChromeSetting => 38,
             HitAction::ToggleGenieAnimSetting => 39,
@@ -2423,13 +2441,28 @@ impl AppState {
                 );
                 cur_y_log += slider_h + 10.0;
 
-                self.topbar_glass_track = draw_slider(
+                self.popover_glass_track = draw_slider(
                     scene,
                     &mut self.hit_boxes,
                     base_x_log,
                     cur_y_log,
-                    card_w_log,
-                    "Top Menu Bar Translucency (Zero-Glare Calm Glass)",
+                    half_w,
+                    "Popovers & Menus Glass",
+                    if self.settings.popover_glass_percent == 0 {
+                        "Matte".to_owned()
+                    } else {
+                        format!("{}%", self.settings.popover_glass_percent)
+                    },
+                    self.settings.popover_glass_percent as f32 / 100.0,
+                    HitAction::SetPopoverGlassSlider,
+                );
+                self.topbar_glass_track = draw_slider(
+                    scene,
+                    &mut self.hit_boxes,
+                    base_x_log + half_w + half_gap,
+                    cur_y_log,
+                    half_w,
+                    "Top Menu Bar Glass",
                     if self.settings.topbar_glass_percent == 0 {
                         "Solid".to_owned()
                     } else {
@@ -2577,22 +2610,35 @@ impl AppState {
                 self.hit_boxes.push((reset_r, HitAction::ResetPlacesSetting));
             }
             SettingsTab::Dock => {
-                // Full Customizable Dock Hover Magnification Controls!
-                self.dock_size_track = draw_slider(
+                // Independent Dock Bar Capsule Size vs Icon Size + Full Hover Magnification Controls!
+                self.dock_capsule_track = draw_slider(
                     scene,
                     &mut self.hit_boxes,
                     base_x_log,
                     cur_y_log,
                     half_w,
-                    "Dock Icon Scale",
-                    format!("{} px", self.settings.dock_icon_size),
-                    ((self.settings.dock_icon_size as f32 - 36.0) / 32.0).clamp(0.0, 1.0),
-                    HitAction::SetDockSizeSlider,
+                    "Dock Bar Size",
+                    format!("{} px", self.settings.dock_capsule_height),
+                    ((self.settings.dock_capsule_height as f32 - 50.0) / 58.0).clamp(0.0, 1.0),
+                    HitAction::SetDockCapsuleSlider,
                 );
-                self.dock_mag_track = draw_slider(
+                self.dock_size_track = draw_slider(
                     scene,
                     &mut self.hit_boxes,
                     base_x_log + half_w + half_gap,
+                    cur_y_log,
+                    half_w,
+                    "Dock Icon Size",
+                    format!("{} px", self.settings.dock_icon_size),
+                    ((self.settings.dock_icon_size as f32 - 28.0) / 40.0).clamp(0.0, 1.0),
+                    HitAction::SetDockSizeSlider,
+                );
+                cur_y_log += slider_h + 8.0;
+
+                self.dock_mag_track = draw_slider(
+                    scene,
+                    &mut self.hit_boxes,
+                    base_x_log,
                     cur_y_log,
                     half_w,
                     "Magnification Strength",
@@ -2604,17 +2650,15 @@ impl AppState {
                     self.settings.dock_magnification as f32 / 100.0,
                     HitAction::SetDockMagSlider,
                 );
-                cur_y_log += slider_h + 10.0;
-
                 let spread_label = match self.settings.dock_mag_spread {
                     0..=28 => format!("Focused ({}%)", self.settings.dock_mag_spread),
                     29..=65 => format!("Balanced ({}%)", self.settings.dock_mag_spread),
-                    _ => format!("Wide Wave ({}%)", self.settings.dock_mag_spread),
+                    _ => format!("Wide ({}%)", self.settings.dock_mag_spread),
                 };
                 self.dock_mag_spread_track = draw_slider(
                     scene,
                     &mut self.hit_boxes,
-                    base_x_log,
+                    base_x_log + half_w + half_gap,
                     cur_y_log,
                     half_w,
                     "Hover Wave Spread",
@@ -2622,18 +2666,20 @@ impl AppState {
                     ((self.settings.dock_mag_spread as f32 - 10.0) / 90.0).clamp(0.0, 1.0),
                     HitAction::SetDockMagSpreadSlider,
                 );
+                cur_y_log += slider_h + 8.0;
+
                 self.dock_mag_lift_track = draw_slider(
                     scene,
                     &mut self.hit_boxes,
-                    base_x_log + half_w + half_gap,
+                    base_x_log,
                     cur_y_log,
-                    half_w,
+                    card_w_log,
                     "Hover Icon Lift",
                     format!("{} px", self.settings.dock_mag_lift),
                     (self.settings.dock_mag_lift as f32 / 20.0).clamp(0.0, 1.0),
                     HitAction::SetDockMagLiftSlider,
                 );
-                cur_y_log += slider_h + 12.0;
+                cur_y_log += slider_h + 10.0;
 
                 let dock_rows = [
                     (
@@ -2645,10 +2691,24 @@ impl AppState {
                     ),
                     (
                         "Floating Animated Dock",
-                        "3D curved glass capsule + click-through",
+                        "3D curved glass capsule + hit-region",
                         self.settings.show_dock,
                         HitAction::ToggleDockSetting,
                         23u32,
+                    ),
+                    (
+                        "Show Spotlight in Dock",
+                        "Toggle or right-click icon to remove",
+                        self.settings.show_dock_spotlight,
+                        HitAction::ToggleDockSpotlightSetting,
+                        72u32,
+                    ),
+                    (
+                        "Show Settings in Dock",
+                        "Toggle or right-click icon to remove",
+                        self.settings.show_dock_settings,
+                        HitAction::ToggleDockSettingsIconSetting,
+                        73u32,
                     ),
                     (
                         "Hide Windows Taskbar",
@@ -2665,16 +2725,69 @@ impl AppState {
                         18u32,
                     ),
                 ];
-                let _ = draw_toggles(self, scene, cur_y_log, &dock_rows);
+                cur_y_log = draw_toggles(self, scene, cur_y_log, &dock_rows) + 4.0;
+
+                if !self.settings.hidden_pinned_apps.is_empty()
+                    || !self.settings.show_dock_spotlight
+                    || !self.settings.show_dock_settings
+                {
+                    let restore_r = RectF {
+                        x: base_x_log,
+                        y: cur_y_log,
+                        w: 196.0,
+                        h: 30.0,
+                    };
+                    let rh = restore_r.contains(self.cursor_px[0], self.cursor_px[1]);
+                    let rt = self.hover_t(74, rh);
+                    scene.quads.push(UiQuad::squircle(
+                        ox + restore_r.x * s,
+                        oy + restore_r.y * s,
+                        restore_r.w * s,
+                        restore_r.h * s,
+                        7.0 * s,
+                        lerp_srgb_rgba(pal.card, pal.elevated, rt, card_a),
+                        card_bdr,
+                        1.0 * s,
+                        0.0,
+                    ));
+                    scene.texts.push(
+                        UiTextRun::single_line(
+                            "Restore Removed Dock Items".to_owned(),
+                            ox + restore_r.x * s,
+                            oy + (restore_r.y + 7.0) * s,
+                            restore_r.w * s,
+                            12.0 * s,
+                            16.0 * s,
+                            TEXT_PRIMARY,
+                        )
+                        .centered(),
+                    );
+                    self.hit_boxes.push((restore_r, HitAction::RestoreDockAppsSetting));
+                }
             }
             SettingsTab::TopBarSystem => {
-                self.topbar_glass_track = draw_slider(
+                self.popover_glass_track = draw_slider(
                     scene,
                     &mut self.hit_boxes,
                     base_x_log,
                     cur_y_log,
-                    card_w_log,
-                    "Top Menu Bar Translucency",
+                    half_w,
+                    "Popovers & Menus Glass",
+                    if self.settings.popover_glass_percent == 0 {
+                        "Matte".to_owned()
+                    } else {
+                        format!("{}%", self.settings.popover_glass_percent)
+                    },
+                    self.settings.popover_glass_percent as f32 / 100.0,
+                    HitAction::SetPopoverGlassSlider,
+                );
+                self.topbar_glass_track = draw_slider(
+                    scene,
+                    &mut self.hit_boxes,
+                    base_x_log + half_w + half_gap,
+                    cur_y_log,
+                    half_w,
+                    "Top Menu Bar Glass",
                     if self.settings.topbar_glass_percent == 0 {
                         "Solid".to_owned()
                     } else {
@@ -2683,19 +2796,19 @@ impl AppState {
                     self.settings.topbar_glass_percent as f32 / 100.0,
                     HitAction::SetTopBarGlassSlider,
                 );
-                cur_y_log += slider_h + 12.0;
+                cur_y_log += slider_h + 10.0;
 
                 let sys_rows = [
                     (
                         "Liquid Glass Desktop Menu",
-                        "Custom right-click menu (Shift for Win)",
+                        "Custom right-click (Shift for Windows)",
                         self.settings.enable_desktop_context_menu,
                         HitAction::ToggleDesktopMenuSetting,
                         37u32,
                     ),
                     (
                         "macOS Traffic-Light Controls",
-                        "Floating Red/Yellow/Green on active app",
+                        "Pure top-left circles on active app",
                         self.settings.enable_macos_window_chrome,
                         HitAction::ToggleWindowChromeSetting,
                         38u32,
@@ -2706,6 +2819,20 @@ impl AppState {
                         self.settings.enable_genie_animation,
                         HitAction::ToggleGenieAnimSetting,
                         39u32,
+                    ),
+                    (
+                        "Hide Desktop Recycle Bin",
+                        "Instant HKCU override (Zero Admin)",
+                        Win32Shell::is_recycle_bin_hidden(),
+                        HitAction::ToggleRecycleBinSetting,
+                        76u32,
+                    ),
+                    (
+                        "Block Windows Top Snap Bar",
+                        "Stops Snap flyout when dragging to top",
+                        self.settings.block_windows_snap_bar,
+                        HitAction::ToggleBlockSnapBarSetting,
+                        75u32,
                     ),
                     (
                         "macOS Top Menu Bar",
@@ -2722,13 +2849,6 @@ impl AppState {
                         27u32,
                     ),
                     (
-                        "Show Battery %",
-                        "Display % beside battery gauge",
-                        self.settings.show_topbar_battery,
-                        HitAction::ToggleTopBarBatterySetting,
-                        28u32,
-                    ),
-                    (
                         "Launch at Windows Startup",
                         "Instant login boot (Zero Admin)",
                         Win32Shell::is_launch_at_startup_enabled(),
@@ -2736,14 +2856,14 @@ impl AppState {
                         26u32,
                     ),
                 ];
-                cur_y_log = draw_toggles(self, scene, cur_y_log, &sys_rows) + 6.0;
+                cur_y_log = draw_toggles(self, scene, cur_y_log, &sys_rows) + 4.0;
 
                 // Clean Keyboard Shortcuts Reference Card
                 scene.quads.push(UiQuad::squircle(
                     ox + base_x_log * s,
                     oy + cur_y_log * s,
                     card_w_log * s,
-                    58.0 * s,
+                    48.0 * s,
                     8.0 * s,
                     srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a),
                     card_bdr,
@@ -2751,20 +2871,20 @@ impl AppState {
                     0.0,
                 ));
                 scene.texts.push(UiTextRun::single_line(
-                    "Alt + Space  Spotlight      Alt + `  Switcher      Ctrl + Alt + Q  Safe Quit      Shift + RClick  Windows Menu".to_owned(),
+                    "Alt+Space Spotlight   Alt+` Switcher   Ctrl+Alt+Q Safe Quit   Shift+RClick Windows Menu".to_owned(),
                     ox + (base_x_log + 12.0) * s,
-                    oy + (cur_y_log + 12.0) * s,
+                    oy + (cur_y_log + 9.0) * s,
                     (card_w_log - 24.0) * s,
-                    11.5 * s,
-                    15.0 * s,
+                    11.2 * s,
+                    14.0 * s,
                     TEXT_PRIMARY,
                 ));
                 scene.texts.push(UiTextRun::single_line(
-                    "Click any open app in the Dock again (or the Yellow traffic light) to play macOS Genie minimize into Dock.".to_owned(),
+                    "Right-click Dock icons to remove Spotlight/Settings/Apps. Click open app in Dock again for Genie minimize.".to_owned(),
                     ox + (base_x_log + 12.0) * s,
-                    oy + (cur_y_log + 34.0) * s,
+                    oy + (cur_y_log + 27.0) * s,
                     (card_w_log - 24.0) * s,
-                    11.0 * s,
+                    10.8 * s,
                     14.0 * s,
                     TEXT_SECONDARY,
                 ));
@@ -3076,7 +3196,11 @@ struct ZlyApp {
     last_indexed_count: usize,
     last_fg_hwnd: isize,
     last_external_fg_hwnd: isize,
-    dock_click_through: bool,
+    /// Cached kernel `SetWindowRgn` applied to the Dock HWND:
+    /// - `None` = not initialized yet
+    /// - `Some(None)` = full compact window (while hovered / animating magnified icons & tooltip)
+    /// - `Some(Some([l,t,r,b]))` = tight visible Dock pill (or `[0,0,0,0]` during external drag!)
+    dock_hit_region: Option<Option<[i32; 4]>>,
     external_drag_lock: bool,
     last_shell_poll: Instant,
     last_taskbar_guard: Instant,
@@ -3335,9 +3459,16 @@ impl ZlyApp {
                 };
                 self.state.settings.liquid_percent = next;
                 self.state.settings.dock_liquid_percent = next;
+                self.state.settings.popover_glass_percent = next;
                 save_settings(&self.state.settings);
                 self.state.sync_backdrop_worker();
                 self.mark_all_dirty();
+            }
+            DesktopMenuAction::ToggleRecycleBin => {
+                let next_hidden = !Win32Shell::is_recycle_bin_hidden();
+                Win32Shell::set_recycle_bin_hidden(next_hidden);
+                self.desktop_menu_dirty = true;
+                self.state.dirty = true;
             }
             DesktopMenuAction::OpenZlySettings => self.show_spotlight(true),
             DesktopMenuAction::OpenPersonalize => {
@@ -3391,34 +3522,58 @@ impl ZlyApp {
             0.5
         };
 
-        // Grab live snapshot of the window's screen rectangle (< 1.5ms), THEN minimize the real HWND!
+        // Grab crisp live snapshot of the window BEFORE minimizing it!
         let snap = zly_win32::LiveBackdropCapturer::new()
             .and_then(|mut cap| cap.capture_region(wx, wy, ww as u32, wh as u32));
-        Win32Shell::minimize_window_instant(hwnd_raw);
 
         if let (Some((sw, sh, rgba)), Some(core), Some(go)) =
             (snap, &mut self.gpu_core, &mut self.genie_overlay)
         {
+            let sf = go.window.scale_factor() as f32;
             core.renderer
                 .upload_genie_snapshot(&core.device, &core.queue, sw, sh, &rgba);
+            let win_rect = [
+                (wx - metrics.mon_x) as f32,
+                (wy - metrics.mon_y) as f32,
+                ww as f32,
+                wh as f32,
+            ];
             self.active_genie = Some(ActiveExternalGenie {
-                win_rect_phys: [
-                    (wx - metrics.mon_x) as f32,
-                    (wy - metrics.mon_y) as f32,
-                    ww as f32,
-                    wh as f32,
-                ],
+                win_rect_phys: win_rect,
                 target_dock_x_norm,
-                progress: 0.01,
+                progress: 0.002,
             });
+            // Pre-render Frame 0 (exact 1:1 match to the real window) & uncloak BEFORE minimizing
+            // the real HWND with `DWMWA_TRANSITIONS_FORCEDISABLED = 1` -> ZERO double-window ghost!
+            go.scene.quads.clear();
+            go.scene.icon_sprites.clear();
+            go.scene.preview_sprite = None;
+            go.scene.texts.clear();
+            go.scene.caret = None;
+            go.scene.scale_factor = sf;
+            go.scene.clear_color = [0.0, 0.0, 0.0, 0.0];
+            go.scene.win_anim = [1.0, 1.0, 0.002, target_dock_x_norm];
+            go.scene.genie_sprite = Some(UiSprite {
+                rect: win_rect,
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                clip_rect: FULL_CLIP,
+                params: [10.0 * sf, 1.0, 1.0, 0.0], // params.z = 1.0 -> exact per-window S-curve Genie!
+            });
+            go.render_and_present(core);
             go.set_shown(true);
+            Win32Shell::minimize_window_instant(hwnd_raw);
             go.window.request_redraw();
+        } else {
+            Win32Shell::minimize_window_instant(hwnd_raw);
         }
     }
 
-    /// Synchronizes the floating macOS Traffic-Light (`● ● ●`) bar onto the active external app!
+    /// Synchronizes the pure transparent Apple macOS Top-Left Traffic-Light (`● ● ●`) bar
+    /// onto the active external app (ZERO black band, ZERO white border — identical to Settings!).
     fn sync_window_chrome(&mut self) {
-        let enabled = self.state.settings.enable_macos_window_chrome && !self.game_yield_active;
+        let enabled = self.state.settings.enable_macos_window_chrome
+            && !self.game_yield_active
+            && self.active_genie.is_none();
         if !enabled {
             if let Some(wc) = &mut self.win_chrome {
                 wc.set_shown(false);
@@ -3430,7 +3585,6 @@ impl ZlyApp {
         let fg = Win32Shell::foreground_hwnd_raw();
         let eligible = Win32Shell::is_chrome_eligible_window(fg, &hwnds);
         if !eligible {
-            // Keep visible briefly if user is hovering the chrome bar itself; otherwise hide cleanly
             if !self.win_chrome_state.hovered {
                 if let Some(wc) = &mut self.win_chrome {
                     wc.set_shown(false);
@@ -3439,15 +3593,14 @@ impl ZlyApp {
             }
             return;
         }
-        let Some([wx, wy, ww, _wh]) = Win32Shell::window_extended_frame_bounds(fg) else {
+        let Some([wx, wy, _ww, _wh]) = Win32Shell::window_extended_frame_bounds(fg) else {
             return;
         };
         if let Some(wc) = &mut self.win_chrome {
-            let cw = wc.size_phys[0] as i32;
             let sf = wc.window.scale_factor() as f32;
-            // Position neatly over Windows' native top-right caption buttons (`─ □ ×`)!
-            let nx = wx + ww - cw - (2.0 * sf).round() as i32;
-            let ny = wy + (2.0 * sf).round() as i32;
+            // Pure macOS TOP-LEFT placement (`wx + 10px, wy + 7px`), matching Zly Settings!
+            let nx = wx + (10.0 * sf).round() as i32;
+            let ny = wy + (7.0 * sf).round() as i32;
             let moved = wc.pos_phys[0] != nx || wc.pos_phys[1] != ny;
             if moved {
                 wc.window.set_outer_position(PhysicalPosition::new(nx, ny));
@@ -3544,6 +3697,7 @@ impl ZlyApp {
         Win32Shell::reset_macos_dwm_style_on_apps(&hwnds);
         Win32Shell::scrub_all_shell_popup_dwm_borders();
         self.guard.restore_taskbar_now();
+        self.guard.restore_win_arranging_now();
         self.guard.restore_work_area_now();
         event_loop.exit();
     }
@@ -3927,7 +4081,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         let init_dock_h = dock_window_height_log(&self.state.settings);
         let mut init_dock_state = DockState::new(640.0, init_dock_h);
         let init_running = Win32Shell::list_running_apps(&[spot_hwnd, tb_hwnd]);
-        init_dock_state.sync_running_apps(&init_running);
+        init_dock_state.sync_running_apps(&init_running, &self.state.settings);
         let (dock_w_log, dock_h_log) = init_dock_state
             .preferred_window_size_log(&self.state.settings, metrics.mon_w as f32 / sf);
         init_dock_state.width_log = dock_w_log;
@@ -3957,9 +4111,6 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         dock_win.set_outer_position(PhysicalPosition::new(dock_x, dock_y));
         let dock_hwnd = extract_hwnd(&dock_win);
         Win32Shell::configure_shell_overlay_window(dock_hwnd, true);
-        // Start Dock window click-through (`WS_EX_TRANSPARENT`) so empty areas above the pill
-        // NEVER block clicks or Desktop -> App file drag-and-drop!
-        Win32Shell::set_click_through(dock_hwnd, true);
         let mut dock_bundle =
             create_window_surface(&core, 2, dock_win, dock_hwnd, [dock_x, dock_y]);
         self.dock_state = init_dock_state;
@@ -4123,7 +4274,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         self.cc_state.volume = vol;
         self.cc_state.muted = muted;
         let running = Win32Shell::list_running_apps(&zly_hwnds);
-        self.dock_state.sync_running_apps(&running);
+        self.dock_state.sync_running_apps(&running, &self.state.settings);
 
         // Render Frame 1 offscreen on active windows, THEN uncloak & show -> ZERO startup white flash!
         let time_sec = self.state.start_time.elapsed().as_secs_f32();
@@ -4154,6 +4305,16 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             &mut dock_bundle.scene,
         );
         dock_bundle.render_and_present(&mut core);
+        // Immediately lock the Dock's kernel `SetWindowRgn` strictly to the visible Dock pill so
+        // 100% of empty transparent space above/beside the Dock is click-through from Frame 1!
+        let init_rgn = self.dock_state.idle_hit_region_phys(sf);
+        Win32Shell::set_window_hit_region(dock_hwnd, Some(init_rgn));
+        self.dock_hit_region = Some(Some(init_rgn));
+
+        if self.state.settings.block_windows_snap_bar {
+            self.guard.track_win_arranging();
+            Win32Shell::set_win_arranging(false);
+        }
 
         if self.state.settings.hide_native_taskbar {
             self.guard.arm();
@@ -4247,11 +4408,14 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             }
         }
 
-        // 0c. Live OS Cursor Dock Hover & Dynamic `WS_EX_TRANSPARENT` Click/Drag-Through Controller:
+        // 0c. Live OS Cursor Dock Hover & Hardware Kernel `SetWindowRgn` Click/Drag-Through:
         //     - Directly tracks OS cursor (`GetCursorPos`) so hover magnification works 100% reliably
         //       even when another app has focus!
-        //     - Keeps transparent areas above/beside the visible Dock pill 100% click-through &
-        //       OLE drag-and-drop-through (fixing Save buttons & Desktop->Antigravity file drops!).
+        //     - Restricts the Dock HWND's Win32 hit-test region (`SetWindowRgn(..., FALSE)`) strictly
+        //       to the visible Dock pill when idle (and `[0,0,0,0]` during external drags!), so EVERY
+        //       single transparent pixel above/beside the Dock literally DOES NOT EXIST to Windows
+        //       `win32k` — clicks on Save buttons, app bottom bars, and Desktop->App file drops pass
+        //       100.000% straight through with ZERO interference!
         if !self.game_yield_active
             && let Some(dk) = &self.dock
             && dk.visible
@@ -4265,16 +4429,10 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
 
             if !left_down {
                 self.external_drag_lock = false;
-            } else if !on_dock && self.dock_click_through {
+            } else if !on_dock && !self.dock_state.hovered {
                 // User pressed mouse button OUTSIDE Dock (e.g. dragging a file from Desktop to Antigravity)
-                // -> keep Dock 100% transparent to drag-and-drop until mouse button is released!
+                // -> collapse Dock hit region to 0x0 until mouse button is released!
                 self.external_drag_lock = true;
-            }
-
-            let want_click_through = !on_dock || self.external_drag_lock;
-            if want_click_through != self.dock_click_through {
-                Win32Shell::set_click_through(dk.hwnd_raw, want_click_through);
-                self.dock_click_through = want_click_through;
             }
 
             if on_dock && !self.external_drag_lock {
@@ -4288,6 +4446,22 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             } else if self.dock_state.hovered {
                 self.dock_state.hovered = false;
                 self.dock_dirty = true;
+            }
+
+            // Compute desired kernel hit-test region (ONLY updates `SetWindowRgn` when it changes!)
+            let scales_active = self.dock_state.scales.iter().any(|&v| v > 0.01)
+                || self.dock_state.bounce_timers.iter().any(|&v| v > 0.001)
+                || self.dock_state.preview_timer > 0.001;
+            let desired_rgn: Option<[i32; 4]> = if self.external_drag_lock {
+                Some([0, 0, 0, 0])
+            } else if self.dock_state.hovered || scales_active {
+                None // Full compact Dock window while hovered/animating so magnified icons + tooltip never clip!
+            } else {
+                Some(self.dock_state.idle_hit_region_phys(sf))
+            };
+            if self.dock_hit_region != Some(desired_rgn) {
+                Win32Shell::set_window_hit_region(dk.hwnd_raw, desired_rgn);
+                self.dock_hit_region = Some(desired_rgn);
             }
         }
         // 0d. Synchronize floating macOS Traffic-Light window controls onto the active external app!
@@ -4372,12 +4546,18 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 if self.state.settings.show_dock {
                     let running = Win32Shell::list_running_apps(&hwnds);
                     let prev_len = self.dock_state.items.len();
-                    self.dock_state.sync_running_apps(&running);
+                    self.dock_state
+                        .sync_running_apps(&running, &self.state.settings);
                     if self.dock_state.items.len() != prev_len {
                         self.sync_dock_window_bounds();
+                        self.dock_hit_region = None;
                     }
                     self.dock_dirty = true;
                 }
+
+                // Continuously ensure Windows 11 Toast Notifications / XAML popups keep `DWMWA_COLOR_NONE`
+                // so zero stray gray outer rectangle ever appears around newly spawned notifications!
+                Win32Shell::scrub_all_shell_popup_dwm_borders();
 
                 if self.state.settings.style_external_windows {
                     let pal = self.state.settings.palette();
@@ -4621,7 +4801,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                 rect: g.win_rect_phys,
                                 uv_rect: [0.0, 0.0, 1.0, 1.0],
                                 clip_rect: FULL_CLIP,
-                                params: [12.0 * sf, 1.0, 0.0, 0.0],
+                                params: [10.0 * sf, 1.0, 1.0, 0.0], // params.z = 1.0 -> exact per-window S-curve Genie!
                             });
                         }
                         go.render_and_present(core);
@@ -5296,6 +5476,33 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                     .platform
                                     .reveal_in_file_manager(Path::new(&path));
                             }
+                            DockMenuAction::RemoveFromDock(idx) => {
+                                if let Some(item) = self.dock_state.items.get(idx).cloned() {
+                                    match item.kind {
+                                        DockItemKind::Spotlight => {
+                                            self.state.settings.show_dock_spotlight = false;
+                                        }
+                                        DockItemKind::Settings => {
+                                            self.state.settings.show_dock_settings = false;
+                                        }
+                                        DockItemKind::PinnedApp { exe_path } => {
+                                            let key = exe_path.to_ascii_lowercase();
+                                            if !self.state.settings.hidden_pinned_apps.contains(&key) {
+                                                self.state.settings.hidden_pinned_apps.push(key);
+                                            }
+                                        }
+                                        DockItemKind::RunningApp { .. } => {}
+                                    }
+                                    save_settings(&self.state.settings);
+                                    let hwnds = self.all_zly_hwnds();
+                                    let running = Win32Shell::list_running_apps(&hwnds);
+                                    self.dock_state
+                                        .sync_running_apps(&running, &self.state.settings);
+                                    self.sync_dock_window_bounds();
+                                    self.dock_hit_region = None;
+                                    self.mark_all_dirty();
+                                }
+                            }
                         }
                     }
                 }
@@ -5548,6 +5755,15 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                             self.state.sync_backdrop_worker();
                             self.mark_all_dirty();
                         }
+                        SettingsDragSlider::PopoverGlass if self.state.popover_glass_track.w > 1.0 => {
+                            let f = ((lx - self.state.popover_glass_track.x)
+                                / self.state.popover_glass_track.w)
+                                .clamp(0.0, 1.0);
+                            self.state.settings.popover_glass_percent = (f * 100.0).round() as u8;
+                            save_settings(&self.state.settings);
+                            self.state.sync_backdrop_worker();
+                            self.mark_all_dirty();
+                        }
                         SettingsDragSlider::TopBarGlass if self.state.topbar_glass_track.w > 1.0 => {
                             let f = ((lx - self.state.topbar_glass_track.x)
                                 / self.state.topbar_glass_track.w)
@@ -5557,13 +5773,24 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                             self.topbar_dirty = true;
                             self.state.dirty = true;
                         }
+                        SettingsDragSlider::DockCapsule if self.state.dock_capsule_track.w > 1.0 => {
+                            let f = ((lx - self.state.dock_capsule_track.x)
+                                / self.state.dock_capsule_track.w)
+                                .clamp(0.0, 1.0);
+                            self.state.settings.dock_capsule_height = (50.0 + f * 58.0).round() as u8;
+                            save_settings(&self.state.settings);
+                            self.sync_dock_window_bounds();
+                            self.dock_hit_region = None;
+                            self.mark_all_dirty();
+                        }
                         SettingsDragSlider::DockSize if self.state.dock_size_track.w > 1.0 => {
                             let f = ((lx - self.state.dock_size_track.x)
                                 / self.state.dock_size_track.w)
                                 .clamp(0.0, 1.0);
-                            self.state.settings.dock_icon_size = (36.0 + f * 32.0).round() as u8;
+                            self.state.settings.dock_icon_size = (28.0 + f * 40.0).round() as u8;
                             save_settings(&self.state.settings);
                             self.sync_dock_window_bounds();
+                            self.dock_hit_region = None;
                             self.mark_all_dirty();
                         }
                         SettingsDragSlider::DockMag if self.state.dock_mag_track.w > 1.0 => {
@@ -5726,6 +5953,20 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                 self.mark_all_dirty();
                             }
                         }
+                        HitAction::SetPopoverGlassSlider => {
+                            self.state.dragging_settings_slider =
+                                Some(SettingsDragSlider::PopoverGlass);
+                            if self.state.popover_glass_track.w > 1.0 {
+                                let f = ((lx - self.state.popover_glass_track.x)
+                                    / self.state.popover_glass_track.w)
+                                    .clamp(0.0, 1.0);
+                                self.state.settings.popover_glass_percent =
+                                    (f * 100.0).round() as u8;
+                                save_settings(&self.state.settings);
+                                self.state.sync_backdrop_worker();
+                                self.mark_all_dirty();
+                            }
+                        }
                         HitAction::SetTopBarGlassSlider => {
                             self.state.dragging_settings_slider =
                                 Some(SettingsDragSlider::TopBarGlass);
@@ -5750,6 +5991,21 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                             self.dock_dirty = true;
                             self.state.dirty = true;
                         }
+                        HitAction::SetDockCapsuleSlider => {
+                            self.state.dragging_settings_slider =
+                                Some(SettingsDragSlider::DockCapsule);
+                            if self.state.dock_capsule_track.w > 1.0 {
+                                let f = ((lx - self.state.dock_capsule_track.x)
+                                    / self.state.dock_capsule_track.w)
+                                    .clamp(0.0, 1.0);
+                                self.state.settings.dock_capsule_height =
+                                    (50.0 + f * 58.0).round() as u8;
+                                save_settings(&self.state.settings);
+                                self.sync_dock_window_bounds();
+                                self.dock_hit_region = None;
+                                self.mark_all_dirty();
+                            }
+                        }
                         HitAction::SetDockSizeSlider => {
                             self.state.dragging_settings_slider =
                                 Some(SettingsDragSlider::DockSize);
@@ -5757,11 +6013,74 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                 let f = ((lx - self.state.dock_size_track.x)
                                     / self.state.dock_size_track.w)
                                     .clamp(0.0, 1.0);
-                                self.state.settings.dock_icon_size = (36.0 + f * 32.0).round() as u8;
+                                self.state.settings.dock_icon_size =
+                                    (28.0 + f * 40.0).round() as u8;
                                 save_settings(&self.state.settings);
                                 self.sync_dock_window_bounds();
+                                self.dock_hit_region = None;
                                 self.mark_all_dirty();
                             }
+                        }
+                        HitAction::ToggleDockSpotlightSetting => {
+                            self.state.settings.show_dock_spotlight =
+                                !self.state.settings.show_dock_spotlight;
+                            save_settings(&self.state.settings);
+                            let hwnds = self.all_zly_hwnds();
+                            let running = Win32Shell::list_running_apps(&hwnds);
+                            self.dock_state
+                                .sync_running_apps(&running, &self.state.settings);
+                            self.sync_dock_window_bounds();
+                            self.dock_hit_region = None;
+                            self.mark_all_dirty();
+                        }
+                        HitAction::ToggleDockSettingsIconSetting => {
+                            self.state.settings.show_dock_settings =
+                                !self.state.settings.show_dock_settings;
+                            save_settings(&self.state.settings);
+                            let hwnds = self.all_zly_hwnds();
+                            let running = Win32Shell::list_running_apps(&hwnds);
+                            self.dock_state
+                                .sync_running_apps(&running, &self.state.settings);
+                            self.sync_dock_window_bounds();
+                            self.dock_hit_region = None;
+                            self.mark_all_dirty();
+                        }
+                        HitAction::RestoreDockAppsSetting => {
+                            self.state.settings.show_dock_spotlight = true;
+                            self.state.settings.show_dock_settings = true;
+                            self.state.settings.hidden_pinned_apps.clear();
+                            save_settings(&self.state.settings);
+                            let hwnds = self.all_zly_hwnds();
+                            let running = Win32Shell::list_running_apps(&hwnds);
+                            self.dock_state
+                                .sync_running_apps(&running, &self.state.settings);
+                            self.sync_dock_window_bounds();
+                            self.dock_hit_region = None;
+                            self.state.show_toast("Restored all Dock items");
+                            self.mark_all_dirty();
+                        }
+                        HitAction::ToggleBlockSnapBarSetting => {
+                            self.state.settings.block_windows_snap_bar =
+                                !self.state.settings.block_windows_snap_bar;
+                            save_settings(&self.state.settings);
+                            if self.state.settings.block_windows_snap_bar {
+                                self.guard.track_win_arranging();
+                                Win32Shell::set_win_arranging(false);
+                            } else {
+                                Win32Shell::set_win_arranging(true);
+                            }
+                            self.state.dirty = true;
+                        }
+                        HitAction::ToggleRecycleBinSetting => {
+                            let next_hidden = !Win32Shell::is_recycle_bin_hidden();
+                            Win32Shell::set_recycle_bin_hidden(next_hidden);
+                            self.state.show_toast(if next_hidden {
+                                "Recycle Bin hidden from Desktop"
+                            } else {
+                                "Recycle Bin restored on Desktop"
+                            });
+                            self.desktop_menu_dirty = true;
+                            self.state.dirty = true;
                         }
                         HitAction::SetDockMagSlider => {
                             self.state.dragging_settings_slider =
@@ -5868,13 +6187,6 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                         HitAction::ToggleTopBarDateSetting => {
                             self.state.settings.show_topbar_date =
                                 !self.state.settings.show_topbar_date;
-                            save_settings(&self.state.settings);
-                            self.topbar_dirty = true;
-                            self.state.dirty = true;
-                        }
-                        HitAction::ToggleTopBarBatterySetting => {
-                            self.state.settings.show_topbar_battery =
-                                !self.state.settings.show_topbar_battery;
                             save_settings(&self.state.settings);
                             self.topbar_dirty = true;
                             self.state.dirty = true;
@@ -6280,6 +6592,7 @@ fn main() {
     let mut settings = load_settings();
     if safe_preview {
         settings.hide_native_taskbar = false;
+        settings.block_windows_snap_bar = false;
     }
     if let Some(g) = glass_override {
         settings.glass_mode = g;
@@ -6289,6 +6602,7 @@ fn main() {
     if let Some(pct) = liquid_override {
         settings.liquid_percent = pct;
         settings.dock_liquid_percent = pct;
+        settings.popover_glass_percent = pct;
         settings.glass_mode = if pct == 0 {
             GlassMode::Matte
         } else if pct >= 85 {
@@ -6469,7 +6783,7 @@ fn main() {
         let init_h = dock_window_height_log(&settings);
         let mut dk = DockState::new(760.0, init_h);
         let running = Win32Shell::list_running_apps(&[]);
-        dk.sync_running_apps(&running);
+        dk.sync_running_apps(&running, &settings);
         let (log_w, log_h) = dk.preferred_window_size_log(&settings, 1400.0);
         dk.width_log = log_w;
         dk.height_log = log_h;
@@ -6689,7 +7003,7 @@ fn main() {
         last_indexed_count: 0,
         last_fg_hwnd: 0,
         last_external_fg_hwnd: 0,
-        dock_click_through: true,
+        dock_hit_region: None,
         external_drag_lock: false,
         last_shell_poll: Instant::now(),
         last_taskbar_guard: Instant::now(),

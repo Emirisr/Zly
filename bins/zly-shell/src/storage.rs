@@ -179,13 +179,18 @@ pub struct UserSettings {
     pub glass_mode: GlassMode,
     /// Global Liquid Glass percentage (`0..=100`, default `28`).
     pub liquid_percent: u8,
-    /// Independent Dock Liquid Glass percentage (`0..=100`, default `28`).
+    /// Independent Dock Liquid Glass percentage (`0..=100`, default `38`).
     pub dock_liquid_percent: u8,
+    /// Independent Liquid Glass percentage for Top Bar popovers (Window Switcher, Control Center)
+    /// & Desktop Right-Click Menu (`0..=100`, default `60`).
+    pub popover_glass_percent: u8,
     /// Unified matte color palette applied across Spotlight, Top Bar, Control Center, Switcher & borders.
     pub surface_theme: SurfaceTheme,
     /// Dock matte tint palette (automatically synced when changing Shell theme, or customized independently).
     pub dock_theme: SurfaceTheme,
-    /// Dock base icon size in logical px (`36..=68`, default `48`).
+    /// Dock capsule bar height in logical px (`50..=108`, default `70`) — INDEPENDENT of icon size!
+    pub dock_capsule_height: u8,
+    /// Dock base icon size in logical px (`28..=68`, default `48`) — INDEPENDENT of Dock bar size!
     pub dock_icon_size: u8,
     /// Master toggle for Dock hover magnification (`true` by default).
     pub dock_mag_enabled: bool,
@@ -195,6 +200,12 @@ pub struct UserSettings {
     pub dock_mag_spread: u8,
     /// Dock hover icon lift height in logical px (`0..=20`, default `10`).
     pub dock_mag_lift: u8,
+    /// Whether the built-in Spotlight icon is shown in the Dock (removable!).
+    pub show_dock_spotlight: bool,
+    /// Whether the built-in Settings icon is shown in the Dock (removable!).
+    pub show_dock_settings: bool,
+    /// Lowercase labels/paths of pinned Dock apps hidden/removed by the user.
+    pub hidden_pinned_apps: Vec<String>,
     /// Dedicated calm Top Menu Bar glass translucency (`0..=100`, default `25` — zero white glare!).
     pub topbar_glass_percent: u8,
     pub show_topbar_battery: bool,
@@ -203,10 +214,12 @@ pub struct UserSettings {
     pub show_topbar: bool,
     pub show_dock: bool,
     pub hide_native_taskbar: bool,
+    /// Blocks Windows 11's top-of-screen Snap Bar drop-down when dragging windows near Top Bar.
+    pub block_windows_snap_bar: bool,
     pub style_external_windows: bool,
     /// Replaces Windows Desktop right-click with Zly's Liquid Glass Context Menu (Shift+RClick for Windows).
     pub enable_desktop_context_menu: bool,
-    /// Floats macOS Traffic-Light (`● ● ●`) window controls on the active app's title bar.
+    /// Floats macOS Traffic-Light (`● ● ●`) window controls on the active app's top-left title bar.
     pub enable_macos_window_chrome: bool,
     /// Plays real 12x24 curved macOS Genie minimize funnel into the Dock when minimizing windows.
     pub enable_genie_animation: bool,
@@ -219,13 +232,18 @@ impl Default for UserSettings {
             glass_mode: GlassMode::CarbonGlass,
             liquid_percent: 28,
             dock_liquid_percent: 38,
+            popover_glass_percent: 60,
             surface_theme: SurfaceTheme::AegisCarbon,
             dock_theme: SurfaceTheme::AegisCarbon,
+            dock_capsule_height: 70,
             dock_icon_size: 48,
             dock_mag_enabled: true,
             dock_magnification: 65,
             dock_mag_spread: 48,
             dock_mag_lift: 10,
+            show_dock_spotlight: true,
+            show_dock_settings: true,
+            hidden_pinned_apps: Vec::new(),
             topbar_glass_percent: 25,
             show_topbar_battery: true,
             show_topbar_date: true,
@@ -233,6 +251,7 @@ impl Default for UserSettings {
             show_topbar: true,
             show_dock: true,
             hide_native_taskbar: true,
+            block_windows_snap_bar: true,
             style_external_windows: false,
             enable_desktop_context_menu: true,
             enable_macos_window_chrome: true,
@@ -253,13 +272,18 @@ impl UserSettings {
     }
 
     #[inline]
+    pub fn popover_glass_mix(&self) -> f32 {
+        (self.popover_glass_percent as f32 / 100.0).clamp(0.0, 1.0)
+    }
+
+    #[inline]
     pub fn topbar_glass_mix(&self) -> f32 {
         (self.topbar_glass_percent as f32 / 100.0).clamp(0.0, 1.0)
     }
 
     #[inline]
     pub fn any_live_glass(&self) -> bool {
-        self.liquid_percent > 0 || self.dock_liquid_percent > 0
+        self.liquid_percent > 0 || self.dock_liquid_percent > 0 || self.popover_glass_percent > 0
     }
 
     #[inline]
@@ -312,14 +336,20 @@ pub fn load_settings() -> UserSettings {
                 "glass_mode" => s.glass_mode = GlassMode::from_str(v),
                 "liquid_percent" => s.liquid_percent = v.trim().parse::<u8>().unwrap_or(28).min(100),
                 "dock_liquid_percent" => {
-                    s.dock_liquid_percent = v.trim().parse::<u8>().unwrap_or(28).min(100)
+                    s.dock_liquid_percent = v.trim().parse::<u8>().unwrap_or(38).min(100)
+                }
+                "popover_glass_percent" => {
+                    s.popover_glass_percent = v.trim().parse::<u8>().unwrap_or(60).min(100)
                 }
                 "surface_theme" => {
                     s.surface_theme = SurfaceTheme::from_u8(v.trim().parse().unwrap_or(0))
                 }
                 "dock_theme" => s.dock_theme = SurfaceTheme::from_u8(v.trim().parse().unwrap_or(0)),
+                "dock_capsule_height" => {
+                    s.dock_capsule_height = v.trim().parse::<u8>().unwrap_or(70).clamp(50, 108)
+                }
                 "dock_icon_size" => {
-                    s.dock_icon_size = v.trim().parse::<u8>().unwrap_or(48).clamp(36, 68)
+                    s.dock_icon_size = v.trim().parse::<u8>().unwrap_or(48).clamp(28, 68)
                 }
                 "dock_mag_enabled" => s.dock_mag_enabled = b,
                 "dock_magnification" => {
@@ -331,6 +361,15 @@ pub fn load_settings() -> UserSettings {
                 "dock_mag_lift" => {
                     s.dock_mag_lift = v.trim().parse::<u8>().unwrap_or(10).min(20)
                 }
+                "show_dock_spotlight" => s.show_dock_spotlight = b,
+                "show_dock_settings" => s.show_dock_settings = b,
+                "hidden_pinned_apps" => {
+                    s.hidden_pinned_apps = v
+                        .split('|')
+                        .map(|x| x.trim().to_ascii_lowercase())
+                        .filter(|x| !x.is_empty())
+                        .collect();
+                }
                 "topbar_glass_percent" => {
                     s.topbar_glass_percent = v.trim().parse::<u8>().unwrap_or(25).min(100)
                 }
@@ -340,6 +379,7 @@ pub fn load_settings() -> UserSettings {
                 "show_topbar" => s.show_topbar = b,
                 "show_dock" => s.show_dock = b,
                 "hide_native_taskbar" if version >= 2 => s.hide_native_taskbar = b,
+                "block_windows_snap_bar" => s.block_windows_snap_bar = b,
                 "style_external_windows" if version >= 5 => s.style_external_windows = b,
                 "enable_desktop_context_menu" => s.enable_desktop_context_menu = b,
                 "enable_macos_window_chrome" => s.enable_macos_window_chrome = b,
@@ -354,19 +394,25 @@ pub fn load_settings() -> UserSettings {
 pub fn save_settings(s: &UserSettings) {
     let dir = config_dir();
     let _ = fs::create_dir_all(&dir);
+    let hidden_joined = s.hidden_pinned_apps.join("|");
     let body = format!(
-        "settings_version=6\nsquircle_icons={}\nglass_mode={}\nliquid_percent={}\ndock_liquid_percent={}\nsurface_theme={}\ndock_theme={}\ndock_icon_size={}\ndock_mag_enabled={}\ndock_magnification={}\ndock_mag_spread={}\ndock_mag_lift={}\ntopbar_glass_percent={}\nshow_topbar_battery={}\nshow_topbar_date={}\nshow_hidden={}\nshow_topbar={}\nshow_dock={}\nhide_native_taskbar={}\nstyle_external_windows={}\nenable_desktop_context_menu={}\nenable_macos_window_chrome={}\nenable_genie_animation={}\n",
+        "settings_version=7\nsquircle_icons={}\nglass_mode={}\nliquid_percent={}\ndock_liquid_percent={}\npopover_glass_percent={}\nsurface_theme={}\ndock_theme={}\ndock_capsule_height={}\ndock_icon_size={}\ndock_mag_enabled={}\ndock_magnification={}\ndock_mag_spread={}\ndock_mag_lift={}\nshow_dock_spotlight={}\nshow_dock_settings={}\nhidden_pinned_apps={}\ntopbar_glass_percent={}\nshow_topbar_battery={}\nshow_topbar_date={}\nshow_hidden={}\nshow_topbar={}\nshow_dock={}\nhide_native_taskbar={}\nblock_windows_snap_bar={}\nstyle_external_windows={}\nenable_desktop_context_menu={}\nenable_macos_window_chrome={}\nenable_genie_animation={}\n",
         if s.squircle_icons { 1 } else { 0 },
         s.glass_mode.as_u8(),
         s.liquid_percent,
         s.dock_liquid_percent,
+        s.popover_glass_percent,
         s.surface_theme.as_u8(),
         s.dock_theme.as_u8(),
+        s.dock_capsule_height,
         s.dock_icon_size,
         if s.dock_mag_enabled { 1 } else { 0 },
         s.dock_magnification,
         s.dock_mag_spread,
         s.dock_mag_lift,
+        if s.show_dock_spotlight { 1 } else { 0 },
+        if s.show_dock_settings { 1 } else { 0 },
+        hidden_joined,
         s.topbar_glass_percent,
         if s.show_topbar_battery { 1 } else { 0 },
         if s.show_topbar_date { 1 } else { 0 },
@@ -374,6 +420,7 @@ pub fn save_settings(s: &UserSettings) {
         if s.show_topbar { 1 } else { 0 },
         if s.show_dock { 1 } else { 0 },
         if s.hide_native_taskbar { 1 } else { 0 },
+        if s.block_windows_snap_bar { 1 } else { 0 },
         if s.style_external_windows { 1 } else { 0 },
         if s.enable_desktop_context_menu { 1 } else { 0 },
         if s.enable_macos_window_chrome { 1 } else { 0 },

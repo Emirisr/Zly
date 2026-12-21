@@ -68,27 +68,25 @@ fn apply_macos_window_transform(pos: vec2<f32>) -> vec2<f32> {
     let center = vp * 0.5;
     var p = center + (pos - center) * globals.win_anim.x;
 
-    // Authentic 2-Stage Curved Apple macOS Genie Funnel (rendered on a 12x24 subdivided mesh
-    // whenever `genie > 0.001` so curved edges bend like liquid silk with ZERO triangle tearing!)
+    // Authentic 2-Stage Curved Apple macOS Quartz Genie Funnel (12x24 subdivided mesh!)
     let g = clamp(globals.win_anim.z, 0.0, 1.0);
     if (g > 0.001) {
         let dock_x_norm = select(0.5, clamp(globals.win_anim.w, 0.06, 0.94), globals.win_anim.w > 0.001);
         let dock_x = vp.x * dock_x_norm;
-        let dock_y = vp.y - 16.0 * globals.scale;
+        let dock_y = vp.y - 14.0 * globals.scale;
 
+        let s1 = smoothstep(0.0, 0.46, g);
+        let s2 = smoothstep(0.26, 1.0, g);
         let ny = clamp(p.y / max(vp.y, 1.0), 0.0, 1.0);
-        let stage1 = smoothstep(0.0, 0.54, g);
-        let stage2 = smoothstep(0.22, 1.0, g);
+        let py = mix(mix(0.0, dock_y, s2 * s2), mix(vp.y, dock_y, s1), ny);
+        let corridor_t = clamp(py / max(dock_y, 1.0), 0.0, 1.0);
+        let s_curve = 0.5 - 0.5 * cos(3.14159265 * corridor_t);
+        let pinch = clamp(s_curve * s1, 0.0, 1.0);
 
-        // Smooth cubic S-curve waist profile pinching gracefully into the target Dock icon!
-        let waist = ny * ny * (3.0 - 2.0 * ny);
-        let funnel_w = mix(1.0, 0.07, stage1 * waist) * mix(1.0, 0.09, stage2 * stage2);
-        let axis_x = mix(center.x, dock_x, clamp(stage1 * waist * 0.85 + stage2 * 0.25, 0.0, 1.0));
-        p.x = axis_x + (p.x - center.x) * funnel_w;
-
-        let top_y = mix(0.0, dock_y, stage2 * stage2);
-        let bot_y = mix(vp.y, dock_y, smoothstep(0.0, 0.72, g));
-        p.y = mix(top_y, bot_y, ny);
+        let dock_half = 26.0 * globals.scale;
+        let nx = clamp(p.x / max(vp.x, 1.0), 0.0, 1.0);
+        let px = mix(mix(0.0, dock_x - dock_half, pinch), mix(vp.x, dock_x + dock_half, pinch), nx);
+        p = vec2<f32>(px, py);
     }
     return p;
 }

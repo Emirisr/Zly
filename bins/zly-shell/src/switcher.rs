@@ -103,7 +103,7 @@ impl SwitcherState {
         self.hits.clear();
 
         let s = scale;
-        let glass_mix = settings.global_glass_mix();
+        let glass_mix = settings.popover_glass_mix();
         let pal = settings.palette();
 
         scene.scale_factor = scale;

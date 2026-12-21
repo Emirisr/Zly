@@ -16,14 +16,15 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_NONE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
-    DwmExtendFrameIntoClientArea, DwmGetWindowAttribute, DwmSetWindowAttribute,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TEXT_COLOR, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_NONE,
+    DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmGetWindowAttribute,
+    DwmSetWindowAttribute,
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::Graphics::Gdi::{
-    CreateRoundRectRgn, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
-    SetWindowRgn,
+    CreateRectRgn, CreateRoundRectRgn, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint, SetWindowRgn,
 };
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
@@ -32,8 +33,8 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{
-    HKEY_CURRENT_USER, KEY_SET_VALUE, KEY_QUERY_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
-    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_SZ, RegCloseKey,
+    RegCreateKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
@@ -50,14 +51,15 @@ use windows::Win32::UI::Shell::{
     SHCNF_IDLIST, SHChangeNotify, SHQueryUserNotificationState,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, EnumWindows, FindWindowW, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
-    GetClassNameW, GetForegroundWindow, GetMessageW, GetParent, GetWindowLongW, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, HHOOK, HWND_TOPMOST, IsIconic, IsWindowVisible,
-    IsZoomed, MSG, MSLLHOOKSTRUCT, PostMessageW, PostThreadMessageW, SPI_SETWORKAREA,
-    SPIF_SENDCHANGE, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
-    SetWindowLongW, SetWindowPos, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
-    UnhookWindowsHookEx, WH_MOUSE_LL, WM_CLOSE, WM_HOTKEY, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    CallNextHookEx, EnumWindows, FindWindowExW, FindWindowW, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE,
+    GetAncestor, GetClassNameW, GetForegroundWindow, GetMessageW, GetParent, GetWindowLongW,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HHOOK, HWND_TOPMOST, IsIconic,
+    IsWindowVisible, IsZoomed, MSG, MSLLHOOKSTRUCT, PostMessageW, PostThreadMessageW,
+    SPI_GETWINARRANGING, SPI_SETWINARRANGING, SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_HIDE,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongW,
+    SetWindowPos, SetWindowsHookExW, ShowWindow, SystemParametersInfoW, UnhookWindowsHookEx,
+    WH_MOUSE_LL, WM_CLOSE, WM_COMMAND, WM_HOTKEY, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
     WS_THICKFRAME, WindowFromPoint,
 };
@@ -887,9 +889,36 @@ impl Win32Shell {
         grouped
     }
 
-    /// Toggles `WS_EX_TRANSPARENT` on a DirectComposition overlay window with ZERO visual redraw
-    /// and ZERO cursor flicker! When `click_through = true`, all mouse clicks, hover events, AND
-    /// OLE drag-and-drop pass 100% straight through to apps underneath (Antigravity, Chrome, etc.).
+    /// Applies a tight hardware `win32k` hit-test & clip region (`SetWindowRgn(..., FALSE)`)
+    /// to a `WS_EX_NOREDIRECTIONBITMAP` DirectComposition overlay window.
+    ///
+    /// Unlike `WS_EX_TRANSPARENT` (which Windows ignores unless `WS_EX_LAYERED` is also set —
+    /// and `WS_EX_LAYERED` is incompatible with `WS_EX_NOREDIRECTIONBITMAP`!), `SetWindowRgn`
+    /// gives 100.000% cross-process kernel-level click-through and OLE drag-and-drop pass-through
+    /// outside the exact visible Dock capsule! Pass `None` to restore the full window region.
+    pub fn set_window_hit_region(hwnd_raw: isize, rect: Option<[i32; 4]>) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_raw as *mut _);
+        unsafe {
+            match rect {
+                Some([l, t, r, b]) => {
+                    let hrgn = CreateRectRgn(l, t, r, b);
+                    if !hrgn.is_invalid() {
+                        // Windows takes ownership of `hrgn` when SetWindowRgn succeeds;
+                        // `bRedraw = false` guarantees ZERO repaint flicker!
+                        let _ = SetWindowRgn(hwnd, Some(hrgn), false);
+                    }
+                }
+                None => {
+                    let _ = SetWindowRgn(hwnd, None, false);
+                }
+            }
+        }
+    }
+
+    /// Toggles `WS_EX_TRANSPARENT` on a DirectComposition overlay window.
     pub fn set_click_through(hwnd_raw: isize, click_through: bool) {
         if hwnd_raw == 0 {
             return;
@@ -1065,9 +1094,13 @@ impl Win32Shell {
         }
     }
 
-    /// Scrubs any stale `DWMWA_BORDER_COLOR` / `DWMWA_CAPTION_COLOR` from ALL Windows shell
-    /// popups, XAML context menus, and notification toast host HWNDs (`Windows.UI.Core.CoreWindow`,
-    /// `ShellExperienceHost.exe`, `Xaml_WindowedPopupClass`, etc.) so zero stray black boxes remain!
+    /// Scrubs any DWM border rectangle from ALL Windows 11 transparent shell popups,
+    /// XAML context menus, and toast notification host HWNDs (`Windows.UI.Core.CoreWindow`,
+    /// `ShellExperienceHost.exe`, `Xaml_WindowedPopupClass`, etc.).
+    ///
+    /// CRITICAL: Transparent XAML hosts MUST receive `DWMWA_COLOR_NONE (0xFFFFFFFE)` —
+    /// NEVER `DWMWA_COLOR_DEFAULT (0xFFFFFFFF)`, which causes Windows 11 to draw a 1px
+    /// gray outer frame ~30px outside every Toast Notification!
     pub fn scrub_all_shell_popup_dwm_borders() {
         unsafe extern "system" fn scrub_proc(hwnd: HWND, _lparam: LPARAM) -> BOOL {
             let class = window_class_name(hwnd);
@@ -1094,13 +1127,14 @@ impl Win32Shell {
             });
 
             if is_shell_popup || is_shell_exe {
+                let none_border: u32 = 0xFFFF_FFFE; // DWMWA_COLOR_NONE — ZERO outer frame!
                 let default_color: u32 = 0xFFFF_FFFF; // DWMWA_COLOR_DEFAULT
                 unsafe {
                     let _ = DwmSetWindowAttribute(
                         hwnd,
                         DWMWA_BORDER_COLOR,
-                        &default_color as *const _ as *const _,
-                        std::mem::size_of_val(&default_color) as u32,
+                        &none_border as *const _ as *const _,
+                        std::mem::size_of_val(&none_border) as u32,
                     );
                     let _ = DwmSetWindowAttribute(
                         hwnd,
@@ -1189,13 +1223,30 @@ impl Win32Shell {
         }
     }
 
-    /// Minimizes an external application window immediately (paired with Zly's live Genie animation).
+    /// Minimizes an external application window instantaneously with ZERO Windows native
+    /// duplicate shrink animation (`DWMWA_TRANSITIONS_FORCEDISABLED = 1` during `SW_MINIMIZE`)
+    /// so Zly's 12x24 curved macOS Genie funnel is the ONLY animation on screen!
     pub fn minimize_window_instant(hwnd_raw: isize) {
         if hwnd_raw == 0 {
             return;
         }
+        let hwnd = HWND(hwnd_raw as *mut _);
+        let disable: BOOL = BOOL(1);
+        let enable: BOOL = BOOL(0);
         unsafe {
-            let _ = ShowWindow(HWND(hwnd_raw as *mut _), SW_MINIMIZE);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                &disable as *const _ as *const _,
+                std::mem::size_of::<BOOL>() as u32,
+            );
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                &enable as *const _ as *const _,
+                std::mem::size_of::<BOOL>() as u32,
+            );
         }
     }
 
@@ -1246,10 +1297,142 @@ impl Win32Shell {
         }
     }
 
-    /// Triggers a clean Windows Explorer desktop refresh (`SHChangeNotify`).
+    /// Triggers a clean Windows Explorer desktop refresh (`SHChangeNotify` + F5 `SHELLDLL_DefView`).
     pub fn refresh_desktop() {
         unsafe {
             SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+            // Send live Refresh (ID 28931) directly to the Desktop ShellView so icon hide/show
+            // (e.g. Recycle Bin toggle) takes effect visually in < 30ms!
+            if let Ok(progman) = FindWindowW(w!("Progman"), None)
+                && !progman.is_invalid()
+                && let Ok(defview) = FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), None)
+                && !defview.is_invalid()
+            {
+                let _ = PostMessageW(Some(defview), WM_COMMAND, WPARAM(28931), LPARAM(0));
+            }
+            unsafe extern "system" fn refresh_worker_proc(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+                if window_class_name(hwnd) == "WorkerW"
+                    && let Ok(defview) =
+                        unsafe { FindWindowExW(Some(hwnd), None, w!("SHELLDLL_DefView"), None) }
+                    && !defview.is_invalid()
+                {
+                    let _ = unsafe {
+                        PostMessageW(Some(defview), WM_COMMAND, WPARAM(28931), LPARAM(0))
+                    };
+                }
+                BOOL(1)
+            }
+            let _ = EnumWindows(Some(refresh_worker_proc), LPARAM(0));
+        }
+    }
+
+    /// Reads whether the Windows Desktop Recycle Bin icon is currently hidden via official HKCU override.
+    pub fn is_recycle_bin_hidden() -> bool {
+        unsafe {
+            let mut hkey = windows::Win32::System::Registry::HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons\NewStartPanel"),
+                Some(0),
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            )
+            .is_err()
+            {
+                return false;
+            }
+            let mut val: u32 = 0;
+            let mut sz: u32 = std::mem::size_of::<u32>() as u32;
+            let ok = RegQueryValueExW(
+                hkey,
+                w!("{645FF040-5081-101B-9F08-00AA002F954E}"),
+                None,
+                None,
+                Some(&mut val as *mut u32 as *mut u8),
+                Some(&mut sz),
+            )
+            .is_ok();
+            let _ = RegCloseKey(hkey);
+            ok && val != 0
+        }
+    }
+
+    /// Hides or shows the Windows Desktop Recycle Bin icon instantaneously via standard-user
+    /// HKCU Explorer policy override (ZERO Admin) and live-refreshes the Desktop!
+    pub fn set_recycle_bin_hidden(hidden: bool) -> bool {
+        let val: u32 = if hidden { 1 } else { 0 };
+        let bytes = val.to_le_bytes();
+        let mut any_ok = false;
+        for subkey in [
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons\NewStartPanel"),
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons\ClassicStartMenu"),
+        ] {
+            unsafe {
+                let mut hkey = windows::Win32::System::Registry::HKEY::default();
+                if RegCreateKeyW(HKEY_CURRENT_USER, subkey, &mut hkey).is_ok() {
+                    if RegSetValueExW(
+                        hkey,
+                        w!("{645FF040-5081-101B-9F08-00AA002F954E}"),
+                        Some(0),
+                        REG_DWORD,
+                        Some(&bytes),
+                    )
+                    .is_ok()
+                    {
+                        any_ok = true;
+                    }
+                    let _ = RegCloseKey(hkey);
+                }
+            }
+        }
+        if any_ok {
+            Self::refresh_desktop();
+        }
+        any_ok
+    }
+
+    /// Reads whether Windows Aero Snap / Top-Edge Snap Bar arrangement is currently enabled.
+    pub fn get_win_arranging() -> bool {
+        let mut enabled: BOOL = BOOL(1);
+        unsafe {
+            let _ = SystemParametersInfoW(
+                SPI_GETWINARRANGING,
+                0,
+                Some(&mut enabled as *mut _ as *mut _),
+                windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+        }
+        enabled.as_bool()
+    }
+
+    /// Enables or blocks Windows 11's top-of-screen Snap Bar overlay when dragging windows near
+    /// Zly's macOS Top Menu Bar (instant < 1ms effect via `SPI_SETWINARRANGING`, ZERO explorer restart!).
+    pub fn set_win_arranging(enabled: bool) {
+        unsafe {
+            let _ = SystemParametersInfoW(
+                SPI_SETWINARRANGING,
+                if enabled { 1 } else { 0 },
+                None,
+                SPIF_SENDCHANGE,
+            );
+            let mut hkey = windows::Win32::System::Registry::HKEY::default();
+            if RegCreateKeyW(
+                HKEY_CURRENT_USER,
+                w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"),
+                &mut hkey,
+            )
+            .is_ok()
+            {
+                let v: u32 = if enabled { 1 } else { 0 };
+                let _ = RegSetValueExW(
+                    hkey,
+                    w!("EnableSnapBar"),
+                    Some(0),
+                    REG_DWORD,
+                    Some(&v.to_le_bytes()),
+                );
+                let _ = RegCloseKey(hkey);
+            }
         }
     }
 

@@ -1,8 +1,9 @@
-//! Floating macOS Liquid Glass Traffic-Light Window Controls (`● ● ●`) Overlay.
+//! Pure Transparent Apple macOS Top-Left Traffic-Light Window Controls (`● ● ●`).
 //!
-//! Tracks the currently active foreground Windows 11 application window via
-//! `DWMWA_EXTENDED_FRAME_BOUNDS` with ZERO DLL injection, neatly overlaying Windows'
-//! native `─ □ ×` buttons with authentic Apple macOS Traffic-Light controls:
+//! Zero black bar, zero white outline capsule — just the 3 authentic Apple macOS circular
+//! Traffic Lights (identical to Zly Settings' top-left) floating directly at the top-left
+//! corner of ANY active Windows 11 application (Explorer, Chrome, YouTube, Antigravity, etc.)
+//! via `DWMWA_EXTENDED_FRAME_BOUNDS` with ZERO DLL injection!
 //! - Red (`×`): Close Window (`WM_CLOSE`)
 //! - Yellow (`−`): True 12x24 Curved macOS Genie Minimize into Dock!
 //! - Green (`+`): Toggle Maximize / Restore
@@ -11,8 +12,9 @@ use zly_gpu::{UiQuad, UiScene, srgb_rgba};
 
 use crate::storage::UserSettings;
 
-pub const CHROME_W_LOGICAL: f32 = 136.0; // Covers Windows' native 138px caption button strip cleanly!
-pub const CHROME_H_LOGICAL: f32 = 30.0;
+// Tightly wraps ONLY the 3 macOS dots (12px * 3 + 8px * 2 + small 6px margin) so nothing else is blocked!
+pub const CHROME_W_LOGICAL: f32 = 64.0;
+pub const CHROME_H_LOGICAL: f32 = 22.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChromeAction {
@@ -63,7 +65,7 @@ impl WindowChromeState {
     pub fn build_scene(
         &mut self,
         scale: f32,
-        settings: &UserSettings,
+        _settings: &UserSettings,
         win_rect_norm: [f32; 4],
         dcomp_active: bool,
         time_sec: f32,
@@ -78,76 +80,41 @@ impl WindowChromeState {
         self.hits.clear();
 
         let s = scale;
-        let glass_mix = settings.global_glass_mix().min(0.65);
-        let pal = settings.palette();
-
         scene.scale_factor = scale;
         scene.time_sec = time_sec;
         scene.cursor_px = [self.cursor_log[0] * s, self.cursor_log[1] * s];
         scene.win_anim = [1.0, 1.0, 0.0, 0.5];
         scene.win_rect_norm = win_rect_norm;
-        scene.glass_mode = if glass_mix > 0.005 { 1 } else { 0 };
-        scene.glass_mix = glass_mix;
+        scene.glass_mode = 0;
+        scene.glass_mix = 0.0;
+        // 100% pure transparent DirectComposition canvas — ZERO black bar, ZERO white border!
         scene.clear_color = if dcomp_active {
             [0.0, 0.0, 0.0, 0.0]
         } else {
-            [0.0056, 0.0056, 0.0070, 1.0]
+            [0.03, 0.03, 0.04, 1.0]
         };
 
-        // Sleek pill covering Windows' native caption controls on the active app's top-right corner
-        let pill_w = 78.0f32;
-        let pill_h = 24.0f32;
-        let pill_x = CHROME_W_LOGICAL - pill_w - 6.0;
-        let pill_y = (CHROME_H_LOGICAL - pill_h) * 0.5;
-
-        // Opaque backdrop strip right behind the native `- [] X` glyphs so Windows glyphs don't peek through
-        scene.quads.push(UiQuad::squircle(
-            0.0,
-            0.0,
-            CHROME_W_LOGICAL * s,
-            CHROME_H_LOGICAL * s,
-            6.0 * s,
-            srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
-            [0.0; 4],
-            0.0,
-            0.0,
-        ));
-
-        // Inner sculpted macOS Traffic-Light capsule
-        scene.quads.push(UiQuad::squircle(
-            pill_x * s,
-            pill_y * s,
-            pill_w * s,
-            pill_h * s,
-            12.0 * s,
-            srgb_rgba(pal.card[0], pal.card[1], pal.card[2], 1.0),
-            if self.hovered {
-                srgb_rgba(0xFF, 0xFF, 0xFF, 0.22)
-            } else {
-                srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
-            },
-            1.0 * s,
-            if glass_mix > 0.05 { 0.55 } else { 0.0 },
-        ));
-
-        // Iconic macOS Traffic Lights: Red (Close) · Yellow (Genie Minimize) · Green (Maximize)
+        // Authentic Apple macOS Traffic Lights: Red (Close) · Yellow (Genie Minimize) · Green (Maximize)
+        // Exact same 12px diameter & 8px gap as Zly's own Settings window top-left!
         let dots = [
             (0xFFu8, 0x5Fu8, 0x56u8, 8u32, ChromeAction::Close),
             (0xFF, 0xBD, 0x2E, 9u32, ChromeAction::MinimizeGenie),
             (0x27, 0xC9, 0x3F, 10u32, ChromeAction::MaximizeToggle),
         ];
 
+        let dsz = 12.0f32;
+        let gap = 8.0f32;
+        let start_x = 6.0f32;
+        let cy = CHROME_H_LOGICAL * 0.5;
+
         for (di, (r, g, b, glyph_kind, act)) in dots.into_iter().enumerate() {
-            let cx = pill_x + 17.0 + di as f32 * 22.0;
-            let cy = pill_y + pill_h * 0.5;
-            let dsz = 12.0f32;
-            let dx = cx - dsz * 0.5;
+            let dx = start_x + di as f32 * (dsz + gap);
             let dy = cy - dsz * 0.5;
 
             let hit = ChromeHit {
-                x: dx - 4.0,
+                x: dx - 3.0,
                 y: 0.0,
-                w: dsz + 8.0,
+                w: dsz + 6.0,
                 h: CHROME_H_LOGICAL,
                 action: act,
             };
@@ -159,8 +126,8 @@ impl WindowChromeState {
                 dsz * s,
                 dsz * s,
                 (dsz * 0.5) * s,
-                srgb_rgba(r, g, b, if self.hovered { 1.0 } else { 0.92 }),
-                srgb_rgba(0x00, 0x00, 0x00, 0.22),
+                srgb_rgba(r, g, b, if self.hovered { 1.0 } else { 0.94 }),
+                srgb_rgba(0x00, 0x00, 0x00, 0.24),
                 0.65 * s,
                 0.0,
             ));

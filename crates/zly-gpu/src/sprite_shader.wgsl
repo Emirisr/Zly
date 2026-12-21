@@ -51,30 +51,62 @@ fn lin_to_srgb(c: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(lin_to_srgb_ch(c.r), lin_to_srgb_ch(c.g), lin_to_srgb_ch(c.b));
 }
 
+fn apply_external_genie(c: vec2<f32>, rect: vec4<f32>) -> vec2<f32> {
+    let vp = globals.viewport;
+    let g = clamp(globals.win_anim.z, 0.0, 1.0);
+    let left0 = rect.x;
+    let right0 = rect.x + rect.z;
+    let top0 = rect.y;
+    let bot0 = rect.y + rect.w;
+
+    let dock_x_norm = select(0.5, clamp(globals.win_anim.w, 0.06, 0.94), globals.win_anim.w > 0.001);
+    let dock_x = vp.x * dock_x_norm;
+    let dock_half = 24.0 * globals.scale;
+    let dock_y = vp.y - 34.0 * globals.scale;
+
+    // Authentic 2-Stage Apple macOS Quartz Genie Funnel:
+    // Stage 1 (0.0..0.46): Bottom glides to Dock icon & walls pinch along a stationary S-curve channel.
+    // Stage 2 (0.26..1.0): Top slides gracefully down through the curved channel into the Dock icon.
+    let s1 = smoothstep(0.0, 0.46, g);
+    let s2 = smoothstep(0.26, 1.0, g);
+    let top_cur = mix(top0, dock_y, s2 * s2);
+    let bot_cur = mix(bot0, dock_y, s1);
+    let py = mix(top_cur, bot_cur, c.y);
+
+    let corridor_t = clamp((py - top0) / max(dock_y - top0, 1.0), 0.0, 1.0);
+    // Smooth cosine S-curve waist (C1-continuous at both top & bottom -> zero sharp kinks!)
+    let s_curve = 0.5 - 0.5 * cos(3.14159265 * corridor_t);
+    let pinch = clamp(s_curve * s1, 0.0, 1.0);
+
+    let left_cur = mix(left0, dock_x - dock_half, pinch);
+    let right_cur = mix(right0, dock_x + dock_half, pinch);
+    let px = mix(left_cur, right_cur, c.x);
+    return vec2<f32>(px, py);
+}
+
 fn apply_macos_window_transform(pos: vec2<f32>) -> vec2<f32> {
     let vp = globals.viewport;
     let center = vp * 0.5;
     var p = center + (pos - center) * globals.win_anim.x;
 
-    // 100% identical to `shader.wgsl` 12x24 curved Apple macOS Genie funnel!
     let g = clamp(globals.win_anim.z, 0.0, 1.0);
     if (g > 0.001) {
         let dock_x_norm = select(0.5, clamp(globals.win_anim.w, 0.06, 0.94), globals.win_anim.w > 0.001);
         let dock_x = vp.x * dock_x_norm;
-        let dock_y = vp.y - 16.0 * globals.scale;
+        let dock_y = vp.y - 14.0 * globals.scale;
 
+        let s1 = smoothstep(0.0, 0.46, g);
+        let s2 = smoothstep(0.26, 1.0, g);
         let ny = clamp(p.y / max(vp.y, 1.0), 0.0, 1.0);
-        let stage1 = smoothstep(0.0, 0.54, g);
-        let stage2 = smoothstep(0.22, 1.0, g);
+        let py = mix(mix(0.0, dock_y, s2 * s2), mix(vp.y, dock_y, s1), ny);
+        let corridor_t = clamp(py / max(dock_y, 1.0), 0.0, 1.0);
+        let s_curve = 0.5 - 0.5 * cos(3.14159265 * corridor_t);
+        let pinch = clamp(s_curve * s1, 0.0, 1.0);
 
-        let waist = ny * ny * (3.0 - 2.0 * ny);
-        let funnel_w = mix(1.0, 0.07, stage1 * waist) * mix(1.0, 0.09, stage2 * stage2);
-        let axis_x = mix(center.x, dock_x, clamp(stage1 * waist * 0.85 + stage2 * 0.25, 0.0, 1.0));
-        p.x = axis_x + (p.x - center.x) * funnel_w;
-
-        let top_y = mix(0.0, dock_y, stage2 * stage2);
-        let bot_y = mix(vp.y, dock_y, smoothstep(0.0, 0.72, g));
-        p.y = mix(top_y, bot_y, ny);
+        let dock_half = 26.0 * globals.scale;
+        let nx = clamp(p.x / max(vp.x, 1.0), 0.0, 1.0);
+        let px = mix(mix(0.0, dock_x - dock_half, pinch), mix(vp.x, dock_x + dock_half, pinch), nx);
+        p = vec2<f32>(px, py);
     }
     return p;
 }
@@ -105,7 +137,14 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: SpriteInstance) -> VertexOutpu
     let local_pos = raw_pos - (inst.rect.xy + half_size);
     let uv = mix(inst.uv_rect.xy, inst.uv_rect.zw, c);
 
-    let anim_pos = apply_macos_window_transform(raw_pos);
+    // When `inst.params.z > 0.5`, this sprite is a live external-app Genie snapshot inside the
+    // fullscreen overlay -> deform relative to the app's exact `inst.rect` (ZERO monitor-center shear!).
+    var anim_pos: vec2<f32>;
+    if (genie_active && inst.params.z > 0.5) {
+        anim_pos = apply_external_genie(c, inst.rect);
+    } else {
+        anim_pos = apply_macos_window_transform(raw_pos);
+    }
     let ndc_x = (anim_pos.x / globals.viewport.x) * 2.0 - 1.0;
     let ndc_y = 1.0 - (anim_pos.y / globals.viewport.y) * 2.0;
 

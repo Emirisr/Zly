@@ -21,8 +21,8 @@ const PILL_BOTTOM_MARGIN: f32 = 16.0; // Room for soft 3D floating ambient drop 
 const TOOLTIP_H: f32 = 24.0;
 const TOOLTIP_GAP: f32 = 12.0;
 
-pub const DOCK_MENU_W_LOGICAL: f32 = 216.0;
-pub const DOCK_MENU_H_LOGICAL: f32 = 148.0;
+pub const DOCK_MENU_W_LOGICAL: f32 = 224.0;
+pub const DOCK_MENU_H_LOGICAL: f32 = 178.0;
 const DOCK_MENU_PAD_X: f32 = 22.0; // Room for soft 3D floating drop shadow!
 const DOCK_MENU_PAD_BOT: f32 = 20.0;
 
@@ -35,20 +35,22 @@ pub fn dock_max_boost(settings: &UserSettings) -> f32 {
     if !settings.dock_mag_enabled || settings.dock_magnification == 0 {
         return 0.0;
     }
-    let base = (settings.dock_icon_size as f32).clamp(36.0, 68.0);
+    let base = (settings.dock_icon_size as f32).clamp(28.0, 68.0);
     let mag_factor = (settings.dock_magnification as f32 / 100.0).clamp(0.0, 1.0);
-    (base * 0.96).clamp(32.0, 60.0) * mag_factor
+    (base * 0.96).clamp(28.0, 60.0) * mag_factor
 }
 
-/// Computes a STABLE Dock logical window height based only on `dock_icon_size` (never resizes
-/// when sliding Magnification / Spread / Lift -> ZERO trembling!). All transparent pixels above
-/// the visible Dock pill are 100% `WS_EX_TRANSPARENT` click-through & drag-through!
+/// Computes a STABLE Dock logical window height based on BOTH `dock_capsule_height` and `dock_icon_size`.
+/// All transparent pixels above/beside the visible Dock pill are 100% excluded via kernel `SetWindowRgn`!
 pub fn dock_window_height_log(settings: &UserSettings) -> f32 {
-    let base = (settings.dock_icon_size as f32).clamp(36.0, 68.0);
-    let max_possible_boost = (base * 0.96).clamp(32.0, 60.0);
+    let base = (settings.dock_icon_size as f32).clamp(28.0, 68.0);
+    let cap_h = (settings.dock_capsule_height as f32).clamp(50.0, 108.0);
+    let max_possible_boost = (base * 0.96).clamp(28.0, 60.0);
     let max_possible_lift = 20.0f32;
+    let base_bottom_from_bot = PILL_BOTTOM_MARGIN + ((cap_h - base) * 0.5).max(10.0);
     let max_icon_top_from_bottom =
-        PILL_BOTTOM_MARGIN + 11.0 + base + max_possible_boost + max_possible_lift;
+        (base_bottom_from_bot + base + max_possible_boost + max_possible_lift)
+            .max(PILL_BOTTOM_MARGIN + cap_h + 12.0);
     (max_icon_top_from_bottom + TOOLTIP_GAP + TOOLTIP_H + 10.0).ceil()
 }
 
@@ -104,6 +106,7 @@ pub enum DockMenuAction {
     OpenOrFocus(usize),
     CloseRunning(isize),
     RevealPath(String),
+    RemoveFromDock(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -207,6 +210,16 @@ impl DockMenuState {
                 DockMenuAction::RevealPath(p.clone()),
             ));
         }
+        if matches!(
+            item.kind,
+            DockItemKind::Spotlight | DockItemKind::Settings | DockItemKind::PinnedApp { .. }
+        ) {
+            entries.push((
+                "Remove from Dock",
+                TEXT_DANGER,
+                DockMenuAction::RemoveFromDock(idx),
+            ));
+        }
 
         let mh = entries.len() as f32 * 30.0 + 12.0;
         let mw = DOCK_MENU_W_LOGICAL - DOCK_MENU_PAD_X * 2.0;
@@ -308,8 +321,26 @@ impl DockState {
             pinned_templates,
             running_order: Vec::with_capacity(16),
         };
-        st.sync_running_apps(&[]);
+        st.sync_running_apps(&[], &UserSettings::default());
         st
+    }
+
+    /// Returns the tight physical-pixel hit/clip region `[left, top, right, bottom]` strictly
+    /// wrapping the visible Dock capsule & resting icons so EVERY transparent pixel outside the
+    /// visible pill is 100% excluded from Windows `win32k` mouse hit-testing and drag-and-drop!
+    pub fn idle_hit_region_phys(&self, scale: f32) -> [i32; 4] {
+        let [px, py, pw, ph] = self.pill_rect_log;
+        let mut top = py - 4.0;
+        for r in &self.hit_rects {
+            if r.y - 2.0 < top {
+                top = r.y - 2.0;
+            }
+        }
+        let l = ((px - 8.0) * scale).floor().max(0.0) as i32;
+        let t = (top * scale).floor().max(0.0) as i32;
+        let r = ((px + pw + 8.0) * scale).ceil() as i32;
+        let b = ((py + ph + 14.0) * scale).ceil() as i32;
+        [l, t, r.max(l + 1), b.max(t + 1)]
     }
 
     pub fn trigger_launch_bounce(&mut self, idx: usize) {
@@ -345,21 +376,23 @@ impl DockState {
         settings: &UserSettings,
         max_mon_w_log: f32,
     ) -> (f32, f32) {
-        let base = (settings.dock_icon_size as f32).clamp(36.0, 68.0);
+        let base = (settings.dock_icon_size as f32).clamp(28.0, 68.0);
+        let cap_h = (settings.dock_capsule_height as f32).clamp(50.0, 108.0);
         // Reserve max wave room up-front so dragging Magnification sliders NEVER resizes or shakes the Dock!
-        let max_possible_boost = (base * 0.96).clamp(32.0, 60.0);
+        let max_possible_boost = (base * 0.96).clamp(28.0, 60.0);
         let count = self.items.len().max(1);
         let sep_count = self.items.iter().filter(|i| i.is_separator_before).count();
         let rest_icons = count as f32 * (base + ICON_GAP) - ICON_GAP + sep_count as f32 * 18.0;
-        let w = (rest_icons + 84.0 + max_possible_boost * 3.2)
-            .clamp(320.0, (max_mon_w_log - 16.0).max(400.0));
+        let extra_pad = (cap_h * 0.45).clamp(22.0, 48.0);
+        let w = (rest_icons + 64.0 + extra_pad + max_possible_boost * 3.2)
+            .clamp(280.0, (max_mon_w_log - 16.0).max(360.0));
         let h = dock_window_height_log(settings);
         (w.ceil(), h)
     }
 
-    /// Synchronizes running Windows apps while preserving STABLE icon slot order and animation
-    /// states (prevents 450ms Z-order polling from ever shuffling icons or jittering scales!).
-    pub fn sync_running_apps(&mut self, running: &[RunningAppInfo]) {
+    /// Synchronizes running Windows apps while preserving STABLE icon slot order and respecting
+    /// removable Spotlight / Settings / Pinned items in `settings`!
+    pub fn sync_running_apps(&mut self, running: &[RunningAppInfo], settings: &UserSettings) {
         let mut prev_state: HashMap<String, (f32, f32)> = HashMap::with_capacity(self.items.len());
         for (i, it) in self.items.iter().enumerate() {
             let sc = self.scales.get(i).copied().unwrap_or(0.0);
@@ -370,19 +403,30 @@ impl DockState {
         let mut next: Vec<DockItem> =
             Vec::with_capacity(self.pinned_templates.len() + running.len() + 2);
 
-        next.push(DockItem {
-            label: "Spotlight".to_owned(),
-            kind: DockItemKind::Spotlight,
-            running_hwnd: None,
-            is_focused: false,
-            icon_key: None,
-            glyph_kind: 1,
-            is_separator_before: false,
-        });
+        if settings.show_dock_spotlight {
+            next.push(DockItem {
+                label: "Spotlight".to_owned(),
+                kind: DockItemKind::Spotlight,
+                running_hwnd: None,
+                is_focused: false,
+                icon_key: None,
+                glyph_kind: 1,
+                is_separator_before: false,
+            });
+        }
 
         let mut matched_running = vec![false; running.len()];
 
         for (label, launch_path) in &self.pinned_templates {
+            let lbl_l = label.to_ascii_lowercase();
+            let path_l = launch_path.to_ascii_lowercase();
+            if settings
+                .hidden_pinned_apps
+                .iter()
+                .any(|h| h == &lbl_l || h == &path_l)
+            {
+                continue;
+            }
             let mut found_hwnd = None;
             let mut found_focused = false;
             for (ri, r) in running.iter().enumerate() {
@@ -439,21 +483,23 @@ impl DockState {
                     is_focused: r.is_focused,
                     icon_key: Some(r.exe_path.clone()),
                     glyph_kind: 3,
-                    is_separator_before: !added_sep,
+                    is_separator_before: !added_sep && !next.is_empty(),
                 });
                 added_sep = true;
             }
         }
 
-        next.push(DockItem {
-            label: "Settings".to_owned(),
-            kind: DockItemKind::Settings,
-            running_hwnd: None,
-            is_focused: false,
-            icon_key: None,
-            glyph_kind: 11,
-            is_separator_before: true,
-        });
+        if settings.show_dock_settings {
+            next.push(DockItem {
+                label: "Settings".to_owned(),
+                kind: DockItemKind::Settings,
+                running_hwnd: None,
+                is_focused: false,
+                icon_key: None,
+                glyph_kind: 11,
+                is_separator_before: !next.is_empty(),
+            });
+        }
 
         let mut new_scales = Vec::with_capacity(next.len());
         let mut new_bounces = Vec::with_capacity(next.len());
@@ -629,10 +675,11 @@ impl DockState {
             self.bounce_timers.resize(self.items.len(), 0.0);
         }
 
-        let base = (settings.dock_icon_size as f32).clamp(36.0, 68.0);
+        let base = (settings.dock_icon_size as f32).clamp(28.0, 68.0);
         let mag_factor = (settings.dock_magnification as f32 / 100.0).clamp(0.0, 1.0);
         let max_boost = dock_max_boost(settings);
-        let pill_h = base + 20.0;
+        // Independent Dock Capsule Bar height (separate from Icon Size!)
+        let pill_h = (settings.dock_capsule_height as f32).clamp(50.0, 108.0);
         let pill_y = self.height_log - pill_h - PILL_BOTTOM_MARGIN;
 
         let mut total_icons_w = 0.0f32;
@@ -646,13 +693,13 @@ impl DockState {
                 total_icons_w += ICON_GAP;
             }
         }
-        let pill_pad_x = 16.0f32;
+        let pill_pad_x = (pill_h * 0.24).clamp(14.0, 28.0);
         let max_pill_w = (self.width_log - 44.0).max(220.0); // Leave 22px each side for soft 3D shadow!
         let pill_w = (total_icons_w + pill_pad_x * 2.0).min(max_pill_w);
         let pill_x = (self.width_log - pill_w) * 0.5;
         self.pill_rect_log = [pill_x, pill_y, pill_w, pill_h];
         // Authentic organic macOS curved 3D glass capsule radius!
-        let pill_radius = (pill_h * 0.36).clamp(20.0, 28.0);
+        let pill_radius = (pill_h * 0.36).clamp(18.0, 34.0);
 
         // 1. Authentic 3D Sculpted Floating macOS Liquid Glass Capsule (100% solid at 0% Matte!)
         scene.quads.push(UiQuad::glass_capsule(
@@ -669,7 +716,8 @@ impl DockState {
 
         // 2. Render icons, separators & macOS running dots
         let mut cur_x = pill_x + (pill_w - total_icons_w) * 0.5;
-        let base_bottom_y = pill_y + pill_h - 11.0;
+        // Vertically center resting icons neatly inside custom-sized Dock capsule!
+        let base_bottom_y = pill_y + pill_h - ((pill_h - base) * 0.5).max(10.0);
         let mut hovered_tip: Option<(usize, f32, f32)> = None;
 
         for (i, item) in self.items.iter().enumerate() {

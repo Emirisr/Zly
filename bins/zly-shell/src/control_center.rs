@@ -118,7 +118,7 @@ impl ControlCenterState {
         let s = scale;
         let w = CC_W_LOGICAL * s;
         let h = CC_H_LOGICAL * s;
-        let glass_mix = settings.global_glass_mix();
+        let glass_mix = settings.popover_glass_mix();
         let pal = settings.palette();
 
         scene.scale_factor = scale;
