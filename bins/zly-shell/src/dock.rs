@@ -1,0 +1,935 @@
+//! Authentic macOS Tahoe 3D Curved Liquid Glass Floating Dock:
+//! - True 3D sculpted curved glass capsule (`UiQuad::glass_capsule`) with floating drop shadow,
+//!   optical Fresnel reflections, curved bevel refraction, and ZERO black corners!
+//! - Smooth finite-support raised-cosine macOS Magnification wave (`1.0x -> 1.9x`),
+//!   frame-rate-independent exponential smoothing, full vertical hover zone (zero drop-out
+//!   oscillation), and stable running-app slot ordering (ZERO jitter/trembling!).
+//! - Native 256x256 mipmapped Retina app icons + sleek translucent Spotlight/Settings icons
+//! - Guaranteed 12px clean air gap between the tallest magnified icon and the floating label pill
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use zly_gpu::{FULL_CLIP, GlassRenderer, UiQuad, UiScene, UiSprite, UiTextRun, srgb_rgba};
+use zly_win32::RunningAppInfo;
+
+use crate::icons::AsyncIconLoader;
+use crate::storage::UserSettings;
+
+const ICON_GAP: f32 = 10.0;
+const PILL_BOTTOM_MARGIN: f32 = 16.0; // Room for soft 3D floating ambient drop shadow!
+const TOOLTIP_H: f32 = 24.0;
+const TOOLTIP_GAP: f32 = 12.0;
+
+pub const DOCK_MENU_W_LOGICAL: f32 = 168.0;
+pub const DOCK_MENU_H_LOGICAL: f32 = 98.0;
+
+const TEXT_PRIMARY: [u8; 4] = [0xF4, 0xF4, 0xF5, 0xFF];
+const TEXT_DANGER: [u8; 4] = [0xF0, 0x71, 0x78, 0xFF];
+
+/// Maximum extra icon size (logical px) at the peak of the macOS magnification wave.
+#[inline]
+pub fn dock_max_boost(settings: &UserSettings) -> f32 {
+    let base = (settings.dock_icon_size as f32).clamp(36.0, 68.0);
+    let mag_factor = (settings.dock_magnification as f32 / 100.0).clamp(0.0, 1.0);
+    (base * 0.88).clamp(30.0, 52.0) * mag_factor
+}
+
+/// Computes the exact Dock logical window height for the user's current `dock_icon_size` & `dock_magnification`,
+/// guaranteeing room for the 3D drop shadow underneath + magnified icon pop + 12px air gap + floating label!
+pub fn dock_window_height_log(settings: &UserSettings) -> f32 {
+    let base = (settings.dock_icon_size as f32).clamp(36.0, 68.0);
+    let boost = dock_max_boost(settings);
+    let lift = 8.0 * (settings.dock_magnification as f32 / 100.0).clamp(0.0, 1.0);
+    let max_icon_top_from_bottom = PILL_BOTTOM_MARGIN + 11.0 + base + boost + lift;
+    (max_icon_top_from_bottom + TOOLTIP_GAP + TOOLTIP_H + 10.0).ceil()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DockItemKind {
+    Spotlight,
+    Settings,
+    PinnedApp { exe_path: String },
+    RunningApp { exe_path: String, hwnd: isize },
+}
+
+#[derive(Debug, Clone)]
+pub struct DockItem {
+    pub label: String,
+    pub kind: DockItemKind,
+    pub running_hwnd: Option<isize>,
+    pub is_focused: bool,
+    pub icon_key: Option<String>,
+    pub glyph_kind: u32,
+    pub is_separator_before: bool,
+}
+
+impl DockItem {
+    fn stable_id(&self) -> String {
+        match &self.kind {
+            DockItemKind::Spotlight => "__spotlight__".to_owned(),
+            DockItemKind::Settings => "__settings__".to_owned(),
+            DockItemKind::PinnedApp { exe_path } => format!("pin:{}", exe_path.to_ascii_lowercase()),
+            DockItemKind::RunningApp { exe_path, .. } => {
+                format!("run:{}", exe_path.to_ascii_lowercase())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DockHitRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub item_idx: usize,
+}
+
+impl DockHitRect {
+    pub fn contains(&self, px: f32, py: f32) -> bool {
+        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum DockMenuAction {
+    OpenOrFocus(usize),
+    CloseRunning(isize),
+    RevealPath(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct DockMenuRow {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub action: DockMenuAction,
+}
+
+impl DockMenuRow {
+    pub fn contains(&self, px: f32, py: f32) -> bool {
+        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+    }
+}
+
+/// Separate floating Right-Click Context Menu window for Dock icons.
+pub struct DockMenuState {
+    pub item: Option<(usize, DockItem)>,
+    pub cursor_log: [f32; 2],
+    pub hovered: bool,
+    pub rows: Vec<DockMenuRow>,
+}
+
+impl DockMenuState {
+    pub fn new() -> Self {
+        Self {
+            item: None,
+            cursor_log: [-100.0, -100.0],
+            hovered: false,
+            rows: Vec::with_capacity(4),
+        }
+    }
+
+    pub fn open_for(&mut self, idx: usize, item: DockItem) {
+        self.item = Some((idx, item));
+        self.rows.clear();
+    }
+
+    pub fn hit_test(&self, lx: f32, ly: f32) -> Option<DockMenuAction> {
+        self.rows
+            .iter()
+            .find(|r| r.contains(lx, ly))
+            .map(|r| r.action.clone())
+    }
+
+    pub fn build_scene(
+        &mut self,
+        scale: f32,
+        settings: &UserSettings,
+        win_rect_norm: [f32; 4],
+        dcomp_active: bool,
+        time_sec: f32,
+        scene: &mut UiScene,
+    ) {
+        scene.quads.clear();
+        scene.icon_sprites.clear();
+        scene.preview_sprite = None;
+        scene.texts.clear();
+        scene.caret = None;
+        self.rows.clear();
+
+        let s = scale;
+        let mix = settings.dock_glass_mix();
+        let pal = settings.dock_theme.palette();
+
+        scene.scale_factor = scale;
+        scene.time_sec = time_sec;
+        scene.cursor_px = [self.cursor_log[0] * s, self.cursor_log[1] * s];
+        scene.win_anim = [1.0, 1.0, 0.0, 0.0];
+        scene.win_rect_norm = win_rect_norm;
+        scene.glass_mode = if mix > 0.005 { 1 } else { 0 };
+        scene.glass_mix = mix;
+        scene.clear_color = if dcomp_active {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            [0.0056, 0.0056, 0.0070, 1.0]
+        };
+
+        let Some((idx, ref item)) = self.item else {
+            return;
+        };
+
+        let mut entries: Vec<(&str, [u8; 4], DockMenuAction)> = vec![(
+            if item.running_hwnd.is_some() {
+                "Focus Window"
+            } else {
+                "Open"
+            },
+            TEXT_PRIMARY,
+            DockMenuAction::OpenOrFocus(idx),
+        )];
+        if let Some(hwnd) = item.running_hwnd {
+            entries.push(("Close App", TEXT_DANGER, DockMenuAction::CloseRunning(hwnd)));
+        }
+        if let Some(ref p) = item.icon_key {
+            entries.push((
+                "Show in Explorer",
+                TEXT_PRIMARY,
+                DockMenuAction::RevealPath(p.clone()),
+            ));
+        }
+
+        let mh = entries.len() as f32 * 28.0 + 10.0;
+        let my = (DOCK_MENU_H_LOGICAL - mh).max(0.0);
+
+        scene.quads.push(UiQuad::squircle(
+            0.0,
+            my * s,
+            DOCK_MENU_W_LOGICAL * s,
+            mh * s,
+            11.0 * s,
+            srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
+            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
+            1.0 * s,
+            if mix > 0.005 { 0.90 } else { 0.0 },
+        ));
+
+        let mut ry = my + 5.0;
+        for (label, color, action) in entries {
+            let row = DockMenuRow {
+                x: 5.0,
+                y: ry,
+                w: DOCK_MENU_W_LOGICAL - 10.0,
+                h: 26.0,
+                action,
+            };
+            let hov = self.hovered && row.contains(self.cursor_log[0], self.cursor_log[1]);
+            if hov {
+                let ha = if mix > 0.05 { 0.55 } else { 1.0 };
+                scene.quads.push(UiQuad::squircle(
+                    row.x * s,
+                    row.y * s,
+                    row.w * s,
+                    row.h * s,
+                    6.0 * s,
+                    srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], ha),
+                    srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], ha),
+                    1.0 * s,
+                    0.0,
+                ));
+            }
+            scene.texts.push(UiTextRun::single_line(
+                label.to_owned(),
+                (row.x + 10.0) * s,
+                (row.y + 5.0) * s,
+                (row.w - 16.0) * s,
+                12.5 * s,
+                16.0 * s,
+                color,
+            ));
+            self.rows.push(row);
+            ry += 28.0;
+        }
+    }
+}
+
+pub struct DockState {
+    pub width_log: f32,
+    pub height_log: f32,
+    pub cursor_log: [f32; 2],
+    pub smooth_cursor_x: f32,
+    pub was_hovered: bool,
+    pub hovered: bool,
+    pub items: Vec<DockItem>,
+    pub scales: Vec<f32>,
+    /// Smooth macOS launch bounce phase (`0.0` = idle, `> 0.0` = decaying sinusoidal bounce).
+    pub bounce_timers: Vec<f32>,
+    pub hit_rects: Vec<DockHitRect>,
+    pinned_templates: Vec<(String, String)>,
+    /// Preserves stable slot order for unpinned running apps across Z-order changes!
+    running_order: Vec<String>,
+}
+
+impl DockState {
+    pub fn new(width_log: f32, height_log: f32) -> Self {
+        let pinned_templates = discover_default_pinned_apps();
+        let mut st = Self {
+            width_log,
+            height_log,
+            cursor_log: [-100.0, -100.0],
+            smooth_cursor_x: -100.0,
+            was_hovered: false,
+            hovered: false,
+            items: Vec::with_capacity(24),
+            scales: Vec::with_capacity(24),
+            bounce_timers: Vec::with_capacity(24),
+            hit_rects: Vec::with_capacity(24),
+            pinned_templates,
+            running_order: Vec::with_capacity(16),
+        };
+        st.sync_running_apps(&[]);
+        st
+    }
+
+    pub fn trigger_launch_bounce(&mut self, idx: usize) {
+        if idx < self.bounce_timers.len() {
+            self.bounce_timers[idx] = 0.65;
+        }
+    }
+
+    pub fn preferred_window_size_log(
+        &self,
+        settings: &UserSettings,
+        max_mon_w_log: f32,
+    ) -> (f32, f32) {
+        let base = (settings.dock_icon_size as f32).clamp(36.0, 68.0);
+        let boost = dock_max_boost(settings);
+        let count = self.items.len().max(1);
+        let sep_count = self.items.iter().filter(|i| i.is_separator_before).count();
+        let rest_icons = count as f32 * (base + ICON_GAP) - ICON_GAP + sep_count as f32 * 18.0;
+        // Generous horizontal room for 3D drop shadow (22px each side) + raised-cosine wave expansion
+        let w = (rest_icons + 84.0 + boost * 3.4)
+            .clamp(320.0, (max_mon_w_log - 16.0).max(400.0));
+        let h = dock_window_height_log(settings);
+        (w.ceil(), h)
+    }
+
+    /// Synchronizes running Windows apps while preserving STABLE icon slot order and animation
+    /// states (prevents 450ms Z-order polling from ever shuffling icons or jittering scales!).
+    pub fn sync_running_apps(&mut self, running: &[RunningAppInfo]) {
+        let mut prev_state: HashMap<String, (f32, f32)> = HashMap::with_capacity(self.items.len());
+        for (i, it) in self.items.iter().enumerate() {
+            let sc = self.scales.get(i).copied().unwrap_or(0.0);
+            let bt = self.bounce_timers.get(i).copied().unwrap_or(0.0);
+            prev_state.insert(it.stable_id(), (sc, bt));
+        }
+
+        let mut next: Vec<DockItem> =
+            Vec::with_capacity(self.pinned_templates.len() + running.len() + 2);
+
+        next.push(DockItem {
+            label: "Spotlight".to_owned(),
+            kind: DockItemKind::Spotlight,
+            running_hwnd: None,
+            is_focused: false,
+            icon_key: None,
+            glyph_kind: 1,
+            is_separator_before: false,
+        });
+
+        let mut matched_running = vec![false; running.len()];
+
+        for (label, launch_path) in &self.pinned_templates {
+            let mut found_hwnd = None;
+            let mut found_focused = false;
+            for (ri, r) in running.iter().enumerate() {
+                if !matched_running[ri] && pinned_matches_running(label, launch_path, r) {
+                    matched_running[ri] = true;
+                    found_hwnd = Some(r.hwnd);
+                    found_focused = r.is_focused;
+                    break;
+                }
+            }
+            next.push(DockItem {
+                label: label.clone(),
+                kind: DockItemKind::PinnedApp {
+                    exe_path: launch_path.clone(),
+                },
+                running_hwnd: found_hwnd,
+                is_focused: found_focused,
+                icon_key: Some(launch_path.clone()),
+                glyph_kind: 3,
+                is_separator_before: false,
+            });
+        }
+
+        // Collect unmatched running apps and preserve their existing slot order (never shuffle on focus!)
+        let mut live_unpinned: HashMap<String, &RunningAppInfo> = HashMap::new();
+        for (ri, r) in running.iter().enumerate() {
+            if !matched_running[ri] {
+                live_unpinned.insert(r.exe_path.to_ascii_lowercase(), r);
+            }
+        }
+        self.running_order.retain(|k| live_unpinned.contains_key(k));
+        for (ri, r) in running.iter().enumerate() {
+            if !matched_running[ri] {
+                let k = r.exe_path.to_ascii_lowercase();
+                if !self.running_order.contains(&k) {
+                    self.running_order.push(k);
+                }
+            }
+        }
+
+        let mut added_sep = false;
+        for key in &self.running_order {
+            if next.len() >= 20 {
+                break;
+            }
+            if let Some(r) = live_unpinned.get(key) {
+                next.push(DockItem {
+                    label: r.app_name.clone(),
+                    kind: DockItemKind::RunningApp {
+                        exe_path: r.exe_path.clone(),
+                        hwnd: r.hwnd,
+                    },
+                    running_hwnd: Some(r.hwnd),
+                    is_focused: r.is_focused,
+                    icon_key: Some(r.exe_path.clone()),
+                    glyph_kind: 3,
+                    is_separator_before: !added_sep,
+                });
+                added_sep = true;
+            }
+        }
+
+        next.push(DockItem {
+            label: "Settings".to_owned(),
+            kind: DockItemKind::Settings,
+            running_hwnd: None,
+            is_focused: false,
+            icon_key: None,
+            glyph_kind: 11,
+            is_separator_before: true,
+        });
+
+        let mut new_scales = Vec::with_capacity(next.len());
+        let mut new_bounces = Vec::with_capacity(next.len());
+        for it in &next {
+            let (sc, bt) = prev_state.get(&it.stable_id()).copied().unwrap_or((0.0, 0.0));
+            new_scales.push(sc);
+            new_bounces.push(bt);
+        }
+
+        self.scales = new_scales;
+        self.bounce_timers = new_bounces;
+        self.items = next;
+    }
+
+    /// Advances smooth raised-cosine macOS magnification & launch bounce animations.
+    /// Frame-rate-independent exponential smoothing (`1 - exp(-k*dt)`), finite support
+    /// (distant icons stay 100% locked at 0.0 -> ZERO trembling), and full vertical hover zone!
+    pub fn tick_animation(&mut self, dt: f32, settings: &UserSettings) -> bool {
+        if self.scales.len() != self.items.len() {
+            self.scales.resize(self.items.len(), 0.0);
+            self.bounce_timers.resize(self.items.len(), 0.0);
+        }
+        let count = self.items.len();
+        if count == 0 {
+            return false;
+        }
+
+        let dt = dt.clamp(0.0005, 0.05);
+        let smooth_alpha = 1.0 - (-22.0 * dt).exp();
+        let cursor_alpha = 1.0 - (-34.0 * dt).exp();
+
+        if self.hovered {
+            if !self.was_hovered {
+                self.smooth_cursor_x = self.cursor_log[0];
+            } else {
+                self.smooth_cursor_x += (self.cursor_log[0] - self.smooth_cursor_x) * cursor_alpha;
+            }
+        }
+        self.was_hovered = self.hovered;
+
+        let base = (settings.dock_icon_size as f32).clamp(36.0, 68.0);
+        let max_boost = dock_max_boost(settings);
+        let pill_h = base + 20.0;
+        let pill_y = self.height_log - pill_h - PILL_BOTTOM_MARGIN;
+        let sep_count = self.items.iter().filter(|i| i.is_separator_before).count();
+        let rest_total_w =
+            count as f32 * (base + ICON_GAP) - ICON_GAP + sep_count as f32 * 18.0;
+        let start_x = (self.width_log - rest_total_w) * 0.5;
+
+        // Generous full-height hover zone covering the entire magnified icon + lift (ZERO drop-out!)
+        let active_top_y = (pill_y - max_boost - 24.0).max(0.0);
+        let in_dock_y =
+            self.hovered && self.cursor_log[1] >= active_top_y && self.cursor_log[1] <= self.height_log;
+
+        // Finite-support raised-cosine kernel (exact 0.0 beyond ~2.15 icon widths -> zero distant jitter!)
+        let radius = base * 2.15;
+        let mut x = start_x;
+        let mut animating = false;
+
+        for i in 0..count {
+            if self.items[i].is_separator_before {
+                x += 18.0;
+            }
+            let cx = x + base * 0.5;
+            let target = if in_dock_y && settings.dock_magnification > 0 {
+                let dist = (self.smooth_cursor_x - cx).abs();
+                if dist < radius {
+                    let norm = dist / radius;
+                    let w = 0.5 * (1.0 + (std::f32::consts::PI * norm).cos());
+                    w.powf(1.22)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            let cur = self.scales[i];
+            let next = cur + (target - cur) * smooth_alpha;
+            if (next - target).abs() > 0.0015 {
+                self.scales[i] = next;
+                animating = true;
+            } else {
+                self.scales[i] = target;
+            }
+
+            if self.bounce_timers[i] > 0.0 {
+                self.bounce_timers[i] = (self.bounce_timers[i] - dt).max(0.0);
+                animating = true;
+            }
+            x += base + ICON_GAP;
+        }
+
+        animating
+    }
+
+    pub fn hit_test(&self, lx: f32, ly: f32) -> Option<usize> {
+        self.hit_rects
+            .iter()
+            .find(|r| r.contains(lx, ly))
+            .map(|r| r.item_idx)
+    }
+
+    pub fn icon_center_x(&self, idx: usize) -> f32 {
+        self.hit_rects
+            .iter()
+            .find(|r| r.item_idx == idx)
+            .map(|r| r.x + r.w * 0.5)
+            .unwrap_or(self.width_log * 0.5)
+    }
+
+    pub fn build_scene(
+        &mut self,
+        renderer: &GlassRenderer,
+        icon_loader: &mut AsyncIconLoader,
+        scale: f32,
+        settings: &UserSettings,
+        win_rect_norm: [f32; 4],
+        dcomp_active: bool,
+        time_sec: f32,
+        scene: &mut UiScene,
+    ) {
+        scene.quads.clear();
+        scene.icon_sprites.clear();
+        scene.preview_sprite = None;
+        scene.texts.clear();
+        scene.caret = None;
+        self.hit_rects.clear();
+
+        let s = scale;
+        let dock_mix = settings.dock_glass_mix();
+        let pal = settings.dock_theme.palette();
+
+        scene.scale_factor = scale;
+        scene.time_sec = time_sec;
+        scene.cursor_px = [self.cursor_log[0] * s, self.cursor_log[1] * s];
+        scene.win_anim = [1.0, 1.0, 0.0, 0.0];
+        scene.win_rect_norm = win_rect_norm;
+        scene.glass_mode = if dock_mix > 0.005 { 1 } else { 0 };
+        scene.glass_mix = dock_mix;
+        scene.clear_color = if dcomp_active {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            [0.0056, 0.0056, 0.0070, 1.0]
+        };
+
+        // In offscreen visual audit mode (`!dcomp_active`), draw the real wallpaper backdrop
+        // behind our transparent 3D glass capsule so the audit PNG shows real glass optics!
+        if !dcomp_active {
+            scene.quads.push(UiQuad::backdrop_preview(
+                self.width_log * s,
+                self.height_log * s,
+            ));
+        }
+
+        if self.items.is_empty() {
+            return;
+        }
+        if self.scales.len() != self.items.len() {
+            self.scales.resize(self.items.len(), 0.0);
+            self.bounce_timers.resize(self.items.len(), 0.0);
+        }
+
+        let base = (settings.dock_icon_size as f32).clamp(36.0, 68.0);
+        let mag_factor = (settings.dock_magnification as f32 / 100.0).clamp(0.0, 1.0);
+        let max_boost = dock_max_boost(settings);
+        let pill_h = base + 20.0;
+        let pill_y = self.height_log - pill_h - PILL_BOTTOM_MARGIN;
+
+        let mut total_icons_w = 0.0f32;
+        for (i, item) in self.items.iter().enumerate() {
+            if item.is_separator_before {
+                total_icons_w += 18.0;
+            }
+            let sz = base + max_boost * self.scales[i];
+            total_icons_w += sz;
+            if i + 1 < self.items.len() {
+                total_icons_w += ICON_GAP;
+            }
+        }
+        let pill_pad_x = 16.0f32;
+        let max_pill_w = (self.width_log - 44.0).max(220.0); // Leave 22px each side for soft 3D shadow!
+        let pill_w = (total_icons_w + pill_pad_x * 2.0).min(max_pill_w);
+        let pill_x = (self.width_log - pill_w) * 0.5;
+        // Authentic organic macOS curved 3D glass capsule radius!
+        let pill_radius = (pill_h * 0.36).clamp(20.0, 28.0);
+
+        // 1. Authentic 3D Sculpted Floating macOS Liquid Glass Capsule (with soft 3D shadow & curved rim!)
+        scene.quads.push(UiQuad::glass_capsule(
+            pill_x * s,
+            pill_y * s,
+            pill_w * s,
+            pill_h * s,
+            pill_radius * s,
+            srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 0.96),
+            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 0.90),
+            1.0 * s,
+            if dock_mix > 0.005 { 1.0 } else { 0.0 },
+        ));
+
+        // 2. Render icons, separators & macOS running dots
+        let mut cur_x = pill_x + (pill_w - total_icons_w) * 0.5;
+        let base_bottom_y = pill_y + pill_h - 11.0;
+        let mut hovered_tip: Option<(usize, f32, f32)> = None;
+
+        for (i, item) in self.items.iter().enumerate() {
+            if item.is_separator_before {
+                let sep_x = cur_x + 5.0;
+                scene.quads.push(UiQuad::squircle(
+                    sep_x * s,
+                    (pill_y + 13.0) * s,
+                    1.0 * s,
+                    (pill_h - 26.0) * s,
+                    0.5 * s,
+                    srgb_rgba(0xFF, 0xFF, 0xFF, if dock_mix > 0.25 { 0.22 } else { 0.14 }),
+                    [0.0; 4],
+                    0.0,
+                    0.0,
+                ));
+                cur_x += 18.0;
+            }
+
+            let mag = self.scales[i];
+            let sz = base + max_boost * mag;
+            let bounce_t = self.bounce_timers[i];
+            let bounce_y = if bounce_t > 0.0 {
+                ((bounce_t / 0.65) * std::f32::consts::PI * 2.0).sin().abs()
+                    * 16.0
+                    * (bounce_t / 0.65)
+            } else {
+                0.0
+            };
+            let lift = 8.0 * mag * mag_factor + bounce_y;
+            let ix = cur_x;
+            let iy = base_bottom_y - sz - lift;
+
+            let hit = DockHitRect {
+                x: ix - 4.0,
+                y: iy - 8.0,
+                w: sz + 8.0,
+                h: (pill_y + pill_h - iy) + 12.0,
+                item_idx: i,
+            };
+            if self.hovered && hit.contains(self.cursor_log[0], self.cursor_log[1]) {
+                hovered_tip = Some((i, ix + sz * 0.5, iy));
+            }
+            self.hit_rects.push(hit);
+
+            // Subtle grounded ambient shadow under each icon on the glass tray
+            let sh_w = sz * 0.72;
+            let sh_x = ix + (sz - sh_w) * 0.5;
+            let sh_y = pill_y + pill_h - 12.5;
+            scene.quads.push(UiQuad::squircle(
+                sh_x * s,
+                sh_y * s,
+                sh_w * s,
+                4.0 * s,
+                2.0 * s,
+                srgb_rgba(0x00, 0x00, 0x00, (0.20 * (1.0 - mag * 0.45)).max(0.06)),
+                [0.0; 4],
+                0.0,
+                0.0,
+            ));
+
+            let tile_rad = sz * 0.23;
+            if let Some(ref key) = item.icon_key {
+                if let Some(slot) = renderer.get_icon(key) {
+                    let uv = slot.uv_rect;
+                    if settings.squircle_icons {
+                        let tile_a = if dock_mix > 0.2 { 0.62 } else { 0.94 };
+                        scene.quads.push(UiQuad::squircle(
+                            ix * s,
+                            iy * s,
+                            sz * s,
+                            sz * s,
+                            tile_rad * s,
+                            srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], tile_a),
+                            srgb_rgba(0xFF, 0xFF, 0xFF, 0.14),
+                            1.0 * s,
+                            0.0,
+                        ));
+                        let pad = sz * 0.14;
+                        scene.icon_sprites.push(UiSprite {
+                            rect: [
+                                (ix + pad) * s,
+                                (iy + pad) * s,
+                                (sz - pad * 2.0) * s,
+                                (sz - pad * 2.0) * s,
+                            ],
+                            uv_rect: uv,
+                            clip_rect: FULL_CLIP,
+                            params: [tile_rad * 0.65 * s, 1.0, 0.0, 0.0],
+                        });
+                    } else {
+                        // Crisp full-size Retina 256x256 icon floating directly over 3D glass!
+                        scene.icon_sprites.push(UiSprite {
+                            rect: [ix * s, iy * s, sz * s, sz * s],
+                            uv_rect: uv,
+                            clip_rect: FULL_CLIP,
+                            params: [tile_rad * 0.72 * s, 1.0, 0.0, 0.0],
+                        });
+                    }
+                } else {
+                    icon_loader.request_icon(key);
+                    scene.quads.push(UiQuad::squircle(
+                        ix * s,
+                        iy * s,
+                        sz * s,
+                        sz * s,
+                        tile_rad * s,
+                        srgb_rgba(0x28, 0x28, 0x30, 0.68),
+                        srgb_rgba(0xFF, 0xFF, 0xFF, 0.16),
+                        1.0 * s,
+                        0.0,
+                    ));
+                    scene.quads.push(UiQuad::glyph(
+                        (ix + sz * 0.28) * s,
+                        (iy + sz * 0.28) * s,
+                        sz * 0.44 * s,
+                        item.glyph_kind,
+                        srgb_rgba(0xD4, 0xD4, 0xDC, 0.95),
+                    ));
+                }
+            } else {
+                // Sleek macOS-style brushed glass squircle icons for Spotlight & Settings
+                // (clean translucent tile + subtle crisp glass rim, ZERO pillowy bevel crease!)
+                let (bg_rgb, bdr_a) = if matches!(item.kind, DockItemKind::Spotlight) {
+                    ([0x28, 0x2A, 0x33], 0.22)
+                } else {
+                    ([0x30, 0x32, 0x3C], 0.22)
+                };
+                let tile_alpha = if dock_mix > 0.15 { 0.70 } else { 0.95 };
+                scene.quads.push(UiQuad::squircle(
+                    ix * s,
+                    iy * s,
+                    sz * s,
+                    sz * s,
+                    tile_rad * s,
+                    srgb_rgba(bg_rgb[0], bg_rgb[1], bg_rgb[2], tile_alpha),
+                    srgb_rgba(0xFF, 0xFF, 0xFF, bdr_a),
+                    1.0 * s,
+                    0.0,
+                ));
+                scene.quads.push(UiQuad::glyph(
+                    (ix + sz * 0.24) * s,
+                    (iy + sz * 0.24) * s,
+                    sz * 0.52 * s,
+                    item.glyph_kind,
+                    srgb_rgba(0xF4, 0xF4, 0xF5, 0.98),
+                ));
+            }
+
+            // Authentic macOS Running Indicator Dot right beneath open apps
+            if item.running_hwnd.is_some() {
+                let dot_w = if item.is_focused { 8.0 } else { 4.2 };
+                let dot_x = ix + (sz - dot_w) * 0.5;
+                let dot_y = pill_y + pill_h - 6.0;
+                scene.quads.push(UiQuad::squircle(
+                    dot_x * s,
+                    dot_y * s,
+                    dot_w * s,
+                    3.2 * s,
+                    1.6 * s,
+                    if item.is_focused {
+                        srgb_rgba(0xFF, 0xFF, 0xFF, 0.98)
+                    } else {
+                        srgb_rgba(0xC4, 0xC4, 0xCC, 0.85)
+                    },
+                    [0.0; 4],
+                    0.0,
+                    0.0,
+                ));
+            }
+
+            cur_x += sz + ICON_GAP;
+        }
+
+        // 3. Floating macOS Dock Label Pill — guaranteed 12px air gap above tallest magnified icon!
+        if let Some((idx, cx, icon_top_y)) = hovered_tip {
+            let label = &self.items[idx].label;
+            let tip_w = (label.len() as f32 * 7.6 + 24.0).clamp(62.0, 200.0);
+            let tip_x = (cx - tip_w * 0.5).clamp(8.0, self.width_log - tip_w - 8.0);
+            let tip_y = (icon_top_y - TOOLTIP_H - TOOLTIP_GAP).max(2.0);
+
+            scene.quads.push(UiQuad::squircle(
+                tip_x * s,
+                tip_y * s,
+                tip_w * s,
+                TOOLTIP_H * s,
+                8.0 * s,
+                srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], if dock_mix > 0.15 { 0.74 } else { 0.95 }),
+                srgb_rgba(0xFF, 0xFF, 0xFF, 0.18),
+                1.0 * s,
+                0.0,
+            ));
+            scene.texts.push(
+                UiTextRun::single_line(
+                    label.clone(),
+                    tip_x * s,
+                    (tip_y + 4.0) * s,
+                    tip_w * s,
+                    12.5 * s,
+                    16.0 * s,
+                    TEXT_PRIMARY,
+                )
+                .centered(),
+            );
+        }
+    }
+}
+
+fn pinned_matches_running(pin_label: &str, pin_path: &str, run: &RunningAppInfo) -> bool {
+    let p_path = pin_path.to_ascii_lowercase();
+    let r_exe = run.exe_path.to_ascii_lowercase();
+    if p_path == r_exe {
+        return true;
+    }
+    let p_lbl = pin_label.to_ascii_lowercase();
+    let r_name = run.app_name.to_ascii_lowercase();
+    let r_stem = Path::new(&r_exe)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if p_lbl == r_name || p_lbl == r_stem {
+        return true;
+    }
+    if p_lbl.contains("file explorer") && r_stem == "explorer" {
+        return true;
+    }
+    if p_lbl.contains("chrome") && r_stem == "chrome" {
+        return true;
+    }
+    if p_lbl.contains("edge") && r_stem == "msedge" {
+        return true;
+    }
+    if p_lbl.contains("antigravity") && r_stem.contains("antigravity") {
+        return true;
+    }
+    if p_lbl.contains("league") && r_stem.contains("league") {
+        return true;
+    }
+    if p_lbl.contains("epic") && r_stem.contains("epic") {
+        return true;
+    }
+    if p_lbl.contains("youtube") {
+        return false;
+    }
+    r_name.len() >= 4 && (p_lbl.contains(&r_name) || r_name.contains(&p_lbl))
+}
+
+fn discover_default_pinned_apps() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let pin_dir = Path::new(&appdata)
+            .join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
+        if let Ok(rd) = std::fs::read_dir(&pin_dir) {
+            let mut entries: Vec<(String, String)> = Vec::new();
+            for entry in rd.flatten() {
+                let path = entry.path();
+                let is_lnk = path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+                if !is_lnk {
+                    continue;
+                }
+                let raw_name = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if raw_name.is_empty() {
+                    continue;
+                }
+                let label = match raw_name.as_str() {
+                    "Google Chrome" => "Chrome".to_owned(),
+                    "Microsoft Edge" => "Edge".to_owned(),
+                    other => other.to_owned(),
+                };
+                entries.push((label, path.to_string_lossy().into_owned()));
+            }
+            entries.sort_by(|a, b| {
+                let rank = |s: &str| match s {
+                    "File Explorer" => 0u8,
+                    "Chrome" | "Edge" | "Brave" | "Firefox" => 1u8,
+                    _ => 2u8,
+                };
+                rank(&a.0)
+                    .cmp(&rank(&b.0))
+                    .then_with(|| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()))
+            });
+            if !entries.is_empty() {
+                return entries;
+            }
+        }
+    }
+
+    let explorer = r"C:\Windows\explorer.exe";
+    if Path::new(explorer).exists() {
+        out.push(("File Explorer".to_owned(), explorer.to_owned()));
+    }
+    let browsers = [
+        ("Chrome", r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+        ("Chrome", r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+        ("Brave", r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"),
+        ("Firefox", r"C:\Program Files\Mozilla Firefox\firefox.exe"),
+        ("Edge", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+    ];
+    for (name, path) in browsers {
+        if Path::new(path).exists() {
+            out.push((name.to_owned(), path.to_owned()));
+            break;
+        }
+    }
+    let ps = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+    if Path::new(ps).exists() {
+        out.push(("Terminal".to_owned(), ps.to_owned()));
+    }
+    out
+}

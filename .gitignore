@@ -1,0 +1,9 @@
+/target
+**/*.rs.bk
+*.pdb
+*.log
+*.png
+!docs/assets/*.png
+zly_index.bin
+.DS_Store
+Thumbs.db

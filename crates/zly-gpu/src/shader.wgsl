@@ -1,0 +1,502 @@
+// Zly Physically-Based 3D Liquid Glass Optical Shader + Crisp Vector SDF (WGSL)
+//
+// Outputs exact sRGB-encoded straight RGBA so `BlendState::ALPHA_BLENDING` into a
+// `Bgra8Unorm` / `Rgba8Unorm` DirectComposition `PreMultiplied` swapchain produces
+// 100% mathematically exact sRGB-premultiplied pixels (ZERO gamma-alpha white fog,
+// ZERO dark corner fringes, TRUE hardware transparency through glass!).
+//
+// Quad Kinds (`params.z`):
+//   0  = Standard Squircle (Windows, Cards, Panels, Buttons)
+//  22  = 3D Sculpted Floating Glass Capsule (macOS Dock / Floating Pills with soft 3D shadow)
+//  23  = Fullscreen / Backdrop Wallpaper Quad (used for offscreen visual audits)
+//  1..21 = Razor-Sharp Analytical 2D Vector Icons (fwidth-exact 1px AA)
+
+struct Globals {
+    viewport: vec2<f32>,
+    cursor: vec2<f32>,
+    win_anim: vec4<f32>,      // scale, opacity, genie_progress, 0.0
+    win_rect_norm: vec4<f32>, // (win_x/mon_w, win_y/mon_h, win_w/mon_w, win_h/mon_h)
+    time: f32,
+    scale: f32,
+    glass_mode: f32,          // 0 = Matte, 1+ = Liquid Glass
+    glass_mix: f32,           // Continuous 0.0..1.0 Liquid Glass intensity
+};
+
+@group(0) @binding(0)
+var<uniform> globals: Globals;
+
+@group(1) @binding(0)
+var backdrop_tex: texture_2d<f32>;
+
+@group(1) @binding(1)
+var backdrop_sampler: sampler;
+
+struct InstanceInput {
+    @location(0) rect: vec4<f32>,
+    @location(1) fill_color: vec4<f32>,
+    @location(2) border_color: vec4<f32>,
+    // corner_radius, border_width, kind, glass_strength
+    @location(3) params: vec4<f32>,
+    @location(4) clip_rect: vec4<f32>,
+};
+
+struct VertexOutput {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) local_pos: vec2<f32>,
+    @location(1) half_size: vec2<f32>,
+    @location(2) screen_pos: vec2<f32>,
+    @location(3) fill_color: vec4<f32>,
+    @location(4) border_color: vec4<f32>,
+    @location(5) params: vec4<f32>,
+    @location(6) clip_rect: vec4<f32>,
+};
+
+fn lin_to_srgb_ch(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    if (x <= 0.0031308) {
+        return x * 12.92;
+    }
+    return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+
+fn lin_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(lin_to_srgb_ch(c.r), lin_to_srgb_ch(c.g), lin_to_srgb_ch(c.b));
+}
+
+fn apply_macos_window_transform(pos: vec2<f32>) -> vec2<f32> {
+    let vp = globals.viewport;
+    let center = vp * 0.5;
+    var p = center + (pos - center) * globals.win_anim.x;
+
+    let genie = clamp(globals.win_anim.z, 0.0, 1.0);
+    if (genie > 0.001) {
+        let ny = clamp(p.y / max(vp.y, 1.0), 0.0, 1.0);
+        let stage1 = smoothstep(0.0, 0.58, genie);
+        let stage2 = smoothstep(0.26, 1.0, genie);
+
+        let waist = ny * ny * (3.0 - 2.0 * ny);
+        let width_scale = mix(1.0, 0.14, stage1 * waist) * mix(1.0, 0.24, stage2 * stage2);
+        p.x = center.x + (p.x - center.x) * width_scale;
+
+        let top_drop = stage2 * stage2 * vp.y * 0.88;
+        let bot_drop = stage1 * vp.y * 0.14 + stage2 * vp.y * 0.10;
+        let y_mapped = mix(top_drop, vp.y + bot_drop, ny);
+        p.y = mix(p.y, y_mapped, smoothstep(0.0, 0.85, genie));
+    }
+    return p;
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32, inst: InstanceInput) -> VertexOutput {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+    );
+    let uv = corners[vid];
+    let kind = i32(inst.params.z + 0.5);
+    // 3D floating capsule (`kind == 22`) expands quad to accommodate soft ambient drop shadow
+    let pad = select(2.0, 22.0 * globals.scale, kind == 22);
+    let expanded_origin = inst.rect.xy - vec2<f32>(pad, pad);
+    let expanded_size = inst.rect.zw + vec2<f32>(pad * 2.0, pad * 2.0);
+    let raw_pos = expanded_origin + uv * expanded_size;
+
+    let half_size = inst.rect.zw * 0.5;
+    let center = inst.rect.xy + half_size;
+    let local_pos = raw_pos - center;
+
+    let anim_pos = apply_macos_window_transform(raw_pos);
+    let ndc_x = (anim_pos.x / globals.viewport.x) * 2.0 - 1.0;
+    let ndc_y = 1.0 - (anim_pos.y / globals.viewport.y) * 2.0;
+
+    var out: VertexOutput;
+    out.clip_pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
+    out.local_pos = local_pos;
+    out.half_size = half_size;
+    out.screen_pos = raw_pos;
+    out.fill_color = inst.fill_color;
+    out.border_color = inst.border_color;
+    out.params = inst.params;
+    out.clip_rect = inst.clip_rect;
+    return out;
+}
+
+fn sd_squircle_n(p: vec2<f32>, b: vec2<f32>, r_in: f32, n: f32) -> f32 {
+    let r = clamp(r_in, 0.0, min(b.x, b.y));
+    let q = abs(p) - b + vec2<f32>(r, r);
+    if (q.x > 0.0 && q.y > 0.0 && r > 0.001) {
+        let u = q / r;
+        let k = pow(pow(u.x, n) + pow(u.y, n), 1.0 / n);
+        return (k - 1.0) * r;
+    }
+    return max(q.x, q.y) - r;
+}
+
+fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let pa = p - a;
+    let ba = b - a;
+    let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+fn sd_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
+    let q = abs(p) - b + vec2<f32>(r, r);
+    return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    if (in.screen_pos.x < in.clip_rect.x || in.screen_pos.y < in.clip_rect.y
+        || in.screen_pos.x > in.clip_rect.z || in.screen_pos.y > in.clip_rect.w) {
+        discard;
+    }
+
+    let win_alpha = clamp(globals.win_anim.y, 0.0, 1.0);
+    let kind = i32(in.params.z + 0.5);
+    let r = in.params.x;
+    let border_w = in.params.y;
+    let glass_strength = in.params.w;
+
+    // --- Kind 23: Backdrop Preview Quad (offscreen audit helper) ---
+    if (kind == 23) {
+        let vp = max(globals.viewport, vec2<f32>(1.0, 1.0));
+        let local_uv = clamp(in.screen_pos / vp, vec2<f32>(0.0), vec2<f32>(1.0));
+        let base_uv = clamp(
+            globals.win_rect_norm.xy + local_uv * globals.win_rect_norm.zw,
+            vec2<f32>(0.001),
+            vec2<f32>(0.999),
+        );
+        let bg = textureSample(backdrop_tex, backdrop_sampler, base_uv).rgb;
+        return vec4<f32>(lin_to_srgb(bg), 1.0);
+    }
+
+    // --- Kind 0 (Squircle) & Kind 22 (3D Sculpted Floating Glass Capsule) ---
+    if (kind == 0 || kind == 22) {
+        let is_capsule = (kind == 22);
+        // Smooth organic rounded macOS capsule curvature (n = 3.0) vs crisp window squircle (n = 4.2)
+        let n_exp = select(4.2, 3.0, is_capsule);
+        let d = sd_squircle_n(in.local_pos, in.half_size, r, n_exp);
+        let aa = max(fwidth(d) * 0.55, 0.55);
+        let shape_alpha = 1.0 - smoothstep(-aa, aa, d);
+
+        // Soft floating 3D ambient drop shadow strictly outside the 3D capsule (ZERO hard clip!)
+        var shadow_alpha = 0.0;
+        if (is_capsule && shape_alpha < 0.999) {
+            let sh_offset = vec2<f32>(0.0, 5.5 * globals.scale);
+            let sh_shrink = vec2<f32>(2.5 * globals.scale, 1.5 * globals.scale);
+            let d_sh = sd_squircle_n(
+                in.local_pos - sh_offset,
+                max(in.half_size - sh_shrink, vec2<f32>(2.0)),
+                max(r - 2.0 * globals.scale, 2.0),
+                n_exp,
+            );
+            let falloff = exp(-max(d_sh, 0.0) / (6.8 * globals.scale));
+            let fade_outer = 1.0 - smoothstep(13.0 * globals.scale, 20.5 * globals.scale, max(d, 0.0));
+            shadow_alpha = falloff * fade_outer * 0.34 * (1.0 - shape_alpha);
+        }
+
+        if (shape_alpha <= 0.001) {
+            if (shadow_alpha > 0.002) {
+                return vec4<f32>(0.0, 0.0, 0.0, shadow_alpha * win_alpha);
+            }
+            discard;
+        }
+
+        var col = in.fill_color.rgb;
+        var alpha = in.fill_color.a;
+
+        let mix_t = clamp(globals.glass_mix, 0.0, 1.0);
+        let eff_mix = mix_t * clamp(glass_strength, 0.0, 1.0);
+
+        if (eff_mix > 0.005 || is_capsule) {
+            let vp = max(globals.viewport, vec2<f32>(1.0, 1.0));
+            let local_uv = clamp(in.screen_pos / vp, vec2<f32>(0.0), vec2<f32>(1.0));
+            let base_uv = clamp(
+                globals.win_rect_norm.xy + local_uv * globals.win_rect_norm.zw,
+                vec2<f32>(0.002),
+                vec2<f32>(0.998),
+            );
+
+            // Analytical 2D outward unit normal of the squircle/capsule boundary
+            let grad = vec2<f32>(dpdx(d), dpdy(d));
+            let n2 = grad / max(length(grad), 1e-4);
+
+            // Real 3D Convex Glass Bevel Heightfield:
+            // - Flat full-width bars (`r < 1.0`, e.g. Top Menu Bar) stay optically flat (zero diagonal
+            //   corner miters or cylinder banding!).
+            // - Rounded windows & 3D Dock capsule get a refined, proportional curved optical bevel
+            //   clamped strictly to <= 35% of half-size (zero X-crease on small pills!).
+            let has_bevel = r >= 1.0;
+            let raw_bevel = select(10.0, 14.0, is_capsule) * globals.scale;
+            let max_bevel = min(in.half_size.x, in.half_size.y) * 0.36;
+            let bevel_px = select(1.0, min(raw_bevel, max(max_bevel, 1.0)), has_bevel);
+            let inset_t = select(1.0, clamp(-d / bevel_px, 0.0, 1.0), has_bevel);
+            let dome_slope = 1.0 - inset_t; // 1.0 at curved outer rim -> 0.0 smoothly at bevel_px
+            let dome_curve = dome_slope * dome_slope;
+            let nz = sqrt(max(1.0 - dome_curve * 0.90, 0.06));
+            let n3 = normalize(vec3<f32>(n2 * (dome_slope * 0.95), nz));
+
+            // Physical Glass Schlick Fresnel (n_glass = 1.52 -> F0 = 0.042)
+            let fresnel = select(
+                0.042,
+                0.042 + 0.958 * pow(clamp(1.0 - n3.z, 0.0, 1.0), 4.0),
+                has_bevel,
+            );
+
+            // Real Snell Lens Refraction + subtle prism chromatic dispersion STRICTLY on curved bevel
+            let refract_px = mix(8.0, 26.0, eff_mix) * globals.scale;
+            let disp_px = mix(0.8, 3.2, eff_mix) * globals.scale;
+            let refract_uv = -n2 * (dome_curve * refract_px) / vp * globals.win_rect_norm.zw;
+            let disp_uv = n2 * (dome_curve * disp_px) / vp * globals.win_rect_norm.zw;
+
+            // Sample crisp live environment for real reflections & lens edge bending
+            let uv_r = clamp(base_uv + refract_uv - disp_uv, vec2<f32>(0.001), vec2<f32>(0.999));
+            let uv_g = clamp(base_uv + refract_uv, vec2<f32>(0.001), vec2<f32>(0.999));
+            let uv_b = clamp(base_uv + refract_uv + disp_uv, vec2<f32>(0.001), vec2<f32>(0.999));
+            let env_refract = vec3<f32>(
+                textureSample(backdrop_tex, backdrop_sampler, uv_r).r,
+                textureSample(backdrop_tex, backdrop_sampler, uv_g).g,
+                textureSample(backdrop_tex, backdrop_sampler, uv_b).b,
+            );
+
+            // Reflected environment sample along grazing angle (real mirror reflection on curved rim!)
+            let refl_px = mix(16.0, 44.0, eff_mix) * globals.scale;
+            let refl_uv = clamp(
+                base_uv + n2 * (dome_slope * refl_px) / vp * globals.win_rect_norm.zw,
+                vec2<f32>(0.001),
+                vec2<f32>(0.999),
+            );
+            let env_reflect = textureSample(backdrop_tex, backdrop_sampler, refl_uv).rgb;
+
+            // Razor-sharp physical glass specular (tight high-exponent optical glint, NOT broad white haze!)
+            let view_dir = vec3<f32>(0.0, 0.0, 1.0);
+            let l_top = normalize(vec3<f32>(-0.20, -0.90, 0.39));
+            let l_bot = normalize(vec3<f32>(0.16, 0.90, 0.40));
+            let h_top = normalize(l_top + view_dir);
+            let h_bot = normalize(l_bot + view_dir);
+            let spec_top = select(0.0, pow(max(dot(n3, h_top), 0.0), 76.0), has_bevel);
+            let spec_bot = select(0.0, pow(max(dot(n3, h_bot), 0.0), 58.0) * 0.34, has_bevel);
+
+            // Subtle interactive cursor reflection gliding along the curved 3D glass edge
+            let cur_delta = (globals.cursor - in.screen_pos) / max(160.0 * globals.scale, 1.0);
+            let cur_falloff = exp(-dot(cur_delta, cur_delta) * 1.6);
+            let spec_cursor = select(0.0, cur_falloff * dome_curve * 0.24, has_bevel);
+
+            // Razor-thin optical glass edge lip (1.6px) + subtle inner TIR glass-thickness depth band
+            let rim_lip = select(0.0, smoothstep(1.8 * globals.scale, 0.0, -d), has_bevel);
+            let tir_band = select(
+                0.0,
+                smoothstep(0.6 * globals.scale, 2.2 * globals.scale, -d)
+                    * (1.0 - smoothstep(2.2 * globals.scale, 6.0 * globals.scale, -d)),
+                has_bevel,
+            );
+
+            // Subtle 3D convex surface depth shading (refined satin, never chrome white!)
+            let ny_norm = clamp((in.local_pos.y + in.half_size.y) / max(in.half_size.y * 2.0, 1.0), 0.0, 1.0);
+            let top_sheen = select(0.0, (1.0 - smoothstep(0.0, 0.35, ny_norm)) * 0.012, has_bevel);
+            let bot_depth = select(0.0, smoothstep(0.62, 1.0, ny_norm) * 0.014, has_bevel);
+
+            if (eff_mix > 0.005) {
+                // TRUE CRYSTAL TRANSPARENCY + REAL OPTICAL REFLECTION (ZERO artificial white fog!)
+                let body_tint = mix(col, env_refract * 0.36 + col * 0.32, smoothstep(0.20, 1.0, eff_mix));
+                let refl_contrib = mix(env_refract, env_reflect * 1.25, 0.62) * fresnel * (0.75 + 0.65 * eff_mix);
+
+                // Crisp environment-tinted optical specular highlight (real glass shine, zero chalky haze!)
+                let spec_color = mix(vec3<f32>(0.90, 0.93, 0.98), env_reflect * 1.15 + vec3<f32>(0.32), 0.52);
+                let spec_light = (spec_top * 0.38 + spec_bot * 0.30 + spec_cursor) * (0.25 + 0.75 * eff_mix);
+                let edge_catch = rim_lip * (0.06 + 0.16 * max(0.0, -n2.y)) * (0.30 + 0.70 * eff_mix);
+
+                col = body_tint + refl_contrib + spec_color * (spec_light + edge_catch) + vec3<f32>(top_sheen);
+                col *= (1.0 - tir_band * 0.24 * eff_mix);
+                col = max(col - vec3<f32>(bot_depth * 0.4), vec3<f32>(0.0));
+
+                // True Hardware Alpha Transparency Curve:
+                //   0% Matte    -> alpha = 1.00 (solid)
+                //  28% Smoked   -> alpha ~ 0.70 (Dock ~0.62)
+                //  60% Glass    -> alpha ~ 0.42 (Dock ~0.34)
+                // 100% Crystal  -> alpha ~ 0.18 (Dock ~0.12) in center, rising smoothly on curved 3D rim!
+                let min_body_a = select(0.18, 0.12, is_capsule);
+                let body_alpha = mix(alpha, min_body_a, pow(eff_mix, 0.85));
+                let rim_boost = (fresnel * 0.56 + (spec_light + edge_catch) * 0.62) * eff_mix;
+                alpha = clamp(body_alpha + rim_boost, body_alpha, 0.90);
+            } else if (is_capsule) {
+                // Matte 3D macOS Dock Capsule (0% Liquid): refined anodized Space Black 3D bevel!
+                let bevel_hi = spec_top * 0.045 + rim_lip * max(0.0, -n2.y) * 0.055 + top_sheen * 0.6;
+                let bevel_lo = rim_lip * max(0.0, n2.y) * 0.04 + bot_depth;
+                col = max(col + vec3<f32>(bevel_hi) - vec3<f32>(bevel_lo), vec3<f32>(0.0));
+                alpha = 0.96;
+            }
+        }
+
+        // Border handling: on Matte surfaces draw crisp themed hairline; on Liquid Glass fade out dark
+        // opaque borders so they NEVER create ugly black rings around transparent crystal glass!
+        if (border_w > 0.01) {
+            let inner = smoothstep(-border_w - aa, -border_w, d);
+            let border_mask = inner * shape_alpha;
+            let dark_bdr_vis = select(1.0, 1.0 - smoothstep(0.05, 0.45, eff_mix), glass_strength > 0.01);
+            if (dark_bdr_vis > 0.005) {
+                col = mix(col, in.border_color.rgb, border_mask * in.border_color.a * dark_bdr_vis);
+                alpha = max(alpha, in.border_color.a * border_mask * dark_bdr_vis);
+            }
+            // Delicate 1px optical glass rim highlight on high-liquid glass surfaces
+            if (glass_strength > 0.01 && eff_mix > 0.05) {
+                let ny = clamp((in.local_pos.y + in.half_size.y) / max(in.half_size.y * 2.0, 1.0), 0.0, 1.0);
+                let glass_rim_lum = mix(0.42, 0.14, ny) * eff_mix;
+                col = mix(col, col + vec3<f32>(glass_rim_lum), border_mask * 0.65);
+                alpha = max(alpha, border_mask * (0.28 + 0.30 * (1.0 - ny)) * eff_mix);
+            }
+        }
+
+        let final_a = clamp(alpha * shape_alpha + shadow_alpha, 0.0, 1.0) * win_alpha;
+        let final_col = select(
+            lin_to_srgb(col),
+            lin_to_srgb(col) * (alpha * shape_alpha / max(alpha * shape_alpha + shadow_alpha, 1e-4)),
+            shadow_alpha > 0.001,
+        );
+        return vec4<f32>(final_col, final_a);
+    }
+
+    // --- Analytical 2D Vector Icons (`kind 1..21`) with fwidth-exact 1px Retina AA ---
+    let min_half = max(min(in.half_size.x, in.half_size.y), 1.0);
+    let p = in.local_pos / min_half;
+    let stroke = max(0.115, 1.48 / min_half);
+    var d = 10.0;
+
+    if (kind == 1) {
+        // Magnifying Glass (Spotlight Search)
+        let ring = abs(length(p - vec2<f32>(-0.14, -0.14)) - 0.45) - stroke * 0.56;
+        let handle = sd_segment(p, vec2<f32>(0.19, 0.19), vec2<f32>(0.68, 0.68)) - stroke * 0.62;
+        d = min(ring, handle);
+    } else if (kind == 2) {
+        // Folder
+        let body = sd_box(p - vec2<f32>(0.0, 0.12), vec2<f32>(0.64, 0.42), 0.13);
+        let tab = sd_box(p - vec2<f32>(-0.29, -0.26), vec2<f32>(0.27, 0.16), 0.08);
+        d = abs(min(body, tab)) - stroke * 0.48;
+    } else if (kind == 3) {
+        // Applications 2x2 Grid
+        let q = abs(p) - vec2<f32>(0.34, 0.34);
+        d = sd_box(q, vec2<f32>(0.22, 0.22), 0.09);
+    } else if (kind == 4) {
+        // Document
+        let frame = abs(sd_box(p, vec2<f32>(0.50, 0.64), 0.14)) - stroke * 0.50;
+        let l1 = sd_segment(p, vec2<f32>(-0.24, -0.18), vec2<f32>(0.24, -0.18)) - stroke * 0.46;
+        let l2 = sd_segment(p, vec2<f32>(-0.24, 0.10), vec2<f32>(0.16, 0.10)) - stroke * 0.46;
+        d = min(frame, min(l1, l2));
+    } else if (kind == 5) {
+        // Chevron Left
+        let a1 = sd_segment(p, vec2<f32>(0.22, -0.44), vec2<f32>(-0.26, 0.0)) - stroke * 0.54;
+        let a2 = sd_segment(p, vec2<f32>(-0.26, 0.0), vec2<f32>(0.22, 0.44)) - stroke * 0.54;
+        d = min(a1, a2);
+    } else if (kind == 6) {
+        // Drive
+        let outer = abs(sd_box(p, vec2<f32>(0.62, 0.42), 0.14)) - stroke * 0.50;
+        let dot_led = length(p - vec2<f32>(0.34, 0.14)) - 0.09;
+        let line = sd_segment(p, vec2<f32>(-0.42, 0.14), vec2<f32>(0.12, 0.14)) - stroke * 0.46;
+        d = min(outer, min(dot_led, line));
+    } else if (kind == 7) {
+        // Desktop Monitor
+        let screen = abs(sd_box(p - vec2<f32>(0.0, -0.10), vec2<f32>(0.62, 0.44), 0.12)) - stroke * 0.50;
+        let stand = sd_segment(p, vec2<f32>(-0.26, 0.56), vec2<f32>(0.26, 0.56)) - stroke * 0.52;
+        let neck = sd_segment(p, vec2<f32>(0.0, 0.34), vec2<f32>(0.0, 0.56)) - stroke * 0.48;
+        d = min(screen, min(stand, neck));
+    } else if (kind == 8) {
+        // Close X
+        let s1 = sd_segment(p, vec2<f32>(-0.46, -0.46), vec2<f32>(0.46, 0.46)) - stroke * 0.65;
+        let s2 = sd_segment(p, vec2<f32>(0.46, -0.46), vec2<f32>(-0.46, 0.46)) - stroke * 0.65;
+        d = min(s1, s2);
+    } else if (kind == 9) {
+        // Minimize -
+        d = sd_segment(p, vec2<f32>(-0.50, 0.0), vec2<f32>(0.50, 0.0)) - stroke * 0.65;
+    } else if (kind == 10) {
+        // Plus +
+        let h_seg = sd_segment(p, vec2<f32>(-0.48, 0.0), vec2<f32>(0.48, 0.0)) - stroke * 0.62;
+        let v_seg = sd_segment(p, vec2<f32>(0.0, -0.48), vec2<f32>(0.0, 0.48)) - stroke * 0.62;
+        d = min(h_seg, v_seg);
+    } else if (kind == 11) {
+        // Clean Precision Gear (Settings)
+        let ring = abs(length(p) - 0.38) - stroke * 0.62;
+        let angle = atan2(p.y, p.x);
+        let radial = length(p);
+        let teeth = max(abs(radial - 0.62) - 0.12, (0.64 - abs(cos(angle * 4.0))) * 0.28);
+        d = min(ring, teeth);
+    } else if (kind == 12) {
+        // Checkmark Tick
+        let t1 = sd_segment(p, vec2<f32>(-0.48, 0.04), vec2<f32>(-0.12, 0.42)) - stroke * 0.65;
+        let t2 = sd_segment(p, vec2<f32>(-0.12, 0.42), vec2<f32>(0.52, -0.36)) - stroke * 0.65;
+        d = min(t1, t2);
+    } else if (kind == 13) {
+        // Chevron Up
+        let a1 = sd_segment(p, vec2<f32>(-0.42, 0.20), vec2<f32>(0.0, -0.24)) - stroke * 0.56;
+        let a2 = sd_segment(p, vec2<f32>(0.0, -0.24), vec2<f32>(0.42, 0.20)) - stroke * 0.56;
+        d = min(a1, a2);
+    } else if (kind == 14) {
+        // Chevron Down
+        let a1 = sd_segment(p, vec2<f32>(-0.42, -0.20), vec2<f32>(0.0, 0.24)) - stroke * 0.56;
+        let a2 = sd_segment(p, vec2<f32>(0.0, 0.24), vec2<f32>(0.42, -0.20)) - stroke * 0.56;
+        d = min(a1, a2);
+    } else if (kind == 15) {
+        // Kind 15: Crisp Zly Flat 2D Brand Mark
+        let frame = abs(sd_box(p, vec2<f32>(0.70, 0.70), 0.24)) - stroke * 0.52;
+        let z_top = sd_segment(p, vec2<f32>(-0.34, -0.32), vec2<f32>(0.34, -0.32)) - stroke * 0.64;
+        let z_diag = sd_segment(p, vec2<f32>(0.34, -0.32), vec2<f32>(-0.34, 0.32)) - stroke * 0.64;
+        let z_bot = sd_segment(p, vec2<f32>(-0.34, 0.32), vec2<f32>(0.34, 0.32)) - stroke * 0.64;
+        d = min(frame, min(z_top, min(z_diag, z_bot)));
+    } else if (kind == 16) {
+        // Kind 16: Retina SF-Style Wi-Fi 3-Arc Icon
+        let o = p - vec2<f32>(0.0, 0.46);
+        let r_len = length(o);
+        let cone = max(abs(o.x) + o.y * 0.94, o.y);
+        let dot_b = length(p - vec2<f32>(0.0, 0.48)) - 0.13;
+        let arc1 = max(abs(r_len - 0.40) - stroke * 0.54, cone);
+        let arc2 = max(abs(r_len - 0.72) - stroke * 0.54, cone);
+        let arc3 = max(abs(r_len - 1.04) - stroke * 0.54, cone);
+        d = min(dot_b, min(arc1, min(arc2, arc3)));
+    } else if (kind == 17) {
+        // Kind 17: Crisp SF-Style Speaker + Sound Waves
+        let body = sd_box(p - vec2<f32>(-0.46, 0.0), vec2<f32>(0.18, 0.22), 0.06);
+        let cone_top = sd_segment(p, vec2<f32>(-0.28, -0.20), vec2<f32>(0.04, -0.46)) - stroke * 0.58;
+        let cone_bot = sd_segment(p, vec2<f32>(-0.28, 0.20), vec2<f32>(0.04, 0.46)) - stroke * 0.58;
+        let cone_back = sd_segment(p, vec2<f32>(0.04, -0.46), vec2<f32>(0.04, 0.46)) - stroke * 0.58;
+        let w_o = p - vec2<f32>(0.04, 0.0);
+        let w_mask = max(-w_o.x + 0.16, abs(w_o.y) - w_o.x * 1.12);
+        let wave1 = max(abs(length(w_o) - 0.36) - stroke * 0.52, w_mask);
+        let wave2 = max(abs(length(w_o) - 0.64) - stroke * 0.52, w_mask);
+        d = min(body, min(min(cone_top, cone_bot), min(cone_back, min(wave1, wave2))));
+    } else if (kind == 18) {
+        // Kind 18: Crisp SF-Style Muted Speaker
+        let body = sd_box(p - vec2<f32>(-0.46, 0.0), vec2<f32>(0.18, 0.22), 0.06);
+        let cone_top = sd_segment(p, vec2<f32>(-0.28, -0.20), vec2<f32>(0.04, -0.46)) - stroke * 0.58;
+        let cone_bot = sd_segment(p, vec2<f32>(-0.28, 0.20), vec2<f32>(0.04, 0.46)) - stroke * 0.58;
+        let cone_back = sd_segment(p, vec2<f32>(0.04, -0.46), vec2<f32>(0.04, 0.46)) - stroke * 0.58;
+        let x1 = sd_segment(p, vec2<f32>(0.26, -0.22), vec2<f32>(0.64, 0.22)) - stroke * 0.58;
+        let x2 = sd_segment(p, vec2<f32>(0.64, -0.22), vec2<f32>(0.26, 0.22)) - stroke * 0.58;
+        d = min(body, min(min(cone_top, cone_bot), min(cone_back, min(x1, x2))));
+    } else if (kind == 19) {
+        // Kind 19: Crisp macOS Battery Shell + Terminal Cap
+        let shell = abs(sd_box(p - vec2<f32>(-0.08, 0.0), vec2<f32>(0.70, 0.38), 0.16)) - stroke * 0.48;
+        let cap = sd_box(p - vec2<f32>(0.76, 0.0), vec2<f32>(0.08, 0.16), 0.05);
+        d = min(shell, cap);
+    } else if (kind == 20) {
+        // Kind 20: Crisp macOS Control Center Twin Toggle-Sliders
+        let pill1 = abs(sd_box(p - vec2<f32>(0.0, -0.35), vec2<f32>(0.66, 0.23), 0.23)) - stroke * 0.48;
+        let knob1 = length(p - vec2<f32>(-0.34, -0.35)) - 0.16;
+        let pill2 = abs(sd_box(p - vec2<f32>(0.0, 0.35), vec2<f32>(0.66, 0.23), 0.23)) - stroke * 0.48;
+        let knob2 = length(p - vec2<f32>(0.34, 0.35)) - 0.16;
+        d = min(min(pill1, knob1), min(pill2, knob2));
+    } else {
+        // Kind 21: Window Switcher Overlapping Rounded Squares
+        let front = abs(sd_box(p - vec2<f32>(-0.16, 0.16), vec2<f32>(0.44, 0.36), 0.12)) - stroke * 0.50;
+        let back_top = sd_segment(p, vec2<f32>(-0.14, -0.46), vec2<f32>(0.56, -0.46)) - stroke * 0.50;
+        let back_right = sd_segment(p, vec2<f32>(0.56, -0.46), vec2<f32>(0.56, 0.14)) - stroke * 0.50;
+        d = min(front, min(back_top, back_right));
+    }
+
+    // Exact 1px analytical antialiasing (eliminates the old 2.4px blurry fringe!)
+    let aa = max(fwidth(d) * 0.52, 0.48 / min_half);
+    let a = 1.0 - smoothstep(-aa, aa, d);
+    if (a <= 0.001) { discard; }
+    return vec4<f32>(lin_to_srgb(in.fill_color.rgb), in.fill_color.a * a * win_alpha);
+}

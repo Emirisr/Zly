@@ -1,0 +1,8 @@
+[package]
+name = "zly-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rkyv.workspace = true

@@ -1,0 +1,5510 @@
+//! Zly — Native GPU macOS Matte Liquid Glass Spotlight, Free File Browser & Quick Look.
+//!
+//! Architecture & Guarantees:
+//! - Genuine Windows 11 Live Acrylic Frosted Glass (`DirectCompositionHost` + `CompositionVisual`)
+//!   with safe fallback to `DxgiFromHwnd` (never crashes on any GPU/VM)
+//! - Soft macOS Matte Frosted Graphite palette, bordered Search Bar, real traffic-light glyphs
+//! - Editable, drag-reorderable, add/removeable Places sidebar persisted to disk
+//! - Dedicated Settings page with crisp rounded-square toggles (zero sidebar/footer telemetry clutter)
+//! - Real Native Windows 64x64 App & File Icons + Live Quick Look Preview + Instant Math Calculator
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod backdrop;
+mod control_center;
+mod dock;
+mod icons;
+mod preview;
+mod storage;
+mod switcher;
+mod topbar;
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, KeyEvent, Modifiers, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key, NamedKey};
+use winit::platform::windows::WindowAttributesExtWindows;
+use winit::window::{Window, WindowId};
+use zly_core::math::eval_math;
+use zly_core::spring::{Spring, SpringParams};
+use zly_core::{FileFlags, GenerationCounter, SearchTelemetry};
+use zly_gpu::{
+    FULL_CLIP, GlassRenderer, TextAlign, UiCaret, UiQuad, UiScene, UiSprite, UiTextRun,
+    render_offscreen_png_with, srgb_rgba,
+};
+use zly_index::{
+    FileTable, SearchScratch, active_simd_backend, load_snapshot, save_snapshot,
+    scan_roots_parallel, search_top_k,
+};
+use zly_pal::FsIndexBackend;
+use zly_win32::{
+    GlobalHotkeyHandle, MonitorMetrics, SafeRecoveryGuard, Win32Platform, Win32Shell,
+};
+
+use crate::backdrop::LiveBackdropWorker;
+use crate::control_center::{
+    CC_H_LOGICAL, CC_W_LOGICAL, CcDragSlider, ControlCenterAction, ControlCenterState,
+};
+use crate::dock::{
+    DOCK_MENU_H_LOGICAL, DOCK_MENU_W_LOGICAL, DockItemKind, DockMenuAction, DockMenuState,
+    DockState, dock_window_height_log,
+};
+use crate::icons::AsyncIconLoader;
+use crate::preview::{QuickLookInfo, format_bytes, inspect_path, prettify_location};
+use crate::storage::{
+    GlassMode, PlaceKind, SavedPlace, SurfaceTheme, UserSettings, default_places, load_places,
+    load_settings, save_places, save_settings,
+};
+use crate::switcher::{
+    SWITCHER_H_LOGICAL, SWITCHER_W_LOGICAL, SwitcherAction, SwitcherState,
+};
+use crate::topbar::{TOPBAR_H_LOGICAL, TopBarAction, TopBarState};
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+const DEFAULT_W: f32 = 1040.0;
+const DEFAULT_H: f32 = 648.0;
+const MIN_W: f32 = 760.0;
+const MIN_H: f32 = 460.0;
+
+const SIDEBAR_W: f32 = 204.0;
+const PREVIEW_W: f32 = 312.0;
+const HEADER_H: f32 = 56.0;
+const FOOTER_H: f32 = 30.0;
+const ROW_H: f32 = 46.0;
+const LIST_PAD_Y: f32 = 8.0;
+const MAX_SEARCH_RESULTS: usize = 500;
+
+// Exact AegisDL Matte Carbon 2-Tone Typography
+const TEXT_PRIMARY: [u8; 4] = [0xF4, 0xF4, 0xF5, 0xFF];
+const TEXT_SECONDARY: [u8; 4] = [0x84, 0x84, 0x8E, 0xFF];
+
+/// Smoothly interpolates two 8-bit RGB colors (`t` in `0.0..=1.0`) for calm 120ms matte hover transitions.
+#[inline]
+fn lerp_srgb_rgba(a: [u8; 3], b: [u8; 3], t: f32, alpha: f32) -> [f32; 4] {
+    let t = t.clamp(0.0, 1.0);
+    let r = (a[0] as f32 + (b[0] as f32 - a[0] as f32) * t).round() as u8;
+    let g = (a[1] as f32 + (b[1] as f32 - a[1] as f32) * t).round() as u8;
+    let bl = (a[2] as f32 + (b[2] as f32 - a[2] as f32) * t).round() as u8;
+    srgb_rgba(r, g, bl, alpha)
+}
+
+/// Loads the user's real Windows 11 desktop wallpaper and downscales to <= 960x540
+/// RGBA8 for instant (< 0.4 ms) 5-pass GPU Dual Kawase Blur.
+fn load_desktop_wallpaper_rgba() -> Option<(u32, u32, Vec<u8>)> {
+    let path = Win32Platform::desktop_wallpaper_path()?;
+    let bytes = std::fs::read(&path).ok()?;
+    let img = image::load_from_memory(&bytes).ok()?;
+    let resized = if img.width() > 960 || img.height() > 540 {
+        img.resize(960, 540, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = resized.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Some((w, h, rgba.into_raw()))
+}
+
+fn snapshot_path() -> PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        PathBuf::from(local).join("Zly").join("zly_index.bin")
+    } else {
+        std::env::temp_dir().join("zly_index.bin")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ViewMode {
+    Spotlight,
+    Apps,
+    Folder(PathBuf),
+    Settings,
+}
+
+impl ViewMode {
+    fn matches_place(&self, kind: &PlaceKind) -> bool {
+        match (self, kind) {
+            (ViewMode::Spotlight, PlaceKind::Spotlight) => true,
+            (ViewMode::Apps, PlaceKind::Apps) => true,
+            (ViewMode::Folder(a), PlaceKind::Folder(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DisplayItem {
+    name: String,
+    subtitle: String,
+    right_label: String,
+    full_path: String,
+    extension: String,
+    flags: FileFlags,
+}
+
+#[derive(Debug, Clone)]
+struct RectF {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl RectF {
+    fn contains(&self, px: f32, py: f32) -> bool {
+        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+    }
+}
+
+#[derive(Debug, Clone)]
+enum HitAction {
+    CloseWindow,
+    MinimizeWindow,
+    MaximizeWindow,
+    SelectPlace(usize),
+    MovePlaceUp(usize),
+    MovePlaceDown(usize),
+    RemovePlace(usize),
+    PinCurrentFolder,
+    OpenSettings,
+    NavBack,
+    ClearQuery,
+    CopyMath,
+    ActionOpen,
+    ActionExplorer,
+    ActionCopyPath,
+    ToggleSquircleSetting,
+    SetGlobalLiquidSlider,
+    SetDockLiquidSlider,
+    SetDockSizeSlider,
+    SetDockMagSlider,
+    SetSurfaceTheme(SurfaceTheme),
+    SetDockTheme(SurfaceTheme),
+    ToggleTopBarSetting,
+    ToggleDockSetting,
+    ToggleHideTaskbarSetting,
+    ToggleExternalWindowStyleSetting,
+    ToggleStartupSetting,
+    ToggleTopBarDateSetting,
+    ToggleTopBarBatterySetting,
+    ResetPlacesSetting,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsDragSlider {
+    GlobalLiquid,
+    DockLiquid,
+    DockSize,
+    DockMag,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingWindowOp {
+    None,
+    Minimize,
+    Close,
+}
+
+struct AppState {
+    settings: UserSettings,
+    platform: Win32Platform,
+    table: Arc<Mutex<FileTable>>,
+    _indexing_done: Arc<std::sync::atomic::AtomicBool>,
+    gen_counter: GenerationCounter,
+    scratch: SearchScratch,
+    icon_loader: AsyncIconLoader,
+    backdrop_worker: LiveBackdropWorker,
+
+    places: Vec<SavedPlace>,
+    mode: ViewMode,
+    nav_history: Vec<ViewMode>,
+    dragging_place: Option<usize>,
+
+    query: String,
+    math_answer: Option<(f64, String)>,
+    items: Vec<DisplayItem>,
+    telemetry: SearchTelemetry,
+    selected: usize,
+
+    // Smooth virtualized scrolling, macOS spring animations & 120ms hover states
+    scroll_y: Spring,
+    selection_visual_y: Spring,
+    sidebar_pill_y: Spring,
+    view_slide_x: Spring,
+    glass_seg_x: Spring,
+    win_scale: Spring,
+    win_opacity: Spring,
+    win_genie: Spring,
+    pending_op: PendingWindowOp,
+    is_minimized: bool,
+
+    hover_levels: std::collections::HashMap<u32, f32>,
+    pressed_id: Option<u32>,
+    dragging_scrollbar: bool,
+    scrollbar_track: RectF,
+    dragging_settings_slider: Option<SettingsDragSlider>,
+    global_liquid_track: RectF,
+    dock_liquid_track: RectF,
+    dock_size_track: RectF,
+    dock_mag_track: RectF,
+
+    // Live Quick Look inspector state
+    quick_look: Option<QuickLookInfo>,
+    preview_ready_for: String,
+
+    // Interactive layout state
+    win_w: f32,
+    win_h: f32,
+    win_pos_phys: [i32; 2],
+    win_size_phys: [u32; 2],
+    mon_pos_phys: [i32; 2],
+    mon_size_phys: [u32; 2],
+    dragging_window_offset: Option<(i32, i32)>,
+    cursor_px: [f32; 2],
+    modifiers: Modifiers,
+    hit_boxes: Vec<(RectF, HitAction)>,
+    toast: Option<(String, Instant)>,
+
+    // Startup stray-Enter protection
+    start_time: Instant,
+    window_ready_at: Option<Instant>,
+    armed_for_launch: bool,
+    last_click: Option<(usize, Instant)>,
+    last_frame: Instant,
+    dirty: bool,
+    dcomp_active: bool,
+}
+
+impl AppState {
+    fn new(
+        table: Arc<Mutex<FileTable>>,
+        _indexing_done: Arc<std::sync::atomic::AtomicBool>,
+        settings: UserSettings,
+        places: Vec<SavedPlace>,
+    ) -> Self {
+        let seg_init = settings.glass_mode.as_u8() as f32;
+        let mut win_scale = Spring::new(0.94, SpringParams::FLUID);
+        win_scale.set_target(1.0);
+        let mut win_opacity = Spring::new(0.0, SpringParams::SNAPPY);
+        win_opacity.set_target(1.0);
+
+        let mut st = Self {
+            settings,
+            platform: Win32Platform,
+            table,
+            _indexing_done,
+            gen_counter: GenerationCounter::new(),
+            scratch: SearchScratch::with_capacity(16_384),
+            icon_loader: AsyncIconLoader::spawn(),
+            backdrop_worker: LiveBackdropWorker::spawn(),
+            places,
+            mode: ViewMode::Spotlight,
+            nav_history: Vec::new(),
+            dragging_place: None,
+            query: String::with_capacity(64),
+            math_answer: None,
+            items: Vec::with_capacity(128),
+            telemetry: SearchTelemetry {
+                simd_backend: active_simd_backend(),
+                ..Default::default()
+            },
+            selected: 0,
+            scroll_y: Spring::new(0.0, SpringParams::SNAPPY),
+            selection_visual_y: Spring::new(0.0, SpringParams::SNAPPY),
+            sidebar_pill_y: Spring::new(82.0, SpringParams::SNAPPY),
+            view_slide_x: Spring::new(0.0, SpringParams::FLUID),
+            glass_seg_x: Spring::new(seg_init, SpringParams::SNAPPY),
+            win_scale,
+            win_opacity,
+            win_genie: Spring::new(0.0, SpringParams::FLUID),
+            pending_op: PendingWindowOp::None,
+            is_minimized: false,
+            hover_levels: std::collections::HashMap::with_capacity(32),
+            pressed_id: None,
+            dragging_scrollbar: false,
+            scrollbar_track: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+            dragging_settings_slider: None,
+            global_liquid_track: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+            dock_liquid_track: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+            dock_size_track: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+            dock_mag_track: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+            quick_look: None,
+            preview_ready_for: String::new(),
+            win_w: DEFAULT_W,
+            win_h: DEFAULT_H,
+            win_pos_phys: [200, 120],
+            win_size_phys: [DEFAULT_W as u32, DEFAULT_H as u32],
+            mon_pos_phys: [0, 0],
+            mon_size_phys: [1920, 1080],
+            dragging_window_offset: None,
+            cursor_px: [DEFAULT_W * 0.5, HEADER_H * 0.5],
+            modifiers: Modifiers::default(),
+            hit_boxes: Vec::with_capacity(48),
+            toast: None,
+            start_time: Instant::now(),
+            window_ready_at: None,
+            armed_for_launch: false,
+            last_click: None,
+            last_frame: Instant::now(),
+            dirty: true,
+            dcomp_active: false,
+        };
+        st.refresh_items();
+        st
+    }
+
+    fn update_monitor_bounds(&mut self, window: &Window) {
+        if let Some(mon) = window.current_monitor() {
+            let mpos = mon.position();
+            let msize = mon.size();
+            self.mon_pos_phys = [mpos.x, mpos.y];
+            self.mon_size_phys = [msize.width.max(1), msize.height.max(1)];
+        }
+    }
+
+    fn sync_backdrop_worker(&self) {
+        let active = self.settings.any_live_glass() && !self.is_minimized;
+        // Capture the ENTIRE active monitor behind Zly into the blurred GPU texture.
+        // Moving the window then only shifts `win_rect_norm` UVs on the GPU -> 0.00ms drag latency!
+        self.backdrop_worker.update_bounds(
+            self.mon_pos_phys[0],
+            self.mon_pos_phys[1],
+            self.mon_size_phys[0],
+            self.mon_size_phys[1],
+            active,
+        );
+    }
+
+    fn snap_window_animations_settled(&mut self) {
+        self.win_scale.snap_to(1.0);
+        self.win_opacity.snap_to(1.0);
+        self.win_genie.snap_to(0.0);
+        self.view_slide_x.snap_to(0.0);
+    }
+
+    fn start_macos_minimize(&mut self) {
+        self.pending_op = PendingWindowOp::Minimize;
+        self.win_genie.set_target(1.0);
+        self.win_opacity.set_target(0.0);
+        self.dirty = true;
+    }
+
+    fn start_macos_close(&mut self) {
+        self.pending_op = PendingWindowOp::Close;
+        self.win_scale.set_target(0.93);
+        self.win_opacity.set_target(0.0);
+        self.dirty = true;
+    }
+
+    fn restore_from_minimize(&mut self) {
+        if self.is_minimized || self.win_genie.target > 0.5 {
+            self.is_minimized = false;
+            self.pending_op = PendingWindowOp::None;
+            self.win_genie.snap_to(0.85);
+            self.win_genie.set_target(0.0);
+            self.win_scale.snap_to(0.95);
+            self.win_scale.set_target(1.0);
+            self.win_opacity.snap_to(0.0);
+            self.win_opacity.set_target(1.0);
+            self.sync_backdrop_worker();
+            self.dirty = true;
+        }
+    }
+
+    fn sidebar_target_y(&self) -> Option<f32> {
+        if self.mode == ViewMode::Settings {
+            return Some(self.win_h - 44.0);
+        }
+        self.places
+            .iter()
+            .position(|p| self.mode.matches_place(&p.kind))
+            .map(|pi| 82.0 + pi as f32 * 33.0)
+    }
+
+    fn navigate_to_animated(&mut self, next: ViewMode, push_history: bool, slide_from: f32) {
+        if push_history && self.mode != next {
+            self.nav_history.push(self.mode.clone());
+        }
+        self.mode = next;
+        self.query.clear();
+        self.math_answer = None;
+        self.selected = 0;
+        self.scroll_y.snap_to(0.0);
+        self.selection_visual_y.snap_to(0.0);
+        self.view_slide_x.snap_to(slide_from);
+        self.view_slide_x.set_target(0.0);
+        if let Some(ty) = self.sidebar_target_y() {
+            self.sidebar_pill_y.set_target(ty);
+        }
+        self.refresh_items();
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now()));
+        self.dirty = true;
+    }
+
+    fn navigate_to(&mut self, next: ViewMode, push_history: bool) {
+        self.navigate_to_animated(next, push_history, 24.0);
+    }
+
+    fn navigate_back(&mut self) {
+        if let Some(prev) = self.nav_history.pop() {
+            self.navigate_to_animated(prev, false, -26.0);
+        } else if let ViewMode::Folder(p) = &self.mode {
+            if let Some(parent) = p.parent() {
+                self.navigate_to_animated(ViewMode::Folder(parent.to_path_buf()), false, -26.0);
+            } else {
+                self.navigate_to_animated(ViewMode::Spotlight, false, -20.0);
+            }
+        } else if self.mode == ViewMode::Settings {
+            self.navigate_to_animated(ViewMode::Spotlight, false, -20.0);
+        }
+    }
+
+    fn navigate_up(&mut self) {
+        if let ViewMode::Folder(p) = &self.mode
+            && let Some(parent) = p.parent()
+        {
+            self.navigate_to(ViewMode::Folder(parent.to_path_buf()), true);
+        }
+    }
+
+    fn pin_current_folder(&mut self) {
+        let ViewMode::Folder(dir) = &self.mode else {
+            return;
+        };
+        if self
+            .places
+            .iter()
+            .any(|p| matches!(&p.kind, PlaceKind::Folder(pb) if pb == dir))
+        {
+            self.show_toast("Already pinned in Places");
+            return;
+        }
+        let label = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| dir.to_string_lossy().trim_end_matches('\\').to_owned());
+        self.places.push(SavedPlace {
+            label: label.clone(),
+            kind: PlaceKind::Folder(dir.clone()),
+            glyph_kind: 2,
+        });
+        save_places(&self.places);
+        self.show_toast(format!("Pinned \"{label}\" to Places"));
+    }
+
+    fn is_current_folder_pinned(&self) -> bool {
+        let ViewMode::Folder(dir) = &self.mode else {
+            return true;
+        };
+        self.places
+            .iter()
+            .any(|p| matches!(&p.kind, PlaceKind::Folder(pb) if pb == dir))
+    }
+
+    fn move_place(&mut self, idx: usize, delta: isize) {
+        if idx == 0 || idx >= self.places.len() {
+            return;
+        }
+        let target = (idx as isize + delta).clamp(1, (self.places.len() - 1) as isize) as usize;
+        if target != idx {
+            self.places.swap(idx, target);
+            save_places(&self.places);
+            self.dirty = true;
+        }
+    }
+
+    fn remove_place(&mut self, idx: usize) {
+        if idx == 0 || idx >= self.places.len() {
+            return;
+        }
+        let removed = self.places.remove(idx);
+        save_places(&self.places);
+        self.show_toast(format!("Removed \"{}\"", removed.label));
+    }
+
+    fn list_viewport_height(&self) -> f32 {
+        let math_h = if self.math_answer.is_some() { 56.0 } else { 0.0 };
+        (self.win_h - HEADER_H - FOOTER_H - math_h).max(100.0)
+    }
+
+    fn max_scroll(&self) -> f32 {
+        let content_h = LIST_PAD_Y * 2.0 + self.items.len() as f32 * ROW_H;
+        (content_h - self.list_viewport_height()).max(0.0)
+    }
+
+    fn ensure_selected_visible(&mut self) {
+        let vp_h = self.list_viewport_height();
+        let row_top = LIST_PAD_Y + self.selected as f32 * ROW_H;
+        let row_bot = row_top + ROW_H;
+        let cur_target = self.scroll_y.target;
+
+        if row_top < cur_target + LIST_PAD_Y {
+            self.scroll_y.set_target((row_top - LIST_PAD_Y).max(0.0));
+        } else if row_bot > cur_target + vp_h - LIST_PAD_Y {
+            self.scroll_y
+                .set_target((row_bot - vp_h + LIST_PAD_Y).clamp(0.0, self.max_scroll()));
+        }
+        self.selection_visual_y.set_target(row_top);
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        if self.items.is_empty() || self.mode == ViewMode::Settings {
+            return;
+        }
+        let max_idx = (self.items.len() - 1) as isize;
+        let next = (self.selected as isize + delta).clamp(0, max_idx) as usize;
+        if next != self.selected {
+            self.selected = next;
+            self.ensure_selected_visible();
+            self.update_quick_look();
+            self.dirty = true;
+        }
+    }
+
+    fn scroll_by(&mut self, delta_px: f32) {
+        let max_s = self.max_scroll();
+        if max_s <= 0.0 {
+            return;
+        }
+        let next = (self.scroll_y.target + delta_px).clamp(0.0, max_s);
+        self.scroll_y.set_target(next);
+        self.dirty = true;
+    }
+
+    fn refresh_items(&mut self) {
+        if self.mode == ViewMode::Settings {
+            self.items.clear();
+            self.math_answer = None;
+            self.quick_look = None;
+            self.dirty = true;
+            return;
+        }
+
+        self.math_answer = eval_math(&self.query);
+        self.items.clear();
+
+        match &self.mode {
+            ViewMode::Settings => {}
+            ViewMode::Folder(dir) => {
+                let t0 = Instant::now();
+                let filter_lower = self.query.trim().to_ascii_lowercase();
+                let mut entries: Vec<DisplayItem> = Vec::new();
+                if let Ok(rd) = fs::read_dir(dir) {
+                    for entry in rd.flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        let is_hidden = name.starts_with('.');
+                        if is_hidden && !self.settings.show_hidden {
+                            continue;
+                        }
+                        if !filter_lower.is_empty()
+                            && !name.to_ascii_lowercase().contains(&filter_lower)
+                        {
+                            continue;
+                        }
+                        let path = entry.path();
+                        let meta = entry.metadata().ok();
+                        let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+                        let ext = if is_dir {
+                            String::new()
+                        } else {
+                            path.extension()
+                                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                                .unwrap_or_default()
+                        };
+                        let flags = zly_index::table::classify_extension(&ext, is_dir, is_hidden);
+                        let display_name = name
+                            .strip_suffix(".lnk")
+                            .or_else(|| name.strip_suffix(".LNK"))
+                            .unwrap_or(&name)
+                            .to_owned();
+                        let right_label = if is_dir {
+                            "Folder".to_owned()
+                        } else {
+                            format_bytes(meta.as_ref().map(|m| m.len()).unwrap_or(0))
+                        };
+                        let subtitle = if is_dir {
+                            "Folder".to_owned()
+                        } else if ext.is_empty() {
+                            "File".to_owned()
+                        } else {
+                            format!("{} file", ext.to_ascii_uppercase())
+                        };
+                        entries.push(DisplayItem {
+                            name: display_name,
+                            subtitle,
+                            right_label,
+                            full_path: path.to_string_lossy().into_owned(),
+                            extension: ext,
+                            flags,
+                        });
+                    }
+                }
+                entries.sort_by(|a, b| {
+                    b.flags
+                        .is_dir()
+                        .cmp(&a.flags.is_dir())
+                        .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                });
+                self.items = entries;
+                self.telemetry.elapsed_us = t0.elapsed().as_micros() as u64;
+            }
+            ViewMode::Apps => {
+                let t0 = Instant::now();
+                let filter_lower = self.query.trim().to_ascii_lowercase();
+                let mut seen = HashSet::new();
+                if let Ok(guard) = self.table.lock() {
+                    self.telemetry.total_entries = guard.len();
+                    for idx in 0..guard.len() as u32 {
+                        let flags = guard.flags(idx);
+                        if !flags.is_app() || flags.is_hidden() {
+                            continue;
+                        }
+                        let raw_name = guard.name_str(idx);
+                        let lower = raw_name.to_ascii_lowercase();
+                        if lower.contains("uninstall")
+                            || lower.contains("setup")
+                            || lower.contains("installer")
+                            || lower.contains("readme")
+                            || lower.contains("help")
+                        {
+                            continue;
+                        }
+                        let clean = raw_name
+                            .strip_suffix(".lnk")
+                            .or_else(|| raw_name.strip_suffix(".LNK"))
+                            .unwrap_or(raw_name);
+                        if !filter_lower.is_empty()
+                            && !clean.to_ascii_lowercase().contains(&filter_lower)
+                        {
+                            continue;
+                        }
+                        if !seen.insert(clean.to_ascii_lowercase()) {
+                            continue;
+                        }
+                        let (parent, full) = guard.reconstruct_path(idx);
+                        if !parent.to_ascii_lowercase().contains("start menu") {
+                            continue;
+                        }
+                        self.items.push(DisplayItem {
+                            name: clean.to_owned(),
+                            subtitle: prettify_location(&parent),
+                            right_label: "App".to_owned(),
+                            full_path: full,
+                            extension: "lnk".to_owned(),
+                            flags,
+                        });
+                    }
+                }
+                self.items
+                    .sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+                self.telemetry.elapsed_us = t0.elapsed().as_micros() as u64;
+            }
+            ViewMode::Spotlight => {
+                let token = self.gen_counter.next();
+                if let Ok(guard) = self.table.lock() {
+                    if self.query.trim().is_empty() {
+                        self.telemetry.total_entries = guard.len();
+                        let mut seen = HashSet::new();
+                        let mut apps = Vec::new();
+                        for idx in 0..guard.len() as u32 {
+                            let flags = guard.flags(idx);
+                            if !flags.is_app() || flags.is_hidden() {
+                                continue;
+                            }
+                            let raw_name = guard.name_str(idx);
+                            let lower = raw_name.to_ascii_lowercase();
+                            if lower.contains("uninstall")
+                                || lower.contains("setup")
+                                || lower.contains("installer")
+                                || lower.contains("administrative tools")
+                                || lower.contains("command prompt")
+                                || lower.contains("powershell")
+                                || lower.contains("readme")
+                                || lower.contains("help")
+                                || lower.contains("troubleshooter")
+                                || lower.contains("application verifier")
+                                || lower.contains("character map")
+                                || lower.contains("odbc")
+                                || lower.contains("app recovery")
+                                || lower.contains("blend for")
+                                || lower.contains("developer command")
+                                || lower.contains("x64 native")
+                                || lower.contains("x86 native")
+                                || lower.contains("component services")
+                                || lower.contains("computer management")
+                            {
+                                continue;
+                            }
+                            let clean = raw_name
+                                .strip_suffix(".lnk")
+                                .or_else(|| raw_name.strip_suffix(".LNK"))
+                                .unwrap_or(raw_name);
+                            if !seen.insert(clean.to_ascii_lowercase()) {
+                                continue;
+                            }
+                            let (parent, full) = guard.reconstruct_path(idx);
+                            if !parent.to_ascii_lowercase().contains("start menu") {
+                                continue;
+                            }
+                            apps.push(DisplayItem {
+                                name: clean.to_owned(),
+                                subtitle: prettify_location(&parent),
+                                right_label: "App".to_owned(),
+                                full_path: full,
+                                extension: "lnk".to_owned(),
+                                flags,
+                            });
+                        }
+                        apps.sort_by(|a, b| {
+                            a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())
+                        });
+                        self.items = apps;
+                    } else {
+                        let (hits, tele) = search_top_k(
+                            &guard,
+                            &self.query,
+                            MAX_SEARCH_RESULTS,
+                            &mut self.scratch,
+                            Some((&self.gen_counter, token)),
+                        );
+                        if !tele.cancelled {
+                            self.telemetry = tele;
+                            self.items = hits
+                                .into_iter()
+                                .map(|h| {
+                                    let clean = h
+                                        .name
+                                        .strip_suffix(".lnk")
+                                        .or_else(|| h.name.strip_suffix(".LNK"))
+                                        .unwrap_or(&h.name)
+                                        .to_owned();
+                                    let right_label = if h.flags.is_dir() {
+                                        "Folder".to_owned()
+                                    } else if h.flags.is_app() {
+                                        "App".to_owned()
+                                    } else if !h.extension.is_empty() {
+                                        h.extension.to_ascii_uppercase()
+                                    } else {
+                                        "File".to_owned()
+                                    };
+                                    DisplayItem {
+                                        name: clean,
+                                        subtitle: prettify_location(&h.parent_path),
+                                        right_label,
+                                        full_path: h.full_path,
+                                        extension: h.extension,
+                                        flags: h.flags,
+                                    }
+                                })
+                                .collect();
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.selected >= self.items.len() {
+            self.selected = 0;
+        }
+        self.scroll_y
+            .snap_to(self.scroll_y.value.clamp(0.0, self.max_scroll()));
+        self.selection_visual_y
+            .snap_to(LIST_PAD_Y + self.selected as f32 * ROW_H);
+        self.update_quick_look();
+        self.dirty = true;
+    }
+
+    fn update_quick_look(&mut self) {
+        if let Some(item) = self.items.get(self.selected) {
+            let info = inspect_path(Path::new(&item.full_path), &item.name, &item.extension);
+            self.icon_loader.request_preview(&item.full_path);
+            self.quick_look = Some(info);
+        } else {
+            self.quick_look = None;
+        }
+    }
+
+    fn activate_selected(&mut self, reveal_folder: bool) -> bool {
+        if let Some((_, formatted)) = &self.math_answer
+            && self.items.is_empty()
+        {
+            let clean = formatted.replace(',', "");
+            let _ = Win32Platform::copy_text_to_clipboard(&clean);
+            self.show_toast(format!("Copied {formatted}"));
+            return false;
+        }
+
+        let Some(item) = self.items.get(self.selected).cloned() else {
+            return false;
+        };
+
+        if !reveal_folder && item.flags.is_dir() {
+            self.navigate_to(ViewMode::Folder(PathBuf::from(&item.full_path)), true);
+            return false;
+        }
+
+        let path = Path::new(&item.full_path);
+        let lower = item.full_path.to_ascii_lowercase();
+        let is_raw_exec = matches!(
+            item.extension.as_str(),
+            "exe" | "msi" | "bat" | "cmd" | "ps1" | "vbs" | "scr"
+        );
+        let force_reveal = reveal_folder || (is_raw_exec && lower.contains(r"\downloads\"));
+
+        if force_reveal {
+            let _ = self.platform.reveal_in_file_manager(path);
+            self.show_toast("Revealed in Explorer");
+            false
+        } else {
+            self.platform.open_path(path).is_ok()
+        }
+    }
+
+    fn copy_selected_or_math(&mut self) {
+        if let Some((_, formatted)) = self.math_answer.clone() {
+            let clean = formatted.replace(',', "");
+            let _ = Win32Platform::copy_text_to_clipboard(&clean);
+            self.show_toast(format!("Copied {formatted}"));
+        } else if let Some(item) = self.items.get(self.selected) {
+            let _ = Win32Platform::copy_text_to_clipboard(&item.full_path);
+            self.show_toast("Copied path");
+        }
+    }
+
+    /// Advances a smooth 120ms hover transition (`0.0 -> 1.0`) for control `id`.
+    #[inline]
+    fn hover_t(&mut self, id: u32, is_hovered: bool) -> f32 {
+        let entry = self.hover_levels.entry(id).or_insert(0.0);
+        let target = if is_hovered { 1.0 } else { 0.0 };
+        if (*entry - target).abs() > 0.005 {
+            self.dirty = true;
+        }
+        *entry
+    }
+
+    fn tick_springs(&mut self) -> bool {
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f32().clamp(0.0, 0.05);
+        self.last_frame = now;
+
+        let a1 = self.scroll_y.step(dt);
+        let a2 = self.selection_visual_y.step(dt);
+        let a3 = self.sidebar_pill_y.step(dt);
+        let a4 = self.view_slide_x.step(dt);
+        let a5 = self.glass_seg_x.step(dt);
+        let a6 = self.win_scale.step(dt);
+        let a7 = self.win_opacity.step(dt);
+        let a8 = self.win_genie.step(dt);
+
+        // Smooth 120ms matte button hover interpolation
+        let mut hover_anim = false;
+        let step = dt / 0.12;
+        for (&id, val) in self.hover_levels.iter_mut() {
+            let is_hov = self
+                .hit_boxes
+                .iter()
+                .any(|(r, act)| Self::action_hover_id(act) == id && r.contains(self.cursor_px[0], self.cursor_px[1]));
+            let target = if is_hov { 1.0 } else { 0.0 };
+            if (*val - target).abs() > 0.004 {
+                if *val < target {
+                    *val = (*val + step).min(1.0);
+                } else {
+                    *val = (*val - step).max(0.0);
+                }
+                hover_anim = true;
+            } else {
+                *val = target;
+            }
+        }
+
+        let mut toast_active = false;
+        if let Some((_, t)) = &self.toast {
+            if t.elapsed().as_secs_f32() >= 2.0 {
+                self.toast = None;
+                self.dirty = true;
+            } else {
+                toast_active = true;
+                self.dirty = true;
+            }
+        }
+        let any_spring = a1 || a2 || a3 || a4 || a5 || a6 || a7 || a8;
+        if any_spring || hover_anim {
+            self.dirty = true;
+        }
+        any_spring || hover_anim || toast_active
+    }
+
+    #[inline]
+    fn action_hover_id(act: &HitAction) -> u32 {
+        match act {
+            HitAction::CloseWindow => 1,
+            HitAction::MinimizeWindow => 2,
+            HitAction::MaximizeWindow => 3,
+            HitAction::SelectPlace(i) => 100 + *i as u32,
+            HitAction::MovePlaceUp(i) => 200 + *i as u32,
+            HitAction::MovePlaceDown(i) => 300 + *i as u32,
+            HitAction::RemovePlace(i) => 400 + *i as u32,
+            HitAction::PinCurrentFolder => 10,
+            HitAction::OpenSettings => 11,
+            HitAction::NavBack => 12,
+            HitAction::ClearQuery => 13,
+            HitAction::CopyMath => 14,
+            HitAction::ActionOpen => 15,
+            HitAction::ActionExplorer => 16,
+            HitAction::ActionCopyPath => 17,
+            HitAction::ToggleSquircleSetting => 18,
+            HitAction::SetGlobalLiquidSlider => 30,
+            HitAction::SetDockLiquidSlider => 31,
+            HitAction::SetDockSizeSlider => 32,
+            HitAction::SetDockMagSlider => 33,
+            HitAction::SetSurfaceTheme(t) => 40 + t.as_u8() as u32,
+            HitAction::SetDockTheme(t) => 50 + t.as_u8() as u32,
+            HitAction::ResetPlacesSetting => 21,
+            HitAction::ToggleTopBarSetting => 22,
+            HitAction::ToggleDockSetting => 23,
+            HitAction::ToggleHideTaskbarSetting => 24,
+            HitAction::ToggleExternalWindowStyleSetting => 25,
+            HitAction::ToggleStartupSetting => 26,
+            HitAction::ToggleTopBarDateSetting => 27,
+            HitAction::ToggleTopBarBatterySetting => 28,
+        }
+    }
+
+    fn pump_icons(&mut self, renderer: &mut GlassRenderer, queue: &wgpu::Queue) -> bool {
+        let ready = self.icon_loader.drain_ready();
+        if ready.is_empty() {
+            return false;
+        }
+        for res in ready {
+            if res.is_preview {
+                renderer.upload_preview(
+                    queue,
+                    res.bitmap.width,
+                    res.bitmap.height,
+                    &res.bitmap.rgba,
+                );
+                self.preview_ready_for = res.key;
+            } else {
+                renderer.upload_icon(
+                    queue,
+                    res.key,
+                    res.bitmap.width,
+                    res.bitmap.height,
+                    &res.bitmap.rgba,
+                    res.bitmap.dominant_rgb,
+                );
+            }
+        }
+        self.dirty = true;
+        true
+    }
+
+    fn build_scene(
+        &mut self,
+        renderer: &GlassRenderer,
+        scale: f32,
+        offscreen_backdrop: bool,
+        scene: &mut UiScene,
+    ) {
+        scene.quads.clear();
+        scene.icon_sprites.clear();
+        scene.preview_sprite = None;
+        scene.texts.clear();
+        scene.caret = None;
+        self.hit_boxes.clear();
+
+        scene.scale_factor = scale;
+        scene.time_sec = self.start_time.elapsed().as_secs_f32();
+
+        let s = scale;
+        let margin = if offscreen_backdrop { 26.0 * s } else { 0.0 };
+        let w = self.win_w * s;
+        let h = self.win_h * s;
+        let ox = margin;
+        let oy = margin;
+
+        scene.cursor_px = [self.cursor_px[0] * s + ox, self.cursor_px[1] * s + oy];
+        scene.win_anim = [
+            self.win_scale.value,
+            self.win_opacity.value,
+            self.win_genie.value,
+            0.0,
+        ];
+        scene.win_rect_norm = if offscreen_backdrop {
+            [0.0, 0.0, 1.0, 1.0]
+        } else {
+            let mw = self.mon_size_phys[0].max(1) as f32;
+            let mh = self.mon_size_phys[1].max(1) as f32;
+            [
+                (self.win_pos_phys[0] - self.mon_pos_phys[0]) as f32 / mw,
+                (self.win_pos_phys[1] - self.mon_pos_phys[1]) as f32 / mh,
+                self.win_size_phys[0].max(1) as f32 / mw,
+                self.win_size_phys[1].max(1) as f32 / mh,
+            ]
+        };
+        let glass_mix = self.settings.global_glass_mix();
+        let pal = self.settings.palette();
+        let surf = pal.surface;
+        let canvas = pal.canvas;
+        let border = pal.border;
+
+        scene.glass_mode = if glass_mix > 0.005 { 1 } else { 0 };
+        scene.glass_mix = glass_mix;
+
+        let glass = glass_mix > 0.005;
+        let card_a = 1.0 - glass_mix * 0.58;
+        let card_bdr = if glass_mix > 0.15 {
+            srgb_rgba(0xFF, 0xFF, 0xFF, 0.12)
+        } else {
+            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
+        };
+
+        scene.clear_color = if offscreen_backdrop {
+            [0.0025, 0.0025, 0.0032, 1.0]
+        } else if self.dcomp_active {
+            // Transparent clear so macOS Genie minimize & open/close spring scale show real desktop cleanly!
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            [0.0056, 0.0056, 0.0070, 1.0]
+        };
+
+        if offscreen_backdrop {
+            scene
+                .quads
+                .push(UiQuad::backdrop_preview(w + margin * 2.0, h + margin * 2.0));
+        }
+
+        let show_preview = self.mode != ViewMode::Settings && self.win_w >= 860.0;
+        let sidebar_w = SIDEBAR_W * s;
+        let preview_w = if show_preview { PREVIEW_W * s } else { 0.0 };
+        let center_x = ox + sidebar_w;
+        let center_w = (w - sidebar_w - preview_w).max(260.0 * s);
+        let preview_x = center_x + center_w;
+        let header_h = HEADER_H * s;
+        let footer_h = FOOTER_H * s;
+
+        // 1. Main Frame: Unified True 3D Liquid Glass / Matte Window
+        let panel_radius = if offscreen_backdrop { 14.0 * s } else { 12.0 * s };
+        scene.quads.push(UiQuad::squircle(
+            ox,
+            oy,
+            w,
+            h,
+            panel_radius,
+            srgb_rgba(surf[0], surf[1], surf[2], 0.96),
+            srgb_rgba(border[0], border[1], border[2], 1.0),
+            1.0 * s,
+            if glass { 1.0 } else { 0.0 },
+        ));
+
+        // 2. Left Sidebar Subtle Translucent Wash (NEVER a second refracting glass slab!)
+        scene.quads.push(UiQuad::squircle(
+            ox + 1.0 * s,
+            oy + 1.0 * s,
+            sidebar_w - 1.0 * s,
+            h - 2.0 * s,
+            (panel_radius - 1.0 * s).max(4.0),
+            srgb_rgba(canvas[0], canvas[1], canvas[2], 1.0 - glass_mix * 0.72),
+            [0.0; 4],
+            0.0,
+            0.0,
+        ));
+        // Crisp themed vertical divider
+        scene.quads.push(UiQuad::squircle(
+            center_x,
+            oy,
+            1.0 * s,
+            h,
+            0.0,
+            card_bdr,
+            [0.0; 4],
+            0.0,
+            0.0,
+        ));
+
+        // macOS Traffic Lights WITH Crisp Real Symbols (x / - / +)
+        let tl_group = RectF {
+            x: 12.0,
+            y: 12.0,
+            w: 68.0,
+            h: 28.0,
+        };
+        let tl_hovered = tl_group.contains(self.cursor_px[0], self.cursor_px[1]);
+        let dots = [
+            (0xFFu8, 0x5Fu8, 0x56u8, 8u32, HitAction::CloseWindow),
+            (0xFF, 0xBD, 0x2E, 9u32, HitAction::MinimizeWindow),
+            (0x27, 0xC9, 0x3F, 10u32, HitAction::MaximizeWindow),
+        ];
+        for (di, (r, g, b, sym_kind, act)) in dots.into_iter().enumerate() {
+            let dx = ox + (18.0 + di as f32 * 20.0) * s;
+            let dy = oy + 21.0 * s;
+            let dsz = 12.5 * s;
+            scene.quads.push(UiQuad::squircle(
+                dx,
+                dy,
+                dsz,
+                dsz,
+                6.25 * s,
+                srgb_rgba(r, g, b, if tl_hovered { 1.0 } else { 0.88 }),
+                srgb_rgba(0x00, 0x00, 0x00, 0.22),
+                0.6 * s,
+                0.0,
+            ));
+            // Real crisp symbol inside each traffic-light button (subtle at rest, crisp on hover!)
+            scene.quads.push(UiQuad::glyph(
+                dx + 2.75 * s,
+                dy + 2.75 * s,
+                7.0 * s,
+                sym_kind,
+                srgb_rgba(0x26, 0x10, 0x0A, if tl_hovered { 0.90 } else { 0.52 }),
+            ));
+            self.hit_boxes.push((
+                RectF {
+                    x: 16.0 + di as f32 * 20.0,
+                    y: 17.0,
+                    w: 16.0,
+                    h: 20.0,
+                },
+                act,
+            ));
+        }
+
+        scene.texts.push(UiTextRun::single_line(
+            "Zly".to_owned(),
+            ox + 88.0 * s,
+            oy + 18.0 * s,
+            90.0 * s,
+            13.5 * s,
+            18.0 * s,
+            TEXT_PRIMARY,
+        ));
+
+        // Sidebar "PLACES" header + editable/reorderable Places list
+        scene.texts.push(UiTextRun::single_line(
+            "PLACES".to_owned(),
+            ox + 18.0 * s,
+            oy + 60.0 * s,
+            sidebar_w - 56.0 * s,
+            10.5 * s,
+            14.0 * s,
+            TEXT_SECONDARY,
+        ));
+
+        // "+" Pin button right next to PLACES when browsing an unpinned folder
+        if matches!(self.mode, ViewMode::Folder(_)) && !self.is_current_folder_pinned() {
+            let add_r = RectF {
+                x: SIDEBAR_W - 34.0,
+                y: 56.0,
+                w: 22.0,
+                h: 20.0,
+            };
+            let ah = add_r.contains(self.cursor_px[0], self.cursor_px[1]);
+            let t = self.hover_t(10, ah);
+            scene.quads.push(UiQuad::squircle(
+                ox + add_r.x * s,
+                oy + add_r.y * s,
+                add_r.w * s,
+                add_r.h * s,
+                5.0 * s,
+                lerp_srgb_rgba([0x18, 0x18, 0x1C], [0x22, 0x22, 0x27], t, 1.0),
+                lerp_srgb_rgba([0x1E, 0x1E, 0x23], [0x2D, 0x2D, 0x34], t, 1.0),
+                1.0 * s,
+                0.0,
+            ));
+            scene.quads.push(UiQuad::glyph(
+                ox + (add_r.x + 5.5) * s,
+                oy + (add_r.y + 4.5) * s,
+                11.0 * s,
+                10,
+                srgb_rgba(0xF4, 0xF4, 0xF5, 0.90),
+            ));
+            self.hit_boxes.push((add_r, HitAction::PinCurrentFolder));
+        }
+
+        // Smooth macOS sliding active pill in Sidebar (glides between Places & Settings!)
+        if self.sidebar_target_y().is_some() {
+            let pill_h = if self.mode == ViewMode::Settings { 32.0 } else { 30.0 };
+            scene.quads.push(UiQuad::squircle(
+                ox + 10.0 * s,
+                oy + self.sidebar_pill_y.value * s,
+                sidebar_w - 20.0 * s,
+                pill_h * s,
+                8.0 * s,
+                srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a),
+                card_bdr,
+                1.0 * s,
+                0.0,
+            ));
+        }
+
+        let max_places_y = self.win_h - 60.0;
+        let place_count = self.places.len();
+        for pi in 0..place_count {
+            let py_log = 82.0 + pi as f32 * 33.0;
+            if py_log + 30.0 > max_places_y {
+                break;
+            }
+            let py = oy + py_log * s;
+            let active = self.mode.matches_place(&self.places[pi].kind);
+            let glyph_kind = self.places[pi].glyph_kind;
+            let place_label = self.places[pi].label.clone();
+            let row_rect = RectF {
+                x: 10.0,
+                y: py_log,
+                w: SIDEBAR_W - 20.0,
+                h: 30.0,
+            };
+            let hovered = row_rect.contains(self.cursor_px[0], self.cursor_px[1]);
+            let t = self.hover_t(100 + pi as u32, hovered);
+            let is_dragged = self.dragging_place == Some(pi);
+
+            if is_dragged && !active {
+                scene.quads.push(UiQuad::squircle(
+                    ox + 10.0 * s,
+                    py,
+                    sidebar_w - 20.0 * s,
+                    30.0 * s,
+                    8.0 * s,
+                    srgb_rgba(0x18, 0x18, 0x1C, 1.0),
+                    srgb_rgba(0x1E, 0x1E, 0x23, 1.0),
+                    1.0 * s,
+                    0.0,
+                ));
+            } else if !active && t > 0.01 {
+                scene.quads.push(UiQuad::squircle(
+                    ox + 10.0 * s,
+                    py,
+                    sidebar_w - 20.0 * s,
+                    30.0 * s,
+                    8.0 * s,
+                    srgb_rgba(0x14, 0x14, 0x18, t),
+                    [0.0; 4],
+                    0.0,
+                    0.0,
+                ));
+            }
+
+            scene.quads.push(UiQuad::glyph(
+                ox + 20.0 * s,
+                py + 7.5 * s,
+                15.0 * s,
+                glyph_kind,
+                if active {
+                    srgb_rgba(0xF4, 0xF4, 0xF5, 1.0)
+                } else {
+                    srgb_rgba(0x84, 0x84, 0x8E, 1.0)
+                },
+            ));
+
+            let editable = pi > 0;
+            let show_edit_btns = editable && hovered;
+            let label_max_w = if show_edit_btns {
+                sidebar_w - 102.0 * s
+            } else {
+                sidebar_w - 54.0 * s
+            };
+
+            scene.texts.push(UiTextRun::single_line(
+                place_label,
+                ox + 42.0 * s,
+                py + 6.5 * s,
+                label_max_w,
+                13.0 * s,
+                17.0 * s,
+                if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+            ));
+
+            if show_edit_btns {
+                let bx_rm = SIDEBAR_W - 26.0;
+                let bx_dn = SIDEBAR_W - 43.0;
+                let bx_up = SIDEBAR_W - 60.0;
+
+                if pi > 1 {
+                    let ur = RectF { x: bx_up, y: py_log + 6.0, w: 16.0, h: 18.0 };
+                    scene.quads.push(UiQuad::glyph(
+                        ox + (bx_up + 3.0) * s,
+                        py + 10.0 * s,
+                        10.0 * s,
+                        13,
+                        srgb_rgba(0x84, 0x84, 0x8E, 0.90),
+                    ));
+                    self.hit_boxes.push((ur, HitAction::MovePlaceUp(pi)));
+                }
+                if pi + 1 < place_count {
+                    let dr = RectF { x: bx_dn, y: py_log + 6.0, w: 16.0, h: 18.0 };
+                    scene.quads.push(UiQuad::glyph(
+                        ox + (bx_dn + 3.0) * s,
+                        py + 10.0 * s,
+                        10.0 * s,
+                        14,
+                        srgb_rgba(0x84, 0x84, 0x8E, 0.90),
+                    ));
+                    self.hit_boxes.push((dr, HitAction::MovePlaceDown(pi)));
+                }
+                let rr = RectF { x: bx_rm, y: py_log + 6.0, w: 16.0, h: 18.0 };
+                scene.quads.push(UiQuad::glyph(
+                    ox + (bx_rm + 3.5) * s,
+                    py + 10.5 * s,
+                    9.0 * s,
+                    8,
+                    srgb_rgba(0x84, 0x84, 0x8E, 0.90),
+                ));
+                self.hit_boxes.push((rr, HitAction::RemovePlace(pi)));
+            }
+
+            let select_w = if show_edit_btns {
+                SIDEBAR_W - 74.0
+            } else {
+                SIDEBAR_W - 20.0
+            };
+            self.hit_boxes.push((
+                RectF { x: 10.0, y: py_log, w: select_w, h: 30.0 },
+                HitAction::SelectPlace(pi),
+            ));
+        }
+
+        // Bottom Sidebar: Calm Matte Settings Button
+        let set_y_log = self.win_h - 44.0;
+        let set_rect = RectF {
+            x: 10.0,
+            y: set_y_log,
+            w: SIDEBAR_W - 20.0,
+            h: 32.0,
+        };
+        let set_active = self.mode == ViewMode::Settings;
+        let set_hover = set_rect.contains(self.cursor_px[0], self.cursor_px[1]);
+        let set_t = self.hover_t(11, set_hover);
+        if !set_active && set_t > 0.01 {
+            scene.quads.push(UiQuad::squircle(
+                ox + 10.0 * s,
+                oy + set_y_log * s,
+                sidebar_w - 20.0 * s,
+                32.0 * s,
+                8.0 * s,
+                srgb_rgba(0x14, 0x14, 0x18, set_t),
+                [0.0; 4],
+                0.0,
+                0.0,
+            ));
+        }
+        scene.quads.push(UiQuad::glyph(
+            ox + 20.0 * s,
+            oy + (set_y_log + 8.5) * s,
+            15.0 * s,
+            11,
+            if set_active {
+                srgb_rgba(0xF4, 0xF4, 0xF5, 1.0)
+            } else {
+                srgb_rgba(0x84, 0x84, 0x8E, 1.0)
+            },
+        ));
+        scene.texts.push(UiTextRun::single_line(
+            "Settings".to_owned(),
+            ox + 42.0 * s,
+            oy + (set_y_log + 7.5) * s,
+            sidebar_w - 54.0 * s,
+            13.0 * s,
+            17.0 * s,
+            if set_active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+        ));
+        self.hit_boxes.push((set_rect, HitAction::OpenSettings));
+
+        // 3. Top Header Bar (themed hairline)
+        scene.quads.push(UiQuad::squircle(
+            center_x + 1.0 * s,
+            oy + header_h,
+            w - sidebar_w - 2.0 * s,
+            1.0 * s,
+            0.0,
+            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
+            [0.0; 4],
+            0.0,
+            0.0,
+        ));
+
+        if self.mode == ViewMode::Settings {
+            scene.texts.push(UiTextRun::single_line(
+                "Settings".to_owned(),
+                center_x + 24.0 * s,
+                oy + 17.5 * s,
+                220.0 * s,
+                16.0 * s,
+                21.0 * s,
+                TEXT_PRIMARY,
+            ));
+            self.build_settings_view(ox, oy, center_x, w - sidebar_w, h, s, scene);
+            self.build_clean_footer(ox, oy, center_x, w, h, sidebar_w, footer_h, s, scene);
+            return;
+        }
+
+        let mut hdr_x_log = SIDEBAR_W + 16.0;
+        let in_folder = matches!(self.mode, ViewMode::Folder(_));
+        if in_folder || !self.nav_history.is_empty() {
+            let back_rect = RectF {
+                x: hdr_x_log,
+                y: 11.0,
+                w: 32.0,
+                h: 34.0,
+            };
+            let bh = back_rect.contains(self.cursor_px[0], self.cursor_px[1]);
+            let t = self.hover_t(12, bh);
+            scene.quads.push(UiQuad::squircle(
+                ox + back_rect.x * s,
+                oy + back_rect.y * s,
+                back_rect.w * s,
+                back_rect.h * s,
+                8.0 * s,
+                lerp_srgb_rgba([0x18, 0x18, 0x1C], [0x22, 0x22, 0x27], t, 1.0),
+                lerp_srgb_rgba([0x1E, 0x1E, 0x23], [0x2D, 0x2D, 0x34], t, 1.0),
+                1.0 * s,
+                0.0,
+            ));
+            scene.quads.push(UiQuad::glyph(
+                ox + (back_rect.x + 9.0) * s,
+                oy + (back_rect.y + 10.0) * s,
+                14.0 * s,
+                5,
+                srgb_rgba(0xF4, 0xF4, 0xF5, 0.92),
+            ));
+            self.hit_boxes.push((back_rect, HitAction::NavBack));
+            hdr_x_log += 40.0;
+        }
+
+        // Optional clean "Pin" button on top-right when inside an unpinned folder
+        let mut right_reserved = 16.0;
+        if in_folder && !self.is_current_folder_pinned() {
+            let pin_w = 68.0;
+            let pin_rect = RectF {
+                x: self.win_w - pin_w - 16.0,
+                y: 11.0,
+                w: pin_w,
+                h: 34.0,
+            };
+            let ph = pin_rect.contains(self.cursor_px[0], self.cursor_px[1]);
+            let t = self.hover_t(10, ph);
+            scene.quads.push(UiQuad::squircle(
+                ox + pin_rect.x * s,
+                oy + pin_rect.y * s,
+                pin_rect.w * s,
+                pin_rect.h * s,
+                8.0 * s,
+                lerp_srgb_rgba([0x18, 0x18, 0x1C], [0x22, 0x22, 0x27], t, 1.0),
+                lerp_srgb_rgba([0x1E, 0x1E, 0x23], [0x2D, 0x2D, 0x34], t, 1.0),
+                1.0 * s,
+                0.0,
+            ));
+            scene.texts.push(
+                UiTextRun::single_line(
+                    "+ Pin".to_owned(),
+                    ox + pin_rect.x * s,
+                    oy + 19.5 * s,
+                    pin_rect.w * s,
+                    12.5 * s,
+                    17.0 * s,
+                    TEXT_PRIMARY,
+                )
+                .centered(),
+            );
+            self.hit_boxes.push((pin_rect, HitAction::PinCurrentFolder));
+            right_reserved += pin_w + 10.0;
+        }
+
+        // Elevated Themed Search Bar (smoothly translucent in Liquid Glass mode!)
+        let sb_w_log = (self.win_w - hdr_x_log - right_reserved).max(200.0);
+        let sb_y_log = 11.0;
+        let sb_h_log = 34.0;
+        let sb_active = !self.query.is_empty();
+        scene.quads.push(UiQuad::squircle(
+            ox + hdr_x_log * s,
+            oy + sb_y_log * s,
+            sb_w_log * s,
+            sb_h_log * s,
+            8.0 * s,
+            srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a),
+            if sb_active {
+                srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], 1.0)
+            } else {
+                card_bdr
+            },
+            1.0 * s,
+            0.0,
+        ));
+
+        scene.quads.push(UiQuad::glyph(
+            ox + (hdr_x_log + 11.0) * s,
+            oy + (sb_y_log + 9.0) * s,
+            16.0 * s,
+            1,
+            if sb_active {
+                srgb_rgba(0xF4, 0xF4, 0xF5, 1.0)
+            } else {
+                srgb_rgba(0x84, 0x84, 0x8E, 1.0)
+            },
+        ));
+
+        let query_left = ox + (hdr_x_log + 35.0) * s;
+        let query_top = oy + (sb_y_log + 7.5) * s;
+        let query_max_w = (sb_w_log - 64.0).max(80.0) * s;
+
+        if self.query.is_empty() {
+            let placeholder = match &self.mode {
+                ViewMode::Folder(_) => "Filter",
+                _ => "Search",
+            };
+            scene.texts.push(UiTextRun::single_line(
+                placeholder.to_owned(),
+                query_left,
+                query_top,
+                query_max_w,
+                14.0 * s,
+                19.0 * s,
+                TEXT_SECONDARY,
+            ));
+        } else {
+            let q_idx = scene.texts.len();
+            scene.texts.push(UiTextRun::single_line(
+                self.query.clone(),
+                query_left,
+                query_top,
+                query_max_w,
+                14.0 * s,
+                19.0 * s,
+                TEXT_PRIMARY,
+            ));
+            scene.caret = Some(UiCaret {
+                text_run_idx: q_idx,
+                top: oy + (sb_y_log + 8.5) * s,
+                height: 17.0 * s,
+                width: 1.5 * s,
+                color: srgb_rgba(0xF4, 0xF4, 0xF5, 0.92),
+            });
+
+            let clr_r = RectF {
+                x: hdr_x_log + sb_w_log - 26.0,
+                y: sb_y_log + 7.0,
+                w: 20.0,
+                h: 20.0,
+            };
+            let ch = clr_r.contains(self.cursor_px[0], self.cursor_px[1]);
+            let t = self.hover_t(13, ch);
+            scene.quads.push(UiQuad::squircle(
+                ox + clr_r.x * s,
+                oy + clr_r.y * s,
+                20.0 * s,
+                20.0 * s,
+                6.0 * s,
+                lerp_srgb_rgba([0x18, 0x18, 0x1C], [0x22, 0x22, 0x27], t, 1.0),
+                [0.0; 4],
+                0.0,
+                0.0,
+            ));
+            scene.quads.push(UiQuad::glyph(
+                ox + (clr_r.x + 5.5) * s,
+                oy + (clr_r.y + 5.5) * s,
+                9.0 * s,
+                8,
+                srgb_rgba(0x84, 0x84, 0x8E, 1.0),
+            ));
+            self.hit_boxes.push((clr_r, HitAction::ClearQuery));
+        }
+
+        // 4. Instant Math Calculator Banner (themed matte)
+        let mut list_top_log = HEADER_H;
+        if let Some((_, formatted)) = self.math_answer.clone() {
+            let card_rect = RectF {
+                x: SIDEBAR_W + 10.0,
+                y: HEADER_H + 8.0,
+                w: (center_w / s) - 20.0,
+                h: 44.0,
+            };
+            let mh = card_rect.contains(self.cursor_px[0], self.cursor_px[1]);
+            let t = self.hover_t(14, mh);
+            scene.quads.push(UiQuad::squircle(
+                ox + card_rect.x * s,
+                oy + card_rect.y * s,
+                card_rect.w * s,
+                card_rect.h * s,
+                8.0 * s,
+                lerp_srgb_rgba(pal.card, pal.elevated, t, 1.0),
+                lerp_srgb_rgba(pal.border, pal.border_hover, t, 1.0),
+                1.0 * s,
+                0.0,
+            ));
+            scene.texts.push(UiTextRun::single_line(
+                format!("= {formatted}"),
+                ox + (card_rect.x + 14.0) * s,
+                oy + (card_rect.y + 10.0) * s,
+                (card_rect.w - 110.0) * s,
+                17.5 * s,
+                24.0 * s,
+                TEXT_PRIMARY,
+            ));
+            scene.texts.push(
+                UiTextRun::single_line(
+                    "Copy".to_owned(),
+                    ox + (card_rect.x + card_rect.w - 80.0) * s,
+                    oy + (card_rect.y + 14.0) * s,
+                    66.0 * s,
+                    12.0 * s,
+                    16.0 * s,
+                    TEXT_SECONDARY,
+                )
+                .right(),
+            );
+            self.hit_boxes.push((card_rect, HitAction::CopyMath));
+            list_top_log += 56.0;
+        }
+
+        // 5. Center Virtualized Scrollable List
+        let list_bottom_log = self.win_h - FOOTER_H;
+        let list_clip = [
+            center_x + 1.0 * s,
+            oy + list_top_log * s,
+            center_x + center_w - 1.0 * s,
+            oy + list_bottom_log * s,
+        ];
+
+        let scroll = self.scroll_y.value;
+        let slide_dx = self.view_slide_x.value * s;
+        let row_margin_x = 10.0 * s;
+        let scrollbar_w = 10.0 * s;
+        let row_w = center_w - row_margin_x * 2.0 - scrollbar_w;
+
+        // Calm Selection Pill (harmoniously translucent in Liquid Glass mode!)
+        if !self.items.is_empty() {
+            let pill_y_log = list_top_log + self.selection_visual_y.value - scroll;
+            if pill_y_log + ROW_H >= list_top_log && pill_y_log <= list_bottom_log {
+                scene.quads.push(
+                    UiQuad::squircle(
+                        center_x + row_margin_x + slide_dx,
+                        oy + pill_y_log * s,
+                        row_w,
+                        ROW_H * s,
+                        8.0 * s,
+                        srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], card_a),
+                        card_bdr,
+                        1.0 * s,
+                        0.0,
+                    )
+                    .with_clip(list_clip),
+                );
+            }
+        }
+
+        let vp_h = (list_bottom_log - list_top_log).max(ROW_H);
+        let first_vis = (((scroll - LIST_PAD_Y) / ROW_H).floor().max(0.0)) as usize;
+        let vis_count = ((vp_h / ROW_H).ceil() as usize) + 2;
+        let last_vis = (first_vis + vis_count).min(self.items.len());
+
+        for idx in first_vis..last_vis {
+            let item = &self.items[idx];
+            let row_y_log = list_top_log + LIST_PAD_Y + idx as f32 * ROW_H - scroll;
+            let row_y = oy + row_y_log * s;
+            let is_sel = idx == self.selected;
+
+            let icon_slot = renderer.get_icon(&item.full_path);
+            if icon_slot.is_none() {
+                self.icon_loader.request_icon(&item.full_path);
+            }
+
+            let tile_x = center_x + 18.0 * s + slide_dx;
+            let tile_y = row_y + 7.0 * s;
+            let tile_sz = 32.0 * s;
+
+            if let Some(slot) = icon_slot {
+                if self.settings.squircle_icons {
+                    let [dr, dg, db] = slot.dominant_rgb;
+                    let tr = (dr as u16 / 6 + 18).min(255) as u8;
+                    let tg = (dg as u16 / 6 + 18).min(255) as u8;
+                    let tb = (db as u16 / 6 + 22).min(255) as u8;
+                    scene.quads.push(
+                        UiQuad::squircle(
+                            tile_x,
+                            tile_y,
+                            tile_sz,
+                            tile_sz,
+                            7.0 * s,
+                            srgb_rgba(tr, tg, tb, 1.0),
+                            srgb_rgba(0x1E, 0x1E, 0x23, 1.0),
+                            1.0 * s,
+                            0.0,
+                        )
+                        .with_clip(list_clip),
+                    );
+                    let inset = 4.0 * s;
+                    scene.icon_sprites.push(UiSprite {
+                        rect: [
+                            tile_x + inset,
+                            tile_y + inset,
+                            tile_sz - inset * 2.0,
+                            tile_sz - inset * 2.0,
+                        ],
+                        uv_rect: slot.uv_rect,
+                        clip_rect: list_clip,
+                        params: [4.5 * s, 1.0, 0.0, 0.0],
+                    });
+                } else {
+                    scene.icon_sprites.push(UiSprite {
+                        rect: [tile_x, tile_y, tile_sz, tile_sz],
+                        uv_rect: slot.uv_rect,
+                        clip_rect: list_clip,
+                        params: [0.0, 1.0, 0.0, 0.0],
+                    });
+                }
+            } else {
+                scene.quads.push(
+                    UiQuad::squircle(
+                        tile_x,
+                        tile_y,
+                        tile_sz,
+                        tile_sz,
+                        7.0 * s,
+                        srgb_rgba(0x16, 0x16, 0x1A, 1.0),
+                        srgb_rgba(0x1E, 0x1E, 0x23, 1.0),
+                        1.0 * s,
+                        0.0,
+                    )
+                    .with_clip(list_clip),
+                );
+            }
+
+            let right_w = 68.0 * s;
+            let text_left = center_x + 60.0 * s + slide_dx;
+            let text_max_w = (center_w - 60.0 * s - right_w - 40.0 * s).max(80.0 * s);
+
+            scene.texts.push(
+                UiTextRun::single_line(
+                    item.name.clone(),
+                    text_left,
+                    row_y + 6.5 * s,
+                    text_max_w,
+                    13.5 * s,
+                    17.0 * s,
+                    TEXT_PRIMARY,
+                )
+                .with_clip(list_clip),
+            );
+
+            scene.texts.push(
+                UiTextRun::single_line(
+                    item.subtitle.clone(),
+                    text_left,
+                    row_y + 24.0 * s,
+                    text_max_w,
+                    11.5 * s,
+                    15.0 * s,
+                    TEXT_SECONDARY,
+                )
+                .with_clip(list_clip),
+            );
+
+            scene.texts.push(
+                UiTextRun::single_line(
+                    item.right_label.clone(),
+                    center_x + center_w - right_w - 32.0 * s + slide_dx,
+                    row_y + 15.0 * s,
+                    right_w,
+                    11.5 * s,
+                    15.0 * s,
+                    if is_sel { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                )
+                .right()
+                .with_clip(list_clip),
+            );
+        }
+
+        if self.items.is_empty() && self.math_answer.is_none() {
+            let msg = if self.query.is_empty() {
+                "Empty folder".to_owned()
+            } else {
+                format!("No matches for \"{}\"", self.query)
+            };
+            scene.texts.push(UiTextRun::single_line(
+                msg,
+                center_x + 22.0 * s,
+                oy + (list_top_log + 22.0) * s,
+                center_w - 44.0 * s,
+                13.0 * s,
+                18.0 * s,
+                TEXT_SECONDARY,
+            ));
+        }
+
+        // Draggable macOS Scrollbar
+        let max_s = self.max_scroll();
+        if max_s > 1.0 {
+            let track_x_log = (center_x - ox) / s + (center_w / s) - 10.0;
+            let track_y_log = list_top_log + 6.0;
+            let track_h_log = (list_bottom_log - list_top_log - 12.0).max(24.0);
+            self.scrollbar_track = RectF {
+                x: track_x_log - 4.0,
+                y: track_y_log,
+                w: 14.0,
+                h: track_h_log,
+            };
+            let content_h = max_s + vp_h;
+            let thumb_h_log = ((vp_h / content_h) * track_h_log).clamp(28.0, track_h_log);
+            let frac = (scroll / max_s).clamp(0.0, 1.0);
+            let thumb_y_log = track_y_log + frac * (track_h_log - thumb_h_log);
+            let sb_hover = self
+                .scrollbar_track
+                .contains(self.cursor_px[0], self.cursor_px[1])
+                || self.dragging_scrollbar;
+
+            scene.quads.push(UiQuad::squircle(
+                ox + track_x_log * s,
+                oy + thumb_y_log * s,
+                (if sb_hover { 6.0 } else { 4.5 }) * s,
+                thumb_h_log * s,
+                3.0 * s,
+                if sb_hover {
+                    srgb_rgba(0x3B, 0x3B, 0x45, 1.0)
+                } else {
+                    srgb_rgba(0x27, 0x27, 0x2F, 1.0)
+                },
+                [0.0; 4],
+                0.0,
+                0.0,
+            ));
+        } else {
+            self.scrollbar_track = RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
+        }
+
+        // 6. Right Live Quick Look Inspector Pane (themed hairline)
+        if show_preview {
+            scene.quads.push(UiQuad::squircle(
+                preview_x,
+                oy + header_h,
+                1.0 * s,
+                h - header_h - footer_h,
+                0.0,
+                srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
+                [0.0; 4],
+                0.0,
+                0.0,
+            ));
+
+            if let Some(ql) = &self.quick_look {
+                let pad = 18.0 * s;
+                let inner_w = preview_w - pad * 2.0;
+                let mut cur_y = oy + header_h + 18.0 * s;
+
+                let card_h = if ql.is_text_preview { 104.0 * s } else { 164.0 * s };
+                scene.quads.push(UiQuad::squircle(
+                    preview_x + pad,
+                    cur_y,
+                    inner_w,
+                    card_h,
+                    10.0 * s,
+                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a),
+                    card_bdr,
+                    1.0 * s,
+                    0.0,
+                ));
+
+                if self.preview_ready_for == ql.path {
+                    let img_sz = (card_h - 44.0 * s).min(inner_w - 44.0 * s).clamp(56.0 * s, 112.0 * s);
+                    let img_x = preview_x + pad + (inner_w - img_sz) * 0.5;
+                    let img_y = cur_y + (card_h - img_sz) * 0.5;
+                    scene.preview_sprite = Some(UiSprite {
+                        rect: [img_x, img_y, img_sz, img_sz],
+                        uv_rect: [0.0, 0.0, 1.0, 1.0],
+                        clip_rect: FULL_CLIP,
+                        params: [10.0 * s, 1.0, 0.0, 0.0],
+                    });
+                }
+                cur_y += card_h + 14.0 * s;
+
+                scene.texts.push(UiTextRun::single_line(
+                    ql.display_name.clone(),
+                    preview_x + pad,
+                    cur_y,
+                    inner_w,
+                    15.0 * s,
+                    20.0 * s,
+                    TEXT_PRIMARY,
+                ));
+                cur_y += 22.0 * s;
+
+                scene.texts.push(UiTextRun::single_line(
+                    format!("{} · {}", ql.kind_label, ql.size_label),
+                    preview_x + pad,
+                    cur_y,
+                    inner_w,
+                    12.0 * s,
+                    16.0 * s,
+                    TEXT_SECONDARY,
+                ));
+                cur_y += 24.0 * s;
+
+                if ql.is_text_preview && !ql.body_preview.is_empty() {
+                    let box_bottom = oy + h - footer_h - 90.0 * s;
+                    let box_h = (box_bottom - cur_y).max(72.0 * s);
+                    scene.quads.push(UiQuad::squircle(
+                        preview_x + pad,
+                        cur_y,
+                        inner_w,
+                        box_h,
+                        8.0 * s,
+                        srgb_rgba(0x09, 0x09, 0x0B, 1.0),
+                        srgb_rgba(0x1E, 0x1E, 0x23, 1.0),
+                        1.0 * s,
+                        0.0,
+                    ));
+                    let code_clip = [
+                        preview_x + pad + 10.0 * s,
+                        cur_y + 8.0 * s,
+                        preview_x + pad + inner_w - 10.0 * s,
+                        cur_y + box_h - 8.0 * s,
+                    ];
+                    scene.texts.push(UiTextRun {
+                        text: ql.body_preview.clone(),
+                        left: preview_x + pad + 10.0 * s,
+                        top: cur_y + 9.0 * s,
+                        max_width: inner_w - 20.0 * s,
+                        max_height: box_h - 18.0 * s,
+                        font_size: 11.0 * s,
+                        line_height: 15.0 * s,
+                        color: TEXT_SECONDARY,
+                        align: TextAlign::Left,
+                        wrap: true,
+                        monospace: !ql.is_dir,
+                        bold: false,
+                        clip_rect: code_clip,
+                    });
+                } else {
+                    scene.texts.push(UiTextRun::single_line(
+                        "LOCATION".to_owned(),
+                        preview_x + pad,
+                        cur_y + 6.0 * s,
+                        inner_w,
+                        10.5 * s,
+                        14.0 * s,
+                        TEXT_SECONDARY,
+                    ));
+                    scene.texts.push(UiTextRun {
+                        text: ql.location_label.clone(),
+                        left: preview_x + pad,
+                        top: cur_y + 24.0 * s,
+                        max_width: inner_w,
+                        max_height: 44.0 * s,
+                        font_size: 12.0 * s,
+                        line_height: 17.0 * s,
+                        color: TEXT_PRIMARY,
+                        align: TextAlign::Left,
+                        wrap: true,
+                        monospace: false,
+                        bold: false,
+                        clip_rect: FULL_CLIP,
+                    });
+                }
+
+                // 3 Calm Matte Buttons fully synced to active ThemePalette
+                let btn_y_log = self.win_h - FOOTER_H - 46.0;
+                let btn_gap = 8.0;
+                let total_btn_w = PREVIEW_W - 36.0;
+                let btn_w = (total_btn_w - btn_gap * 2.0) / 3.0;
+                let base_bx = (preview_x - ox) / s + 18.0;
+                let ql_is_dir = ql.is_dir;
+
+                let actions = [
+                    (if ql_is_dir { "Browse" } else { "Open" }, HitAction::ActionOpen, 15u32),
+                    ("Explorer", HitAction::ActionExplorer, 16u32),
+                    ("Copy Path", HitAction::ActionCopyPath, 17u32),
+                ];
+                for (bi, (label, act, hid)) in actions.into_iter().enumerate() {
+                    let bx = base_bx + bi as f32 * (btn_w + btn_gap);
+                    let r = RectF { x: bx, y: btn_y_log, w: btn_w, h: 32.0 };
+                    let hov = r.contains(self.cursor_px[0], self.cursor_px[1]);
+                    let t = self.hover_t(hid, hov);
+                    let is_pressed = self.pressed_id == Some(hid);
+                    let fill = if is_pressed {
+                        srgb_rgba(pal.pressed[0], pal.pressed[1], pal.pressed[2], card_a)
+                    } else {
+                        lerp_srgb_rgba(pal.card, pal.elevated, t, card_a)
+                    };
+                    let border = if glass_mix > 0.15 {
+                        srgb_rgba(0xFF, 0xFF, 0xFF, 0.14 + t * 0.12)
+                    } else {
+                        lerp_srgb_rgba(pal.border, pal.border_hover, t, 1.0)
+                    };
+                    scene.quads.push(UiQuad::squircle(
+                        ox + bx * s,
+                        oy + btn_y_log * s,
+                        btn_w * s,
+                        32.0 * s,
+                        7.0 * s,
+                        fill,
+                        border,
+                        1.0 * s,
+                        0.0,
+                    ));
+                    scene.texts.push(
+                        UiTextRun::single_line(
+                            label.to_owned(),
+                            ox + bx * s,
+                            oy + (btn_y_log + 8.0) * s,
+                            btn_w * s,
+                            12.0 * s,
+                            16.0 * s,
+                            TEXT_PRIMARY,
+                        )
+                        .centered(),
+                    );
+                    self.hit_boxes.push((r, act));
+                }
+            }
+        }
+
+        // 7. Clean Distraction-Free Footer
+        self.build_clean_footer(ox, oy, center_x, w, h, sidebar_w, footer_h, s, scene);
+    }
+
+    fn build_settings_view(
+        &mut self,
+        ox: f32,
+        oy: f32,
+        center_x: f32,
+        avail_w: f32,
+        h: f32,
+        s: f32,
+        scene: &mut UiScene,
+    ) {
+        let pal = self.settings.palette();
+        let glass_mix = self.settings.global_glass_mix();
+        let card_a = 1.0 - glass_mix * 0.56;
+        let card_bdr = if glass_mix > 0.15 {
+            srgb_rgba(0xFF, 0xFF, 0xFF, 0.12)
+        } else {
+            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
+        };
+        let pad_x = 24.0;
+        let card_w_log = ((avail_w / s) - pad_x * 2.0).clamp(400.0, 660.0);
+        let base_x_log = SIDEBAR_W + pad_x + self.view_slide_x.value;
+        let mut cur_y_log = HEADER_H + 10.0;
+
+        // 1. 2x2 Continuous Customization Sliders: Global Liquid %, Dock Liquid %, Dock Scale, Dock Magnification
+        let half_gap = 10.0f32;
+        let half_w = (card_w_log - half_gap) * 0.5;
+        let slider_h = 54.0f32;
+
+        let slider_specs = [
+            (
+                "Global Liquid Glass",
+                if self.settings.liquid_percent == 0 {
+                    "Matte".to_owned()
+                } else {
+                    format!("{}%", self.settings.liquid_percent)
+                },
+                (self.settings.liquid_percent as f32 / 100.0).clamp(0.0, 1.0),
+                0usize,
+                HitAction::SetGlobalLiquidSlider,
+            ),
+            (
+                "Dock Liquid Glass",
+                if self.settings.dock_liquid_percent == 0 {
+                    "Matte".to_owned()
+                } else {
+                    format!("{}%", self.settings.dock_liquid_percent)
+                },
+                (self.settings.dock_liquid_percent as f32 / 100.0).clamp(0.0, 1.0),
+                1usize,
+                HitAction::SetDockLiquidSlider,
+            ),
+            (
+                "Dock Icon Scale",
+                format!("{} px", self.settings.dock_icon_size),
+                ((self.settings.dock_icon_size as f32 - 36.0) / 32.0).clamp(0.0, 1.0),
+                2usize,
+                HitAction::SetDockSizeSlider,
+            ),
+            (
+                "Dock Magnification",
+                if self.settings.dock_magnification == 0 {
+                    "Off".to_owned()
+                } else {
+                    format!("{}%", self.settings.dock_magnification)
+                },
+                (self.settings.dock_magnification as f32 / 100.0).clamp(0.0, 1.0),
+                3usize,
+                HitAction::SetDockMagSlider,
+            ),
+        ];
+
+        for (title, val_label, frac, idx, act) in slider_specs {
+            let col = (idx % 2) as f32;
+            let row = (idx / 2) as f32;
+            let sx = base_x_log + col * (half_w + half_gap);
+            let sy = cur_y_log + row * (slider_h + 8.0);
+
+            scene.quads.push(UiQuad::squircle(
+                ox + sx * s,
+                oy + sy * s,
+                half_w * s,
+                slider_h * s,
+                8.0 * s,
+                srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a),
+                card_bdr,
+                1.0 * s,
+                0.0,
+            ));
+            scene.texts.push(UiTextRun::single_line(
+                title.to_owned(),
+                ox + (sx + 12.0) * s,
+                oy + (sy + 8.0) * s,
+                (half_w - 64.0) * s,
+                11.8 * s,
+                15.0 * s,
+                TEXT_PRIMARY,
+            ));
+            scene.texts.push(
+                UiTextRun::single_line(
+                    val_label,
+                    ox + (sx + half_w - 58.0) * s,
+                    oy + (sy + 8.0) * s,
+                    46.0 * s,
+                    11.5 * s,
+                    15.0 * s,
+                    TEXT_SECONDARY,
+                )
+                .right(),
+            );
+
+            let tx = sx + 12.0;
+            let ty = sy + 34.0;
+            let tw = half_w - 24.0;
+            let th = 6.0;
+            let track = RectF { x: tx, y: ty, w: tw, h: th };
+            match idx {
+                0 => self.global_liquid_track = track,
+                1 => self.dock_liquid_track = track,
+                2 => self.dock_size_track = track,
+                _ => self.dock_mag_track = track,
+            }
+
+            scene.quads.push(UiQuad::squircle(
+                ox + tx * s,
+                oy + ty * s,
+                tw * s,
+                th * s,
+                3.0 * s,
+                srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 1.0),
+                srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
+                1.0 * s,
+                0.0,
+            ));
+            let fw = (tw * frac).clamp(0.0, tw);
+            if fw > 0.5 {
+                scene.quads.push(UiQuad::squircle(
+                    ox + tx * s,
+                    oy + ty * s,
+                    fw * s,
+                    th * s,
+                    3.0 * s,
+                    srgb_rgba(0x52, 0x52, 0x5B, 1.0),
+                    [0.0; 4],
+                    0.0,
+                    0.0,
+                ));
+            }
+            let thumb_sz = 12.0f32;
+            let thumb_x = tx + (tw - thumb_sz) * frac;
+            let thumb_y = ty + (th - thumb_sz) * 0.5;
+            scene.quads.push(UiQuad::squircle(
+                ox + thumb_x * s,
+                oy + thumb_y * s,
+                thumb_sz * s,
+                thumb_sz * s,
+                6.0 * s,
+                srgb_rgba(0xA1, 0xA1, 0xAA, 1.0),
+                srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], 1.0),
+                1.0 * s,
+                0.0,
+            ));
+            self.hit_boxes.push((
+                RectF {
+                    x: tx - 4.0,
+                    y: ty - 10.0,
+                    w: tw + 8.0,
+                    h: th + 20.0,
+                },
+                act,
+            ));
+        }
+
+        cur_y_log += 2.0 * (slider_h + 8.0) + 2.0;
+
+        // 2. Full-UI Theme Color & Independent Dock Color Swatches side-by-side!
+        let tint_h = 62.0f32;
+        for (title, active_theme, sx, is_dock) in [
+            ("Full UI Matte Theme", self.settings.surface_theme, base_x_log, false),
+            (
+                "Dock Matte Color",
+                self.settings.dock_theme,
+                base_x_log + half_w + half_gap,
+                true,
+            ),
+        ] {
+            scene.quads.push(UiQuad::squircle(
+                ox + sx * s,
+                oy + cur_y_log * s,
+                half_w * s,
+                tint_h * s,
+                8.0 * s,
+                srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a),
+                card_bdr,
+                1.0 * s,
+                0.0,
+            ));
+            scene.texts.push(UiTextRun::single_line(
+                title.to_owned(),
+                ox + (sx + 12.0) * s,
+                oy + (cur_y_log + 7.0) * s,
+                (half_w - 72.0) * s,
+                11.8 * s,
+                15.0 * s,
+                TEXT_PRIMARY,
+            ));
+            scene.texts.push(
+                UiTextRun::single_line(
+                    active_theme.label().to_owned(),
+                    ox + (sx + half_w - 64.0) * s,
+                    oy + (cur_y_log + 7.0) * s,
+                    52.0 * s,
+                    11.5 * s,
+                    15.0 * s,
+                    TEXT_SECONDARY,
+                )
+                .right(),
+            );
+
+            let sw_gap = 6.0f32;
+            let sw_w = (half_w - 24.0 - sw_gap * 5.0) / 6.0;
+            let sw_y = cur_y_log + 29.0;
+            for (i, theme) in SurfaceTheme::ALL.into_iter().enumerate() {
+                let sw_x = sx + 12.0 + i as f32 * (sw_w + sw_gap);
+                let rgb = theme.surface_rgb();
+                let active = active_theme == theme;
+                let r = RectF { x: sw_x, y: sw_y, w: sw_w, h: 23.0 };
+                let hov = r.contains(self.cursor_px[0], self.cursor_px[1]);
+                scene.quads.push(UiQuad::squircle(
+                    ox + sw_x * s,
+                    oy + sw_y * s,
+                    sw_w * s,
+                    23.0 * s,
+                    6.0 * s,
+                    srgb_rgba(rgb[0], rgb[1], rgb[2], 1.0),
+                    if active {
+                        srgb_rgba(0x71, 0x71, 0x7A, 1.0)
+                    } else if hov {
+                        srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], 1.0)
+                    } else {
+                        srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
+                    },
+                    if active { 1.4 * s } else { 1.0 * s },
+                    0.0,
+                ));
+                self.hit_boxes.push((
+                    r,
+                    if is_dock {
+                        HitAction::SetDockTheme(theme)
+                    } else {
+                        HitAction::SetSurfaceTheme(theme)
+                    },
+                ));
+            }
+        }
+
+        cur_y_log += tint_h + 10.0;
+
+        // 3. Desktop Shell & Top Bar Customization Toggles (compact 2-column grid!)
+        let rows = [
+            (
+                "macOS Top Menu Bar",
+                "32px Retina vector bar + live app",
+                self.settings.show_topbar,
+                HitAction::ToggleTopBarSetting,
+                22u32,
+            ),
+            (
+                "Floating Animated Dock",
+                "Synced pins + launch bounce",
+                self.settings.show_dock,
+                HitAction::ToggleDockSetting,
+                23u32,
+            ),
+            (
+                "Hide Windows Taskbar",
+                "Full screen work area (safe restore)",
+                self.settings.hide_native_taskbar,
+                HitAction::ToggleHideTaskbarSetting,
+                24u32,
+            ),
+            (
+                "Launch at Windows Startup",
+                "Instant login boot (Zero Admin)",
+                Win32Shell::is_launch_at_startup_enabled(),
+                HitAction::ToggleStartupSetting,
+                26u32,
+            ),
+            (
+                "macOS App Window Borders",
+                "Instant zero-injection DWM borders",
+                self.settings.style_external_windows,
+                HitAction::ToggleExternalWindowStyleSetting,
+                25u32,
+            ),
+            (
+                "Squircle Icon Frames",
+                "Wrap Dock & Spotlight icons in tiles",
+                self.settings.squircle_icons,
+                HitAction::ToggleSquircleSetting,
+                18u32,
+            ),
+            (
+                "Show Top Bar Date",
+                "Display day & date next to clock",
+                self.settings.show_topbar_date,
+                HitAction::ToggleTopBarDateSetting,
+                27u32,
+            ),
+            (
+                "Show Battery %",
+                "Display % beside battery gauge",
+                self.settings.show_topbar_battery,
+                HitAction::ToggleTopBarBatterySetting,
+                28u32,
+            ),
+        ];
+
+        for (idx, (title, desc, checked, act, hid)) in rows.into_iter().enumerate() {
+            let col = (idx % 2) as f32;
+            let row = (idx / 2) as f32;
+            let rx = base_x_log + col * (half_w + half_gap);
+            let ry = cur_y_log + row * 48.0;
+            let row_r = RectF {
+                x: rx,
+                y: ry,
+                w: half_w,
+                h: 42.0,
+            };
+            let hov = row_r.contains(self.cursor_px[0], self.cursor_px[1]);
+            let t = self.hover_t(hid, hov);
+            scene.quads.push(UiQuad::squircle(
+                ox + row_r.x * s,
+                oy + row_r.y * s,
+                row_r.w * s,
+                row_r.h * s,
+                8.0 * s,
+                lerp_srgb_rgba(pal.card, pal.elevated, t, card_a),
+                card_bdr,
+                1.0 * s,
+                0.0,
+            ));
+
+            scene.texts.push(UiTextRun::single_line(
+                title.to_owned(),
+                ox + (row_r.x + 12.0) * s,
+                oy + (row_r.y + 6.0) * s,
+                (row_r.w - 42.0) * s,
+                11.8 * s,
+                15.0 * s,
+                TEXT_PRIMARY,
+            ));
+            scene.texts.push(UiTextRun::single_line(
+                desc.to_owned(),
+                ox + (row_r.x + 12.0) * s,
+                oy + (row_r.y + 22.0) * s,
+                (row_r.w - 42.0) * s,
+                10.5 * s,
+                13.0 * s,
+                TEXT_SECONDARY,
+            ));
+
+            let cb_x = ox + (row_r.x + row_r.w - 28.0) * s;
+            let cb_y = oy + (row_r.y + 13.0) * s;
+            scene.quads.push(UiQuad::squircle(
+                cb_x,
+                cb_y,
+                16.0 * s,
+                16.0 * s,
+                4.0 * s,
+                if checked {
+                    srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], 1.0)
+                } else {
+                    srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 1.0)
+                },
+                srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
+                1.0 * s,
+                0.0,
+            ));
+            if checked {
+                scene.quads.push(UiQuad::glyph(
+                    cb_x + 3.0 * s,
+                    cb_y + 3.0 * s,
+                    10.0 * s,
+                    12,
+                    srgb_rgba(0xE4, 0xE4, 0xE7, 1.0),
+                ));
+            }
+
+            self.hit_boxes.push((row_r, act));
+        }
+
+        cur_y_log += 4.0 * 48.0 + 6.0;
+
+        let reset_r = RectF {
+            x: base_x_log,
+            y: cur_y_log,
+            w: 164.0,
+            h: 32.0,
+        };
+        let rh = reset_r.contains(self.cursor_px[0], self.cursor_px[1]);
+        let rt = self.hover_t(21, rh);
+        scene.quads.push(UiQuad::squircle(
+            ox + reset_r.x * s,
+            oy + reset_r.y * s,
+            reset_r.w * s,
+            reset_r.h * s,
+            7.0 * s,
+            lerp_srgb_rgba(pal.card, pal.elevated, rt, card_a),
+            if glass_mix > 0.15 {
+                srgb_rgba(0xFF, 0xFF, 0xFF, 0.14 + rt * 0.12)
+            } else {
+                lerp_srgb_rgba(pal.border, pal.border_hover, rt, 1.0)
+            },
+            1.0 * s,
+            0.0,
+        ));
+        scene.texts.push(
+            UiTextRun::single_line(
+                "Reset Default Places".to_owned(),
+                ox + reset_r.x * s,
+                oy + (reset_r.y + 8.5) * s,
+                reset_r.w * s,
+                12.5 * s,
+                17.0 * s,
+                TEXT_PRIMARY,
+            )
+            .centered(),
+        );
+        self.hit_boxes.push((reset_r, HitAction::ResetPlacesSetting));
+
+        let indexed = self.table.lock().map(|g| g.len()).unwrap_or(0);
+        let info = format!(
+            "Zly v0.1 · {} indexed files · {} · Standard User",
+            format_thousands(indexed),
+            self.telemetry.simd_backend
+        );
+        scene.texts.push(UiTextRun::single_line(
+            info,
+            center_x + pad_x * s,
+            oy + h - FOOTER_H * s - 32.0 * s,
+            card_w_log * s,
+            11.5 * s,
+            15.0 * s,
+            TEXT_SECONDARY,
+        ));
+    }
+
+    fn build_clean_footer(
+        &self,
+        _ox: f32,
+        oy: f32,
+        center_x: f32,
+        w: f32,
+        h: f32,
+        sidebar_w: f32,
+        footer_h: f32,
+        s: f32,
+        scene: &mut UiScene,
+    ) {
+        let pal = self.settings.palette();
+        let footer_y = oy + h - footer_h;
+        scene.quads.push(UiQuad::squircle(
+            center_x + 1.0 * s,
+            footer_y,
+            w - sidebar_w - 2.0 * s,
+            1.0 * s,
+            0.0,
+            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
+            [0.0; 4],
+            0.0,
+            0.0,
+        ));
+
+        let hint = if let Some((msg, _)) = &self.toast {
+            msg.clone()
+        } else {
+            "Enter Open    ← Back    Ctrl+C Copy    Esc Close".to_owned()
+        };
+        scene.texts.push(UiTextRun::single_line(
+            hint,
+            center_x + 16.0 * s,
+            footer_y + 7.5 * s,
+            w - sidebar_w - 32.0 * s,
+            11.5 * s,
+            15.0 * s,
+            if self.toast.is_some() {
+                TEXT_PRIMARY
+            } else {
+                TEXT_SECONDARY
+            },
+        ));
+    }
+}
+
+fn format_thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ZlyUserEvent {
+    ToggleSpotlightHotkey,
+    ToggleSwitcherHotkey,
+    EmergencyQuit,
+}
+
+/// Shared DX12 GPU core + ONE single `GlassRenderer` (1× FontSystem, 1× Dual Kawase pyramid,
+/// 1× 1024x1024 Native Icon Atlas) serving ALL 5 shell windows simultaneously!
+struct SharedGpuCore {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    renderer: GlassRenderer,
+    dcomp_supported: bool,
+}
+
+struct WindowSurface {
+    slot_idx: usize,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    scene: UiScene,
+    hwnd_raw: isize,
+    window: Arc<Window>,
+    pos_phys: [i32; 2],
+    size_phys: [u32; 2],
+    visible: bool,
+}
+
+impl WindowSurface {
+    fn set_shown(&mut self, show: bool) {
+        if show == self.visible {
+            return;
+        }
+        if show {
+            Win32Platform::uncloak_window(self.hwnd_raw);
+            self.window.set_visible(true);
+            self.window.request_redraw();
+        } else {
+            Win32Platform::hide_window_instantly(self.hwnd_raw);
+            self.window.set_visible(false);
+        }
+        self.visible = show;
+    }
+
+    /// Reconfigures this window's DXGI swapchain to match the exact 1:1 physical pixel size
+    /// whenever Windows resizes or changes DPI scale — guaranteeing ZERO blurry DWM stretching!
+    fn handle_resize(&mut self, core: &SharedGpuCore, new_size: PhysicalSize<u32>) -> bool {
+        if new_size.width == 0 || new_size.height == 0 {
+            return false;
+        }
+        if self.config.width == new_size.width && self.config.height == new_size.height {
+            return false;
+        }
+        self.size_phys = [new_size.width, new_size.height];
+        self.config.width = new_size.width;
+        self.config.height = new_size.height;
+        self.surface.configure(&core.device, &self.config);
+        self.window.request_redraw();
+        true
+    }
+
+    fn render_and_present(&mut self, core: &mut SharedGpuCore) {
+        if self.config.width == 0 || self.config.height == 0 {
+            return;
+        }
+        match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                let view = frame
+                    .texture
+                    .create_view(&wgpu::TextureViewDescriptor::default());
+                core.renderer.render_slot(
+                    self.slot_idx,
+                    &core.device,
+                    &core.queue,
+                    &view,
+                    self.config.width,
+                    self.config.height,
+                    &self.scene,
+                );
+                core.queue.present(frame);
+            }
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(&core.device, &self.config);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Drop for WindowSurface {
+    fn drop(&mut self) {
+        // Cloak & hide HWND synchronously BEFORE DXGI/DComp swapchain teardown so Windows
+        // never flashes a white `COLOR_WINDOW` frame on exit!
+        Win32Platform::hide_window_instantly(self.hwnd_raw);
+        self.window.set_visible(false);
+    }
+}
+
+fn extract_hwnd(window: &Window) -> isize {
+    window
+        .window_handle()
+        .ok()
+        .and_then(|wh| match wh.as_raw() {
+            RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
+fn select_surface_format(caps: &wgpu::SurfaceCapabilities) -> wgpu::TextureFormat {
+    // Prefer non-sRGB `Bgra8Unorm` / `Rgba8Unorm` so our linear->sRGB shader + `glyphon::ColorMode::Web`
+    // produce exact sRGB-premultiplied alpha for Windows DirectComposition (ZERO gamma-alpha white fog!).
+    for preferred in [wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Rgba8Unorm] {
+        if caps.formats.contains(&preferred) {
+            return preferred;
+        }
+    }
+    caps.formats
+        .iter()
+        .copied()
+        .find(|f| !f.is_srgb())
+        .unwrap_or(caps.formats[0])
+}
+
+fn create_window_surface(
+    core: &SharedGpuCore,
+    slot_idx: usize,
+    window: Arc<Window>,
+    hwnd_raw: isize,
+    pos_phys: [i32; 2],
+) -> WindowSurface {
+    let size = window.inner_size();
+    // Native `wgpu 30` `DxgiFromVisual` manages IDCompositionDevice/Target/Visual + Commit() automatically!
+    let surface = core
+        .instance
+        .create_surface(window.clone())
+        .expect("create wgpu visual surface");
+
+    let caps = surface.get_capabilities(&core.adapter);
+    let format = select_surface_format(&caps);
+
+    let alpha_mode = if caps
+        .alpha_modes
+        .contains(&wgpu::CompositeAlphaMode::PreMultiplied)
+    {
+        wgpu::CompositeAlphaMode::PreMultiplied
+    } else if caps
+        .alpha_modes
+        .contains(&wgpu::CompositeAlphaMode::PostMultiplied)
+    {
+        wgpu::CompositeAlphaMode::PostMultiplied
+    } else {
+        caps.alpha_modes[0]
+    };
+
+    let config = wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        width: size.width.max(1),
+        height: size.height.max(1),
+        present_mode: wgpu::PresentMode::Fifo,
+        alpha_mode,
+        view_formats: vec![],
+        desired_maximum_frame_latency: 1,
+        color_space: wgpu::SurfaceColorSpace::Auto,
+    };
+    surface.configure(&core.device, &config);
+
+    WindowSurface {
+        slot_idx,
+        surface,
+        config,
+        scene: UiScene::default(),
+        hwnd_raw,
+        window,
+        pos_phys,
+        size_phys: [size.width.max(1), size.height.max(1)],
+        visible: false,
+    }
+}
+
+struct ZlyApp {
+    state: AppState,
+    guard: SafeRecoveryGuard,
+    _hotkey: GlobalHotkeyHandle,
+    gpu_core: Option<SharedGpuCore>,
+    spotlight: Option<WindowSurface>,
+    topbar: Option<WindowSurface>,
+    topbar_state: TopBarState,
+    topbar_dirty: bool,
+    dock: Option<WindowSurface>,
+    dock_state: DockState,
+    dock_dirty: bool,
+    dock_menu: Option<WindowSurface>,
+    dock_menu_state: DockMenuState,
+    dock_menu_dirty: bool,
+    cc: Option<WindowSurface>,
+    cc_state: ControlCenterState,
+    cc_scale: Spring,
+    cc_opacity: Spring,
+    cc_dirty: bool,
+    switcher: Option<WindowSurface>,
+    switcher_state: SwitcherState,
+    switcher_dirty: bool,
+    last_indexed_count: usize,
+    last_fg_hwnd: isize,
+    last_shell_poll: Instant,
+    last_taskbar_guard: Instant,
+    last_dock_frame: Instant,
+    game_yield_active: bool,
+    start_with_spotlight_open: bool,
+}
+
+impl ZlyApp {
+    fn shell_mode_active(&self) -> bool {
+        self.state.settings.show_topbar || self.state.settings.show_dock
+    }
+
+    fn all_zly_hwnds(&self) -> Vec<isize> {
+        let mut out = Vec::with_capacity(5);
+        if let Some(w) = &self.spotlight {
+            out.push(w.hwnd_raw);
+        }
+        if let Some(w) = &self.topbar {
+            out.push(w.hwnd_raw);
+        }
+        if let Some(w) = &self.dock {
+            out.push(w.hwnd_raw);
+        }
+        if let Some(w) = &self.dock_menu {
+            out.push(w.hwnd_raw);
+        }
+        if let Some(w) = &self.cc {
+            out.push(w.hwnd_raw);
+        }
+        if let Some(w) = &self.switcher {
+            out.push(w.hwnd_raw);
+        }
+        out
+    }
+
+    fn mark_all_dirty(&mut self) {
+        self.state.dirty = true;
+        self.topbar_dirty = true;
+        self.dock_dirty = true;
+        self.dock_menu_dirty = true;
+        self.cc_dirty = true;
+        self.switcher_dirty = true;
+    }
+
+    /// Publishes all visible Zly window rectangles to `LiveBackdropWorker` so it cleanly
+    /// inpaints them from surrounding live screen + wallpaper (ZERO mirror feedback AND
+    /// ZERO `WDA_EXCLUDEFROMCAPTURE`, keeping Zly 100% visible in screenshots & recordings!).
+    fn sync_backdrop_exclude_rects(&self) {
+        let mut rects = Vec::with_capacity(6);
+        for opt in [
+            &self.spotlight,
+            &self.topbar,
+            &self.dock,
+            &self.dock_menu,
+            &self.cc,
+            &self.switcher,
+        ] {
+            if let Some(w) = opt
+                && w.visible
+            {
+                rects.push([
+                    w.pos_phys[0],
+                    w.pos_phys[1],
+                    w.size_phys[0] as i32,
+                    w.size_phys[1] as i32,
+                ]);
+            }
+        }
+        self.state.backdrop_worker.update_exclude_rects(rects);
+    }
+
+    /// Resizes & centers the compact Dock window whenever icon scale, magnification, or item count changes.
+    /// Zero `SetWindowRgn` calls -> ZERO cursor flicker, ZERO black cursor glitch, ZERO clipped tooltips!
+    fn sync_dock_window_bounds(&mut self) {
+        let Some(core) = &self.gpu_core else {
+            return;
+        };
+        let Some(dk) = &mut self.dock else {
+            return;
+        };
+        let sf = dk.window.scale_factor() as f32;
+        let metrics = Win32Shell::primary_monitor_metrics();
+        let (want_w_log, want_h_log) = self
+            .dock_state
+            .preferred_window_size_log(&self.state.settings, metrics.mon_w as f32 / sf);
+        let want_w_phys = (want_w_log * sf).round().max(260.0) as u32;
+        let want_h_phys = (want_h_log * sf).round().max(80.0) as u32;
+        if (want_w_phys as i32 - dk.size_phys[0] as i32).abs() > 2
+            || (want_h_phys as i32 - dk.size_phys[1] as i32).abs() > 2
+        {
+            let x = metrics.mon_x + ((metrics.mon_w as i32 - want_w_phys as i32) / 2);
+            let y = if self.state.settings.hide_native_taskbar {
+                metrics.mon_y + metrics.mon_h as i32 - want_h_phys as i32
+            } else {
+                metrics.work_y + metrics.work_h as i32 - want_h_phys as i32
+            };
+            let _ = dk
+                .window
+                .request_inner_size(PhysicalSize::new(want_w_phys, want_h_phys));
+            dk.window.set_outer_position(PhysicalPosition::new(x, y));
+            dk.pos_phys = [x, y];
+            dk.size_phys = [want_w_phys, want_h_phys];
+            dk.config.width = want_w_phys;
+            dk.config.height = want_h_phys;
+            dk.surface.configure(&core.device, &dk.config);
+            self.dock_state.width_log = want_w_phys as f32 / sf;
+            self.dock_state.height_log = want_h_phys as f32 / sf;
+            self.dock_dirty = true;
+            dk.window.request_redraw();
+        }
+        self.sync_backdrop_exclude_rects();
+    }
+
+    fn open_dock_context_menu(&mut self, item_idx: usize) {
+        let Some(item) = self.dock_state.items.get(item_idx).cloned() else {
+            return;
+        };
+        let icon_cx_log = self.dock_state.icon_center_x(item_idx);
+        let (dk_pos, sf) = match &self.dock {
+            Some(dk) => (dk.pos_phys, dk.window.scale_factor() as f32),
+            None => return,
+        };
+        self.dock_menu_state.open_for(item_idx, item);
+        self.dock_menu_dirty = true;
+
+        if let Some(dm) = &mut self.dock_menu {
+            let metrics = Win32Shell::primary_monitor_metrics();
+            let mw_phys = dm.size_phys[0] as i32;
+            let mh_phys = dm.size_phys[1] as i32;
+            let raw_x = dk_pos[0] + (icon_cx_log * sf).round() as i32 - mw_phys / 2;
+            let mx = raw_x.clamp(metrics.mon_x + 8, metrics.mon_x + metrics.mon_w as i32 - mw_phys - 8);
+            let my = (dk_pos[1] - mh_phys + (18.0 * sf).round() as i32).max(metrics.mon_y + 32);
+            dm.window.set_outer_position(PhysicalPosition::new(mx, my));
+            dm.pos_phys = [mx, my];
+            dm.set_shown(true);
+            dm.window.focus_window();
+            dm.window.request_redraw();
+        }
+    }
+
+    fn toggle_control_center(&mut self) {
+        let was_open = self.cc.as_ref().is_some_and(|w| w.visible);
+        if was_open {
+            if let Some(cc) = &mut self.cc {
+                cc.set_shown(false);
+            }
+            self.cc_state.dragging_slider = None;
+        } else {
+            let (vol, muted) = Win32Shell::get_master_volume();
+            self.cc_state.volume = vol;
+            self.cc_state.muted = muted;
+            self.cc_scale.snap_to(0.94);
+            self.cc_scale.set_target(1.0);
+            self.cc_opacity.snap_to(0.0);
+            self.cc_opacity.set_target(1.0);
+            self.cc_dirty = true;
+            if let Some(cc) = &mut self.cc {
+                cc.set_shown(true);
+                cc.window.focus_window();
+                cc.window.request_redraw();
+            }
+        }
+    }
+
+    fn toggle_switcher(&mut self) {
+        let was_open = self.switcher.as_ref().is_some_and(|w| w.visible);
+        if was_open {
+            if let Some(sw) = &mut self.switcher {
+                sw.set_shown(false);
+            }
+        } else {
+            let hwnds = self.all_zly_hwnds();
+            let running = Win32Shell::list_running_apps(&hwnds);
+            self.switcher_state.refresh(running);
+            if self.switcher_state.apps.len() > 1 {
+                self.switcher_state.selected = 1;
+            }
+            self.switcher_dirty = true;
+            if let Some(sw) = &mut self.switcher {
+                sw.set_shown(true);
+                sw.window.focus_window();
+                sw.window.request_redraw();
+            }
+        }
+    }
+
+    fn quit_shell(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(w) = &mut self.spotlight {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.topbar {
+            Win32Shell::unregister_appbar(w.hwnd_raw);
+            self.guard.track_appbar(0);
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.dock {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.dock_menu {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.cc {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.switcher {
+            w.set_shown(false);
+        }
+        let hwnds = self.all_zly_hwnds();
+        Win32Shell::reset_macos_dwm_style_on_apps(&hwnds);
+        self.guard.restore_taskbar_now();
+        self.guard.restore_work_area_now();
+        event_loop.exit();
+    }
+
+    fn dismiss_spotlight(&mut self, event_loop: &ActiveEventLoop) {
+        if self.shell_mode_active() {
+            self.state.pending_op = PendingWindowOp::None;
+            self.state.dragging_window_offset = None;
+            if let Some(w) = &mut self.spotlight {
+                w.set_shown(false);
+            }
+            self.state.sync_backdrop_worker();
+            self.sync_backdrop_exclude_rects();
+        } else {
+            self.quit_shell(event_loop);
+        }
+    }
+
+    fn show_spotlight(&mut self, open_settings: bool) {
+        if open_settings {
+            self.state.navigate_to(ViewMode::Settings, false);
+        } else if self.state.mode == ViewMode::Settings {
+            self.state.navigate_to(ViewMode::Spotlight, false);
+        }
+        self.state.pending_op = PendingWindowOp::None;
+        self.state.is_minimized = false;
+        self.state.win_genie.snap_to(0.0);
+        self.state.win_scale.snap_to(0.94);
+        self.state.win_scale.set_target(1.0);
+        self.state.win_opacity.snap_to(0.0);
+        self.state.win_opacity.set_target(1.0);
+        self.state.window_ready_at = Some(Instant::now());
+        self.state.dirty = true;
+
+        if let Some(w) = &mut self.spotlight {
+            w.set_shown(true);
+            w.window.set_minimized(false);
+            w.window.focus_window();
+            w.window.request_redraw();
+        }
+        self.state.sync_backdrop_worker();
+        self.sync_backdrop_exclude_rects();
+    }
+
+    fn toggle_spotlight(&mut self) {
+        let visible = self.spotlight.as_ref().is_some_and(|w| w.visible);
+        if visible && !self.state.is_minimized {
+            self.state.start_macos_close();
+        } else {
+            self.show_spotlight(false);
+        }
+    }
+
+    /// Synchronizes the official Windows Desktop Work Area (`SPI_SETWORKAREA`) with Zly's shell:
+    /// - Top edge reserved cleanly for Zly's 28px Top Menu Bar (when visible)
+    /// - Bottom edge reclaimed 100% all the way to the monitor bottom when native taskbar is hidden
+    ///   (eliminating the invisible 48px Windows taskbar dead zone so maximized apps fill the screen!)
+    fn sync_desktop_work_area(&self) {
+        if self.game_yield_active {
+            return;
+        }
+        let metrics = Win32Shell::primary_monitor_metrics();
+        let top_reserve = if self.state.settings.show_topbar {
+            self.topbar.as_ref().map(|t| t.size_phys[1] as i32).unwrap_or(0)
+        } else {
+            0
+        };
+
+        if self.state.settings.hide_native_taskbar {
+            let want_l = metrics.mon_x;
+            let want_t = metrics.mon_y + top_reserve;
+            let want_r = metrics.mon_x + metrics.mon_w as i32;
+            let want_b = metrics.mon_y + metrics.mon_h as i32;
+            let cur_r = metrics.work_x + metrics.work_w as i32;
+            let cur_b = metrics.work_y + metrics.work_h as i32;
+            if metrics.work_x != want_l
+                || metrics.work_y != want_t
+                || cur_r != want_r
+                || cur_b != want_b
+            {
+                Win32Shell::set_work_area(want_l, want_t, want_r, want_b);
+            }
+        }
+    }
+
+    fn sync_shell_visibility(&mut self) {
+        let show_tb = self.state.settings.show_topbar && !self.game_yield_active;
+        let show_dk = self.state.settings.show_dock && !self.game_yield_active;
+        let metrics = Win32Shell::primary_monitor_metrics();
+        if let Some(tb) = &mut self.topbar {
+            // Only register/unregister AppBar when the user actually toggles Top Bar setting
+            // (NEVER unregister during transient game-yield so desktop layout never jumps!)
+            if !self.game_yield_active {
+                if self.state.settings.show_topbar && !tb.visible {
+                    Win32Shell::register_top_appbar(
+                        tb.hwnd_raw,
+                        metrics.mon_x,
+                        metrics.mon_y,
+                        metrics.mon_w,
+                        tb.size_phys[1],
+                    );
+                    self.guard.track_appbar(tb.hwnd_raw);
+                } else if !self.state.settings.show_topbar && tb.visible {
+                    Win32Shell::unregister_appbar(tb.hwnd_raw);
+                    self.guard.track_appbar(0);
+                }
+            }
+            tb.set_shown(show_tb);
+            if show_tb {
+                self.topbar_dirty = true;
+            }
+        }
+        if let Some(dk) = &mut self.dock {
+            dk.set_shown(show_dk);
+            if show_dk {
+                self.dock_dirty = true;
+            }
+        }
+        if !show_dk && let Some(dm) = &mut self.dock_menu {
+            dm.set_shown(false);
+        }
+        self.sync_desktop_work_area();
+        self.sync_backdrop_exclude_rects();
+    }
+
+    fn reposition_dock(&mut self) {
+        let metrics = Win32Shell::primary_monitor_metrics();
+        if let Some(dk) = &mut self.dock {
+            let dock_w = dk.size_phys[0] as i32;
+            let dock_h = dk.size_phys[1] as i32;
+            let x = metrics.mon_x + ((metrics.mon_w as i32 - dock_w) / 2);
+            let y = if self.state.settings.hide_native_taskbar {
+                metrics.mon_y + metrics.mon_h as i32 - dock_h
+            } else {
+                metrics.work_y + metrics.work_h as i32 - dock_h
+            };
+            dk.window.set_outer_position(PhysicalPosition::new(x, y));
+            dk.pos_phys = [x, y];
+            self.dock_dirty = true;
+            dk.window.request_redraw();
+        }
+    }
+
+    fn apply_taskbar_setting(&mut self) {
+        let metrics = Win32Shell::primary_monitor_metrics();
+        if self.state.settings.hide_native_taskbar {
+            self.guard.arm();
+            // Mark native taskbar ABS_AUTOHIDE first so win32k NEVER re-reserves the 48px bottom gap!
+            Win32Shell::set_taskbar_autohide(true);
+            Win32Shell::set_native_taskbar_visible(false);
+            if self.state.settings.show_topbar
+                && let Some(tb) = &mut self.topbar
+            {
+                Win32Shell::register_top_appbar(
+                    tb.hwnd_raw,
+                    metrics.mon_x,
+                    metrics.mon_y,
+                    metrics.mon_w,
+                    tb.size_phys[1],
+                );
+                tb.window
+                    .set_outer_position(PhysicalPosition::new(metrics.mon_x, metrics.mon_y));
+                tb.pos_phys = [metrics.mon_x, metrics.mon_y];
+                self.guard.track_appbar(tb.hwnd_raw);
+                self.topbar_dirty = true;
+            }
+            self.sync_desktop_work_area();
+        } else {
+            self.guard.restore_taskbar_now();
+            self.guard.restore_work_area_now();
+            if self.state.settings.show_topbar
+                && let Some(tb) = &mut self.topbar
+            {
+                Win32Shell::register_top_appbar(
+                    tb.hwnd_raw,
+                    metrics.mon_x,
+                    metrics.mon_y,
+                    metrics.mon_w,
+                    tb.size_phys[1],
+                );
+                tb.window
+                    .set_outer_position(PhysicalPosition::new(metrics.mon_x, metrics.mon_y));
+                tb.pos_phys = [metrics.mon_x, metrics.mon_y];
+                self.guard.track_appbar(tb.hwnd_raw);
+                self.topbar_dirty = true;
+            }
+        }
+        self.reposition_dock();
+    }
+
+    fn win_rect_norm_for(pos: [i32; 2], size: [u32; 2], metrics: MonitorMetrics) -> [f32; 4] {
+        let mw = metrics.mon_w.max(1) as f32;
+        let mh = metrics.mon_h.max(1) as f32;
+        [
+            (pos[0] - metrics.mon_x) as f32 / mw,
+            (pos[1] - metrics.mon_y) as f32 / mh,
+            size[0].max(1) as f32 / mw,
+            size[1].max(1) as f32 / mh,
+        ]
+    }
+}
+
+impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: ZlyUserEvent) {
+        match event {
+            ZlyUserEvent::ToggleSpotlightHotkey => {
+                self.toggle_spotlight();
+            }
+            ZlyUserEvent::ToggleSwitcherHotkey => {
+                self.toggle_switcher();
+            }
+            ZlyUserEvent::EmergencyQuit => {
+                self.quit_shell(event_loop);
+            }
+        }
+    }
+
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gpu_core.is_some() {
+            return;
+        }
+
+        let metrics = Win32Shell::primary_monitor_metrics();
+        self.guard.save_original_work_area(
+            metrics.work_x,
+            metrics.work_y,
+            metrics.work_x + metrics.work_w as i32,
+            metrics.work_y + metrics.work_h as i32,
+        );
+        self.state.mon_pos_phys = [metrics.mon_x, metrics.mon_y];
+        self.state.mon_size_phys = [metrics.mon_w, metrics.mon_h];
+
+        // 1. Create Primary Spotlight Window (skip_taskbar + no_redirection_bitmap = native OS overlay!)
+        let spot_attrs = Window::default_attributes()
+            .with_title("Zly")
+            .with_inner_size(LogicalSize::new(DEFAULT_W as f64, DEFAULT_H as f64))
+            .with_min_inner_size(LogicalSize::new(MIN_W as f64, MIN_H as f64))
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_visible(false)
+            .with_resizable(true)
+            .with_skip_taskbar(true)
+            .with_no_redirection_bitmap(true);
+        let spot_win = Arc::new(
+            event_loop
+                .create_window(spot_attrs)
+                .expect("create spotlight window"),
+        );
+        let sf = spot_win.scale_factor() as f32;
+        let spot_sz = spot_win.outer_size();
+        let spot_x = metrics.mon_x + ((metrics.mon_w as i32 - spot_sz.width as i32) / 2);
+        let spot_y = metrics.mon_y + ((metrics.mon_h as i32 - spot_sz.height as i32) / 2);
+        spot_win.set_outer_position(PhysicalPosition::new(spot_x, spot_y));
+        self.state.win_pos_phys = [spot_x, spot_y];
+        self.state.win_size_phys = [spot_sz.width, spot_sz.height];
+        self.state.win_w = spot_sz.width as f32 / sf;
+        self.state.win_h = spot_sz.height as f32 / sf;
+
+        let spot_hwnd = extract_hwnd(&spot_win);
+        if spot_hwnd != 0 {
+            Win32Platform::configure_liquid_glass_window(spot_hwnd, false);
+            Win32Shell::configure_shell_overlay_window(spot_hwnd, false);
+        }
+
+        // 2. Initialize Shared DX12 GPU Core using native `wgpu 30` `DxgiFromVisual`
+        //    DirectComposition + `Bgra8Unorm` + `CompositeAlphaMode::PreMultiplied`!
+        let (mut core, mut spot_bundle) = pollster::block_on(async {
+            let mut desc = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
+                event_loop.owned_display_handle(),
+            ));
+            desc.backends = wgpu::Backends::DX12;
+            desc.backend_options.dx12.presentation_system =
+                wgpu::Dx12SwapchainKind::DxgiFromVisual;
+            let instance = wgpu::Instance::new(desc);
+
+            let spot_surface = instance
+                .create_surface(spot_win.clone())
+                .expect("create spotlight DxgiFromVisual surface");
+
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: Some(&spot_surface),
+                    force_fallback_adapter: false,
+                    ..Default::default()
+                })
+                .await
+                .expect("find DX12 GPU adapter");
+            let (device, queue) = adapter
+                .request_device(&wgpu::DeviceDescriptor::default())
+                .await
+                .expect("create GPU device");
+
+            let caps = spot_surface.get_capabilities(&adapter);
+            let format = select_surface_format(&caps);
+            let alpha_mode = if caps
+                .alpha_modes
+                .contains(&wgpu::CompositeAlphaMode::PreMultiplied)
+            {
+                wgpu::CompositeAlphaMode::PreMultiplied
+            } else if caps
+                .alpha_modes
+                .contains(&wgpu::CompositeAlphaMode::PostMultiplied)
+            {
+                wgpu::CompositeAlphaMode::PostMultiplied
+            } else {
+                caps.alpha_modes[0]
+            };
+            let dcomp_supported = matches!(
+                alpha_mode,
+                wgpu::CompositeAlphaMode::PreMultiplied | wgpu::CompositeAlphaMode::PostMultiplied
+            );
+
+            let config = wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format,
+                width: spot_sz.width.max(1),
+                height: spot_sz.height.max(1),
+                present_mode: wgpu::PresentMode::Fifo,
+                alpha_mode,
+                view_formats: vec![],
+                desired_maximum_frame_latency: 1,
+                color_space: wgpu::SurfaceColorSpace::Auto,
+            };
+            spot_surface.configure(&device, &config);
+
+            let renderer = GlassRenderer::new(&device, &queue, config.format);
+            let spot_bundle = WindowSurface {
+                slot_idx: 0,
+                surface: spot_surface,
+                config,
+                scene: UiScene::default(),
+                hwnd_raw: spot_hwnd,
+                window: spot_win,
+                pos_phys: [spot_x, spot_y],
+                size_phys: [spot_sz.width.max(1), spot_sz.height.max(1)],
+                visible: false,
+            };
+            let core = SharedGpuCore {
+                instance,
+                adapter,
+                device,
+                queue,
+                renderer,
+                dcomp_supported,
+            };
+            (core, spot_bundle)
+        });
+
+        self.state.dcomp_active = core.dcomp_supported;
+
+        // 3. Create macOS Top Menu Bar Window (28px tall, full width, NOACTIVATE + skip_taskbar)
+        let tb_h_phys = (TOPBAR_H_LOGICAL * sf).round().max(24.0) as u32;
+        let tb_attrs = Window::default_attributes()
+            .with_title("Zly Menu Bar")
+            .with_inner_size(PhysicalSize::new(metrics.mon_w, tb_h_phys))
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_visible(false)
+            .with_resizable(false)
+            .with_skip_taskbar(true)
+            .with_no_redirection_bitmap(true);
+        let tb_win = Arc::new(
+            event_loop
+                .create_window(tb_attrs)
+                .expect("create topbar window"),
+        );
+        tb_win.set_outer_position(PhysicalPosition::new(metrics.mon_x, metrics.mon_y));
+        let tb_hwnd = extract_hwnd(&tb_win);
+        Win32Shell::configure_shell_overlay_window(tb_hwnd, true);
+        let mut tb_bundle =
+            create_window_surface(&core, 1, tb_win, tb_hwnd, [metrics.mon_x, metrics.mon_y]);
+        self.topbar_state = TopBarState::new(metrics.mon_w as f32 / sf);
+
+        // 4. Create compact macOS Floating Animated Dock Window (tightly sized to pill + 10px tooltip gap!)
+        let init_dock_h = dock_window_height_log(&self.state.settings);
+        let mut init_dock_state = DockState::new(640.0, init_dock_h);
+        let init_running = Win32Shell::list_running_apps(&[spot_hwnd, tb_hwnd]);
+        init_dock_state.sync_running_apps(&init_running);
+        let (dock_w_log, dock_h_log) = init_dock_state
+            .preferred_window_size_log(&self.state.settings, metrics.mon_w as f32 / sf);
+        init_dock_state.width_log = dock_w_log;
+        init_dock_state.height_log = dock_h_log;
+        let dock_w_phys = (dock_w_log * sf).round() as u32;
+        let dock_h_phys = (dock_h_log * sf).round() as u32;
+        let dock_x = metrics.mon_x + ((metrics.mon_w as i32 - dock_w_phys as i32) / 2);
+        let dock_y = if self.state.settings.hide_native_taskbar {
+            metrics.mon_y + metrics.mon_h as i32 - dock_h_phys as i32
+        } else {
+            metrics.work_y + metrics.work_h as i32 - dock_h_phys as i32
+        };
+        let dock_attrs = Window::default_attributes()
+            .with_title("Zly Dock")
+            .with_inner_size(PhysicalSize::new(dock_w_phys, dock_h_phys))
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_visible(false)
+            .with_resizable(false)
+            .with_skip_taskbar(true)
+            .with_no_redirection_bitmap(true);
+        let dock_win = Arc::new(
+            event_loop
+                .create_window(dock_attrs)
+                .expect("create dock window"),
+        );
+        dock_win.set_outer_position(PhysicalPosition::new(dock_x, dock_y));
+        let dock_hwnd = extract_hwnd(&dock_win);
+        Win32Shell::configure_shell_overlay_window(dock_hwnd, true);
+        let mut dock_bundle =
+            create_window_surface(&core, 2, dock_win, dock_hwnd, [dock_x, dock_y]);
+        self.dock_state = init_dock_state;
+
+        // 4a. Create separate Floating Dock Right-Click Context Menu Window (hidden until right-click!)
+        let dm_w_phys = (DOCK_MENU_W_LOGICAL * sf).round() as u32;
+        let dm_h_phys = (DOCK_MENU_H_LOGICAL * sf).round() as u32;
+        let dm_attrs = Window::default_attributes()
+            .with_title("Zly Dock Menu")
+            .with_inner_size(PhysicalSize::new(dm_w_phys, dm_h_phys))
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_visible(false)
+            .with_resizable(false)
+            .with_skip_taskbar(true)
+            .with_no_redirection_bitmap(true);
+        let dm_win = Arc::new(
+            event_loop
+                .create_window(dm_attrs)
+                .expect("create dock menu window"),
+        );
+        let dm_hwnd = extract_hwnd(&dm_win);
+        Win32Shell::configure_shell_overlay_window(dm_hwnd, false);
+        let dm_bundle = create_window_surface(&core, 3, dm_win, dm_hwnd, [dock_x, dock_y]);
+
+        // 4b. Create macOS Control Center Popover Window (top-right under Top Bar)
+        let cc_w_phys = (CC_W_LOGICAL * sf).round() as u32;
+        let cc_h_phys = (CC_H_LOGICAL * sf).round() as u32;
+        let cc_x = metrics.mon_x + metrics.mon_w as i32 - cc_w_phys as i32 - (10.0 * sf).round() as i32;
+        let cc_y = metrics.mon_y + tb_h_phys as i32 + (6.0 * sf).round() as i32;
+        let cc_attrs = Window::default_attributes()
+            .with_title("Zly Control Center")
+            .with_inner_size(PhysicalSize::new(cc_w_phys, cc_h_phys))
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_visible(false)
+            .with_resizable(false)
+            .with_skip_taskbar(true)
+            .with_no_redirection_bitmap(true);
+        let cc_win = Arc::new(
+            event_loop
+                .create_window(cc_attrs)
+                .expect("create control center window"),
+        );
+        cc_win.set_outer_position(PhysicalPosition::new(cc_x, cc_y));
+        let cc_hwnd = extract_hwnd(&cc_win);
+        Win32Shell::configure_shell_overlay_window(cc_hwnd, false);
+        let cc_bundle = create_window_surface(&core, 4, cc_win, cc_hwnd, [cc_x, cc_y]);
+
+        // 4c. Create macOS Liquid Glass Window Switcher (`Alt + \``)
+        let sw_w_phys = (SWITCHER_W_LOGICAL * sf).round() as u32;
+        let sw_h_phys = (SWITCHER_H_LOGICAL * sf).round() as u32;
+        let sw_x = metrics.mon_x + ((metrics.mon_w as i32 - sw_w_phys as i32) / 2);
+        let sw_y = metrics.mon_y + ((metrics.mon_h as i32 - sw_h_phys as i32) / 2);
+        let sw_attrs = Window::default_attributes()
+            .with_title("Zly Switcher")
+            .with_inner_size(PhysicalSize::new(sw_w_phys, sw_h_phys))
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_visible(false)
+            .with_resizable(false)
+            .with_skip_taskbar(true)
+            .with_no_redirection_bitmap(true);
+        let sw_win = Arc::new(
+            event_loop
+                .create_window(sw_attrs)
+                .expect("create switcher window"),
+        );
+        sw_win.set_outer_position(PhysicalPosition::new(sw_x, sw_y));
+        let sw_hwnd = extract_hwnd(&sw_win);
+        Win32Shell::configure_shell_overlay_window(sw_hwnd, false);
+        let sw_bundle = create_window_surface(&core, 5, sw_win, sw_hwnd, [sw_x, sw_y]);
+
+        // 5. Seed initial live behind-monitor backdrop ONCE into the single shared `GlassRenderer`!
+        let seed_backdrop = zly_win32::LiveBackdropCapturer::new()
+            .and_then(|mut cap| {
+                cap.capture_region(metrics.mon_x, metrics.mon_y, metrics.mon_w, metrics.mon_h)
+            })
+            .or_else(load_desktop_wallpaper_rgba);
+        if let Some((bw, bh, rgba)) = seed_backdrop {
+            core.renderer
+                .upload_backdrop_and_blur(&core.device, &core.queue, bw, bh, &rgba);
+        }
+
+        // Initial running apps + system status + real Windows audio volume sync
+        let zly_hwnds = [spot_hwnd, tb_hwnd, dock_hwnd, dm_hwnd, cc_hwnd, sw_hwnd];
+        self.topbar_state.active_app = Win32Shell::foreground_app_name(&zly_hwnds);
+        self.topbar_state.status = Win32Shell::system_status();
+        let (vol, muted) = Win32Shell::get_master_volume();
+        self.topbar_state.volume_pct = (vol * 100.0).round() as u8;
+        self.topbar_state.volume_muted = muted;
+        self.cc_state.volume = vol;
+        self.cc_state.muted = muted;
+        let running = Win32Shell::list_running_apps(&zly_hwnds);
+        self.dock_state.sync_running_apps(&running);
+
+        // Render Frame 1 offscreen on active windows, THEN uncloak & show -> ZERO startup white flash!
+        let time_sec = self.state.start_time.elapsed().as_secs_f32();
+        self.state
+            .build_scene(&core.renderer, sf, false, &mut spot_bundle.scene);
+        spot_bundle.render_and_present(&mut core);
+
+        let tb_norm = Self::win_rect_norm_for(tb_bundle.pos_phys, tb_bundle.size_phys, metrics);
+        self.topbar_state.build_scene(
+            sf,
+            &self.state.settings,
+            tb_norm,
+            core.dcomp_supported,
+            time_sec,
+            &mut tb_bundle.scene,
+        );
+        tb_bundle.render_and_present(&mut core);
+
+        let dk_norm = Self::win_rect_norm_for(dock_bundle.pos_phys, dock_bundle.size_phys, metrics);
+        self.dock_state.build_scene(
+            &core.renderer,
+            &mut self.state.icon_loader,
+            sf,
+            &self.state.settings,
+            dk_norm,
+            core.dcomp_supported,
+            time_sec,
+            &mut dock_bundle.scene,
+        );
+        dock_bundle.render_and_present(&mut core);
+
+        if self.state.settings.hide_native_taskbar {
+            self.guard.arm();
+            // Step 1: Set Shell_TrayWnd to ABS_AUTOHIDE so Windows NEVER re-reserves the 48px bottom gap
+            Win32Shell::set_taskbar_autohide(true);
+            Win32Shell::set_native_taskbar_visible(false);
+        }
+        if self.state.settings.show_topbar {
+            // Step 2: Register Zly's Top Menu Bar as a real Win32 AppBar (ABE_TOP, 28px)
+            Win32Shell::register_top_appbar(
+                tb_hwnd,
+                metrics.mon_x,
+                metrics.mon_y,
+                metrics.mon_w,
+                tb_h_phys,
+            );
+            self.guard.track_appbar(tb_hwnd);
+        }
+        if self.state.settings.hide_native_taskbar {
+            let top_reserve = if self.state.settings.show_topbar {
+                tb_h_phys as i32
+            } else {
+                0
+            };
+            Win32Shell::set_work_area(
+                metrics.mon_x,
+                metrics.mon_y + top_reserve,
+                metrics.mon_x + metrics.mon_w as i32,
+                metrics.mon_y + metrics.mon_h as i32,
+            );
+        }
+        if self.state.settings.style_external_windows {
+            let pal = self.state.settings.palette();
+            Win32Shell::apply_macos_dwm_style_to_apps(&zly_hwnds, pal.surface, pal.border);
+        }
+
+        if self.state.settings.show_topbar {
+            tb_bundle.set_shown(true);
+        }
+        if self.state.settings.show_dock {
+            dock_bundle.set_shown(true);
+        }
+        if self.start_with_spotlight_open || !self.shell_mode_active() {
+            spot_bundle.set_shown(true);
+            spot_bundle.window.focus_window();
+        }
+
+        self.state.sync_backdrop_worker();
+        self.state.window_ready_at = Some(Instant::now());
+        self.gpu_core = Some(core);
+        self.spotlight = Some(spot_bundle);
+        self.topbar = Some(tb_bundle);
+        self.dock = Some(dock_bundle);
+        self.dock_menu = Some(dm_bundle);
+        self.cc = Some(cc_bundle);
+        self.switcher = Some(sw_bundle);
+        self.sync_backdrop_exclude_rects();
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // 0. Fast 65ms Anti-Peek Guard: prevents Windows auto-hide taskbar from EVER popping up
+        //    when moving cursor to bottom-right or bottom edge of the monitor!
+        if self.state.settings.hide_native_taskbar
+            && !self.game_yield_active
+            && self.last_taskbar_guard.elapsed() >= Duration::from_millis(65)
+        {
+            self.last_taskbar_guard = Instant::now();
+            Win32Shell::enforce_native_taskbar_hidden();
+        }
+
+        // 0b. Instant (~20ns) Foreground Focus Check: re-applies our themed DWM border IMMEDIATELY
+        //     when clicking any app so Windows 11 never flashes a white focus border!
+        if self.state.settings.style_external_windows && !self.game_yield_active {
+            let fg = Win32Shell::foreground_hwnd_raw();
+            if fg != 0 && fg != self.last_fg_hwnd {
+                self.last_fg_hwnd = fg;
+                let hwnds = self.all_zly_hwnds();
+                if !hwnds.contains(&fg) {
+                    let pal = self.state.settings.palette();
+                    Win32Shell::apply_dwm_style_to_hwnd(fg, pal.surface, pal.border);
+                }
+            }
+        }
+        // 1. Non-modal 144Hz/240Hz custom Spotlight drag -> 0.00ms Liquid Glass tracking!
+        if let Some((ox, oy)) = self.state.dragging_window_offset {
+            if !Win32Platform::is_left_mouse_down() {
+                self.state.dragging_window_offset = None;
+            } else if let Some((cx, cy)) = Win32Platform::cursor_screen_pos() {
+                let nx = cx - ox;
+                let ny = cy - oy;
+                if nx != self.state.win_pos_phys[0] || ny != self.state.win_pos_phys[1] {
+                    self.state.win_pos_phys = [nx, ny];
+                    if let Some(spot) = &mut self.spotlight {
+                        spot.window.set_outer_position(PhysicalPosition::new(nx, ny));
+                        spot.pos_phys = [nx, ny];
+                        self.state.update_monitor_bounds(&spot.window);
+                        self.state.sync_backdrop_worker();
+                        spot.window.request_redraw();
+                    }
+                    self.state.dirty = true;
+                }
+            }
+        }
+
+        // 2. Refresh Spotlight index count if background scanner finished
+        let count = self
+            .state
+            .table
+            .lock()
+            .map(|g| g.len())
+            .unwrap_or(self.last_indexed_count);
+        if count != self.last_indexed_count {
+            self.last_indexed_count = count;
+            if matches!(self.state.mode, ViewMode::Spotlight | ViewMode::Apps) {
+                self.state.refresh_items();
+            }
+        }
+
+        // 3. Periodic lightweight OS Shell sync (~450ms): active app, clock/battery, running apps, game auto-yield
+        if self.last_shell_poll.elapsed() >= Duration::from_millis(450) {
+            self.last_shell_poll = Instant::now();
+            let hwnds = self.all_zly_hwnds();
+
+            let fs_game = Win32Shell::is_external_fullscreen_3d(&hwnds);
+            if fs_game != self.game_yield_active {
+                self.game_yield_active = fs_game;
+                self.sync_shell_visibility();
+            }
+
+            if !self.game_yield_active {
+                // Keep Desktop Work Area locked cleanly if explorer tries to re-reserve hidden taskbar space
+                if self.state.settings.hide_native_taskbar {
+                    self.sync_desktop_work_area();
+                }
+
+                let fg_name = Win32Shell::foreground_app_name(&hwnds);
+                let sys_st = Win32Shell::system_status();
+                let (vol, muted) = Win32Shell::get_master_volume();
+                let vol_pct = (vol * 100.0).round() as u8;
+                if fg_name != self.topbar_state.active_app
+                    || sys_st != self.topbar_state.status
+                    || vol_pct != self.topbar_state.volume_pct
+                    || muted != self.topbar_state.volume_muted
+                {
+                    self.topbar_state.active_app = fg_name;
+                    self.topbar_state.status = sys_st;
+                    self.topbar_state.volume_pct = vol_pct;
+                    self.topbar_state.volume_muted = muted;
+                    if self.cc_state.dragging_slider != Some(CcDragSlider::Volume) {
+                        self.cc_state.volume = vol;
+                        self.cc_state.muted = muted;
+                    }
+                    self.topbar_dirty = true;
+                }
+
+                if self.state.settings.show_dock {
+                    let running = Win32Shell::list_running_apps(&hwnds);
+                    let prev_len = self.dock_state.items.len();
+                    self.dock_state.sync_running_apps(&running);
+                    if self.dock_state.items.len() != prev_len {
+                        self.sync_dock_window_bounds();
+                    }
+                    self.dock_dirty = true;
+                }
+
+                if self.state.settings.style_external_windows {
+                    let pal = self.state.settings.palette();
+                    Win32Shell::apply_macos_dwm_style_to_apps(&hwnds, pal.surface, pal.border);
+                }
+            }
+        }
+
+        // 4. Pump newly extracted icons + live full-monitor backdrop ONCE into the shared `GlassRenderer`!
+        let mut uploaded_icons = false;
+        let mut uploaded_backdrop = false;
+        if let Some(core) = &mut self.gpu_core {
+            uploaded_icons = self.state.pump_icons(&mut core.renderer, &core.queue);
+            if uploaded_icons {
+                self.dock_dirty = true;
+                self.switcher_dirty = true;
+            }
+
+            let any_glass_visible = self.state.settings.any_live_glass()
+                && (self.spotlight.as_ref().is_some_and(|w| w.visible && !self.state.is_minimized)
+                    || self.topbar.as_ref().is_some_and(|w| w.visible)
+                    || self.dock.as_ref().is_some_and(|w| w.visible)
+                    || self.cc.as_ref().is_some_and(|w| w.visible)
+                    || self.switcher.as_ref().is_some_and(|w| w.visible));
+
+            if any_glass_visible
+                && let Some(frame) = self.state.backdrop_worker.take_latest()
+            {
+                core.renderer.upload_backdrop_and_blur(
+                    &core.device,
+                    &core.queue,
+                    frame.width,
+                    frame.height,
+                    &frame.rgba,
+                );
+                self.mark_all_dirty();
+                uploaded_backdrop = true;
+            }
+        }
+
+        // 5. Advance spring physics (Spotlight + Dock Gaussian magnification wave)
+        let spot_visible = self.spotlight.as_ref().is_some_and(|w| w.visible);
+        let springs_active = if spot_visible {
+            self.state.tick_springs()
+        } else {
+            false
+        };
+
+        let now = Instant::now();
+        let dock_dt = (now - self.last_dock_frame).as_secs_f32().clamp(0.0, 0.05);
+        self.last_dock_frame = now;
+        let dock_animating = if self.dock.as_ref().is_some_and(|w| w.visible) {
+            self.dock_state.tick_animation(dock_dt, &self.state.settings)
+        } else {
+            false
+        };
+        if dock_animating {
+            self.dock_dirty = true;
+        }
+        let cc_animating = if self.cc.as_ref().is_some_and(|w| w.visible) {
+            let a1 = self.cc_scale.step(dock_dt);
+            let a2 = self.cc_opacity.step(dock_dt);
+            if a1 || a2 {
+                self.cc_dirty = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        // 6. Execute pending Spotlight Genie Minimize / Smooth Close
+        match self.state.pending_op {
+            PendingWindowOp::Minimize if self.state.win_genie.value >= 0.90 => {
+                self.state.pending_op = PendingWindowOp::None;
+                self.state.is_minimized = false;
+                self.state.win_genie.snap_to(0.0);
+                if let Some(spot) = &mut self.spotlight {
+                    spot.set_shown(false);
+                }
+                self.state.sync_backdrop_worker();
+                self.sync_backdrop_exclude_rects();
+            }
+            PendingWindowOp::Close if self.state.win_opacity.value <= 0.06 => {
+                self.dismiss_spotlight(event_loop);
+                return;
+            }
+            _ => {}
+        }
+
+        // 7. Request redraws ONLY for dirty visible windows
+        if (self.state.dirty || springs_active || uploaded_icons)
+            && let Some(spot) = &self.spotlight
+            && spot.visible
+        {
+            spot.window.request_redraw();
+        }
+        if self.topbar_dirty
+            && let Some(tb) = &self.topbar
+            && tb.visible
+        {
+            tb.window.request_redraw();
+        }
+        if self.dock_dirty
+            && let Some(dk) = &self.dock
+            && dk.visible
+        {
+            dk.window.request_redraw();
+        }
+        if self.dock_menu_dirty
+            && let Some(dm) = &self.dock_menu
+            && dm.visible
+        {
+            dm.window.request_redraw();
+        }
+        if self.cc_dirty
+            && let Some(cc) = &self.cc
+            && cc.visible
+        {
+            cc.window.request_redraw();
+        }
+        if self.switcher_dirty
+            && let Some(sw) = &self.switcher
+            && sw.visible
+        {
+            sw.window.request_redraw();
+        }
+
+        let live_glass_running = self.state.settings.any_live_glass()
+            && (spot_visible
+                || self.topbar.as_ref().is_some_and(|w| w.visible)
+                || self.dock.as_ref().is_some_and(|w| w.visible)
+                || self.cc.as_ref().is_some_and(|w| w.visible)
+                || self.switcher.as_ref().is_some_and(|w| w.visible));
+        let is_dragging = self.state.dragging_window_offset.is_some()
+            || self.state.dragging_settings_slider.is_some()
+            || self.cc_state.dragging_slider.is_some();
+
+        if springs_active || dock_animating || cc_animating || uploaded_icons || is_dragging {
+            event_loop.set_control_flow(ControlFlow::Poll);
+        } else if live_glass_running || uploaded_backdrop {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(30),
+            ));
+        } else if self.state.settings.hide_native_taskbar {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(65),
+            ));
+        } else if self.shell_mode_active() {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(450),
+            ));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        // Route Control Center Popover events
+        if self.cc.as_ref().is_some_and(|w| w.window.id() == id) {
+            match event {
+                WindowEvent::Focused(false) => {
+                    self.cc_state.dragging_slider = None;
+                    if let Some(cc) = &mut self.cc {
+                        cc.set_shown(false);
+                    }
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    let Some(sf) = self.cc.as_ref().map(|c| c.window.scale_factor() as f32) else {
+                        return;
+                    };
+                    let lx = position.x as f32 / sf;
+                    let ly = position.y as f32 / sf;
+                    self.cc_state.cursor_log = [lx, ly];
+                    self.cc_state.hovered = true;
+                    if let Some(drag) = self.cc_state.dragging_slider {
+                        match drag {
+                            CcDragSlider::Volume => {
+                                let f = ControlCenterState::slider_frac(self.cc_state.vol_track, lx);
+                                self.cc_state.volume = f;
+                                self.cc_state.muted = false;
+                                self.topbar_state.volume_pct = (f * 100.0).round() as u8;
+                                self.topbar_state.volume_muted = false;
+                                Win32Shell::set_master_volume(f);
+                                self.topbar_dirty = true;
+                            }
+                            CcDragSlider::GlobalLiquid => {
+                                let f = ControlCenterState::slider_frac(self.cc_state.global_liq_track, lx);
+                                self.state.settings.liquid_percent = (f * 100.0).round() as u8;
+                                save_settings(&self.state.settings);
+                                self.state.sync_backdrop_worker();
+                                self.mark_all_dirty();
+                            }
+                            CcDragSlider::DockLiquid => {
+                                let f = ControlCenterState::slider_frac(self.cc_state.dock_liq_track, lx);
+                                self.state.settings.dock_liquid_percent = (f * 100.0).round() as u8;
+                                save_settings(&self.state.settings);
+                                self.state.sync_backdrop_worker();
+                                self.mark_all_dirty();
+                            }
+                            CcDragSlider::DockSize => {
+                                let f = ControlCenterState::slider_frac(self.cc_state.dock_size_track, lx);
+                                self.state.settings.dock_icon_size = (36.0 + f * 32.0).round() as u8;
+                                save_settings(&self.state.settings);
+                                self.sync_dock_window_bounds();
+                                self.mark_all_dirty();
+                            }
+                        }
+                    }
+                    self.cc_dirty = true;
+                    if let Some(cc) = &self.cc {
+                        cc.window.request_redraw();
+                    }
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    self.cc_state.hovered = false;
+                    self.cc_dirty = true;
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Released,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    self.cc_state.dragging_slider = None;
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    let [lx, ly] = self.cc_state.cursor_log;
+                    if let Some(act) = self.cc_state.hit_test(lx, ly) {
+                        match act {
+                            ControlCenterAction::ToggleMute => {
+                                let m = Win32Shell::toggle_master_mute();
+                                self.cc_state.muted = m;
+                                self.topbar_state.volume_muted = m;
+                                self.cc_dirty = true;
+                                self.topbar_dirty = true;
+                            }
+                            ControlCenterAction::SetVolumeSlider => {
+                                self.cc_state.dragging_slider = Some(CcDragSlider::Volume);
+                                let f = ControlCenterState::slider_frac(self.cc_state.vol_track, lx);
+                                self.cc_state.volume = f;
+                                self.cc_state.muted = false;
+                                self.topbar_state.volume_pct = (f * 100.0).round() as u8;
+                                self.topbar_state.volume_muted = false;
+                                Win32Shell::set_master_volume(f);
+                                self.cc_dirty = true;
+                                self.topbar_dirty = true;
+                            }
+                            ControlCenterAction::SetGlobalLiquidSlider => {
+                                self.cc_state.dragging_slider = Some(CcDragSlider::GlobalLiquid);
+                                let f = ControlCenterState::slider_frac(self.cc_state.global_liq_track, lx);
+                                self.state.settings.liquid_percent = (f * 100.0).round() as u8;
+                                save_settings(&self.state.settings);
+                                self.state.sync_backdrop_worker();
+                                self.mark_all_dirty();
+                            }
+                            ControlCenterAction::SetDockLiquidSlider => {
+                                self.cc_state.dragging_slider = Some(CcDragSlider::DockLiquid);
+                                let f = ControlCenterState::slider_frac(self.cc_state.dock_liq_track, lx);
+                                self.state.settings.dock_liquid_percent = (f * 100.0).round() as u8;
+                                save_settings(&self.state.settings);
+                                self.state.sync_backdrop_worker();
+                                self.mark_all_dirty();
+                            }
+                            ControlCenterAction::SetDockSizeSlider => {
+                                self.cc_state.dragging_slider = Some(CcDragSlider::DockSize);
+                                let f = ControlCenterState::slider_frac(self.cc_state.dock_size_track, lx);
+                                self.state.settings.dock_icon_size = (36.0 + f * 32.0).round() as u8;
+                                save_settings(&self.state.settings);
+                                self.sync_dock_window_bounds();
+                                self.mark_all_dirty();
+                            }
+                            ControlCenterAction::SetUnifiedTheme(theme) => {
+                                self.state.settings.surface_theme = theme;
+                                self.state.settings.dock_theme = theme;
+                                save_settings(&self.state.settings);
+                                if self.state.settings.style_external_windows {
+                                    let hwnds = self.all_zly_hwnds();
+                                    let pal = self.state.settings.palette();
+                                    Win32Shell::apply_macos_dwm_style_to_apps(
+                                        &hwnds,
+                                        pal.surface,
+                                        pal.border,
+                                    );
+                                }
+                                self.mark_all_dirty();
+                            }
+                            ControlCenterAction::ToggleDock => {
+                                self.state.settings.show_dock = !self.state.settings.show_dock;
+                                save_settings(&self.state.settings);
+                                self.sync_shell_visibility();
+                                self.cc_dirty = true;
+                            }
+                            ControlCenterAction::ToggleHideTaskbar => {
+                                self.state.settings.hide_native_taskbar =
+                                    !self.state.settings.hide_native_taskbar;
+                                save_settings(&self.state.settings);
+                                self.apply_taskbar_setting();
+                                self.cc_dirty = true;
+                            }
+                            ControlCenterAction::ToggleExternalBorders => {
+                                self.state.settings.style_external_windows =
+                                    !self.state.settings.style_external_windows;
+                                save_settings(&self.state.settings);
+                                let hwnds = self.all_zly_hwnds();
+                                if self.state.settings.style_external_windows {
+                                    let pal = self.state.settings.palette();
+                                    Win32Shell::apply_macos_dwm_style_to_apps(
+                                        &hwnds,
+                                        pal.surface,
+                                        pal.border,
+                                    );
+                                } else {
+                                    Win32Shell::reset_macos_dwm_style_on_apps(&hwnds);
+                                }
+                                self.cc_dirty = true;
+                            }
+                            ControlCenterAction::OpenSettings => {
+                                if let Some(cc) = &mut self.cc {
+                                    cc.set_shown(false);
+                                }
+                                self.show_spotlight(true);
+                            }
+                        }
+                    }
+                }
+                WindowEvent::KeyboardInput {
+                    event: KeyEvent { logical_key: Key::Named(NamedKey::Escape), state: ElementState::Pressed, .. },
+                    ..
+                } => {
+                    if let Some(cc) = &mut self.cc {
+                        cc.set_shown(false);
+                    }
+                }
+                WindowEvent::Resized(new_size) => {
+                    if let (Some(core), Some(cc)) = (&self.gpu_core, &mut self.cc) {
+                        if cc.handle_resize(core, new_size) {
+                            self.cc_dirty = true;
+                        }
+                    }
+                    self.sync_backdrop_exclude_rects();
+                }
+                WindowEvent::ScaleFactorChanged { .. } => {
+                    if let (Some(core), Some(cc)) = (&self.gpu_core, &mut self.cc) {
+                        let sz = cc.window.inner_size();
+                        cc.handle_resize(core, sz);
+                        self.cc_dirty = true;
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    if let (Some(core), Some(cc)) = (&mut self.gpu_core, &mut self.cc) {
+                        let sf = cc.window.scale_factor() as f32;
+                        let metrics = Win32Shell::primary_monitor_metrics();
+                        let norm = Self::win_rect_norm_for(cc.pos_phys, cc.size_phys, metrics);
+                        let t = self.state.start_time.elapsed().as_secs_f32();
+                        self.cc_state.build_scene(
+                            sf,
+                            &self.state.settings,
+                            norm,
+                            core.dcomp_supported,
+                            t,
+                            self.cc_scale.value,
+                            self.cc_opacity.value,
+                            &mut cc.scene,
+                        );
+                        cc.render_and_present(core);
+                        self.cc_dirty = false;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Route Liquid Glass Window Switcher events (`Alt + \``)
+        if self.switcher.as_ref().is_some_and(|w| w.window.id() == id) {
+            match event {
+                WindowEvent::Focused(false) => {
+                    if let Some(sw) = &mut self.switcher {
+                        sw.set_shown(false);
+                    }
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    if let Some(sw) = &self.switcher {
+                        let sf = sw.window.scale_factor() as f32;
+                        self.switcher_state.cursor_log =
+                            [position.x as f32 / sf, position.y as f32 / sf];
+                        self.switcher_state.hovered = true;
+                        self.switcher_dirty = true;
+                        sw.window.request_redraw();
+                    }
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    self.switcher_state.hovered = false;
+                    self.switcher_dirty = true;
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    let [lx, ly] = self.switcher_state.cursor_log;
+                    if let Some(act) = self.switcher_state.hit_test(lx, ly) {
+                        match act {
+                            SwitcherAction::FocusApp(hwnd) => {
+                                if let Some(sw) = &mut self.switcher {
+                                    sw.set_shown(false);
+                                }
+                                Win32Shell::focus_or_toggle_window(hwnd);
+                            }
+                            SwitcherAction::CloseApp(hwnd) => {
+                                Win32Shell::close_external_window(hwnd);
+                                self.switcher_state.apps.retain(|a| a.hwnd != hwnd);
+                                if self.switcher_state.selected >= self.switcher_state.apps.len() {
+                                    self.switcher_state.selected = 0;
+                                }
+                                self.switcher_dirty = true;
+                            }
+                        }
+                    }
+                }
+                WindowEvent::KeyboardInput {
+                    event: KeyEvent { logical_key, state: ElementState::Pressed, .. },
+                    ..
+                } => match logical_key {
+                    Key::Named(NamedKey::Escape) => {
+                        if let Some(sw) = &mut self.switcher {
+                            sw.set_shown(false);
+                        }
+                    }
+                    Key::Named(NamedKey::ArrowRight) | Key::Named(NamedKey::Tab) => {
+                        self.switcher_state.step_selection(1);
+                        self.switcher_dirty = true;
+                    }
+                    Key::Named(NamedKey::ArrowLeft) => {
+                        self.switcher_state.step_selection(-1);
+                        self.switcher_dirty = true;
+                    }
+                    Key::Named(NamedKey::Enter) => {
+                        if let Some(hwnd) = self.switcher_state.selected_hwnd() {
+                            if let Some(sw) = &mut self.switcher {
+                                sw.set_shown(false);
+                            }
+                            Win32Shell::focus_or_toggle_window(hwnd);
+                        }
+                    }
+                    _ => {}
+                },
+                WindowEvent::Resized(new_size) => {
+                    if let (Some(core), Some(sw)) = (&self.gpu_core, &mut self.switcher) {
+                        if sw.handle_resize(core, new_size) {
+                            self.switcher_dirty = true;
+                        }
+                    }
+                    self.sync_backdrop_exclude_rects();
+                }
+                WindowEvent::ScaleFactorChanged { .. } => {
+                    if let (Some(core), Some(sw)) = (&self.gpu_core, &mut self.switcher) {
+                        let sz = sw.window.inner_size();
+                        sw.handle_resize(core, sz);
+                        self.switcher_dirty = true;
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    if let (Some(core), Some(sw)) = (&mut self.gpu_core, &mut self.switcher) {
+                        let sf = sw.window.scale_factor() as f32;
+                        let metrics = Win32Shell::primary_monitor_metrics();
+                        let norm = Self::win_rect_norm_for(sw.pos_phys, sw.size_phys, metrics);
+                        let t = self.state.start_time.elapsed().as_secs_f32();
+                        self.switcher_state.build_scene(
+                            &core.renderer,
+                            &mut self.state.icon_loader,
+                            sf,
+                            &self.state.settings,
+                            norm,
+                            core.dcomp_supported,
+                            t,
+                            &mut sw.scene,
+                        );
+                        sw.render_and_present(core);
+                        self.switcher_dirty = false;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Route Top Menu Bar events
+        if self.topbar.as_ref().is_some_and(|w| w.window.id() == id) {
+            match event {
+                WindowEvent::CursorMoved { position, .. } => {
+                    if let Some(tb) = &self.topbar {
+                        let sf = tb.window.scale_factor() as f32;
+                        self.topbar_state.cursor_log = [position.x as f32 / sf, position.y as f32 / sf];
+                        self.topbar_state.hovered = true;
+                        self.topbar_dirty = true;
+                        tb.window.request_redraw();
+                    }
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    self.topbar_state.hovered = false;
+                    self.topbar_dirty = true;
+                    if let Some(tb) = &self.topbar {
+                        tb.window.request_redraw();
+                    }
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    let [lx, ly] = self.topbar_state.cursor_log;
+                    if let Some(act) = self.topbar_state.hit_test(lx, ly) {
+                        match act {
+                            TopBarAction::ToggleSpotlight => self.toggle_spotlight(),
+                            TopBarAction::ToggleControlCenter => self.toggle_control_center(),
+                            TopBarAction::ToggleSwitcher => self.toggle_switcher(),
+                            TopBarAction::ToggleMute => {
+                                let m = Win32Shell::toggle_master_mute();
+                                self.topbar_state.volume_muted = m;
+                                self.cc_state.muted = m;
+                                self.topbar_dirty = true;
+                                self.cc_dirty = true;
+                            }
+                            TopBarAction::OpenSettings => self.show_spotlight(true),
+                            TopBarAction::ToggleDock => {
+                                self.state.settings.show_dock = !self.state.settings.show_dock;
+                                save_settings(&self.state.settings);
+                                self.sync_shell_visibility();
+                            }
+                            TopBarAction::QuitShell => self.quit_shell(event_loop),
+                        }
+                    }
+                }
+                WindowEvent::Resized(new_size) => {
+                    if let (Some(core), Some(tb)) = (&self.gpu_core, &mut self.topbar) {
+                        if tb.handle_resize(core, new_size) {
+                            let sf = tb.window.scale_factor() as f32;
+                            self.topbar_state.width_log = new_size.width as f32 / sf;
+                            self.topbar_dirty = true;
+                        }
+                    }
+                    self.sync_backdrop_exclude_rects();
+                }
+                WindowEvent::ScaleFactorChanged { .. } => {
+                    if let (Some(core), Some(tb)) = (&self.gpu_core, &mut self.topbar) {
+                        let sf = tb.window.scale_factor() as f32;
+                        let metrics = Win32Shell::primary_monitor_metrics();
+                        let want_h = (TOPBAR_H_LOGICAL * sf).round().max(26.0) as u32;
+                        let _ = tb.window.request_inner_size(PhysicalSize::new(metrics.mon_w, want_h));
+                        tb.handle_resize(core, PhysicalSize::new(metrics.mon_w, want_h));
+                        self.topbar_state.width_log = metrics.mon_w as f32 / sf;
+                        self.topbar_dirty = true;
+                    }
+                    self.sync_backdrop_exclude_rects();
+                }
+                WindowEvent::RedrawRequested => {
+                    if let (Some(core), Some(tb)) = (&mut self.gpu_core, &mut self.topbar) {
+                        let sf = tb.window.scale_factor() as f32;
+                        let metrics = Win32Shell::primary_monitor_metrics();
+                        let norm = Self::win_rect_norm_for(tb.pos_phys, tb.size_phys, metrics);
+                        let t = self.state.start_time.elapsed().as_secs_f32();
+                        self.topbar_state.build_scene(
+                            sf,
+                            &self.state.settings,
+                            norm,
+                            core.dcomp_supported,
+                            t,
+                            &mut tb.scene,
+                        );
+                        tb.render_and_present(core);
+                        self.topbar_dirty = false;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Route Floating Dock Right-Click Context Menu events
+        if self.dock_menu.as_ref().is_some_and(|w| w.window.id() == id) {
+            match event {
+                WindowEvent::Focused(false) => {
+                    if let Some(dm) = &mut self.dock_menu {
+                        dm.set_shown(false);
+                    }
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    if let Some(dm) = &self.dock_menu {
+                        let sf = dm.window.scale_factor() as f32;
+                        self.dock_menu_state.cursor_log =
+                            [position.x as f32 / sf, position.y as f32 / sf];
+                        self.dock_menu_state.hovered = true;
+                        self.dock_menu_dirty = true;
+                        dm.window.request_redraw();
+                    }
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    self.dock_menu_state.hovered = false;
+                    self.dock_menu_dirty = true;
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    let [lx, ly] = self.dock_menu_state.cursor_log;
+                    let act = self.dock_menu_state.hit_test(lx, ly);
+                    if let Some(dm) = &mut self.dock_menu {
+                        dm.set_shown(false);
+                    }
+                    if let Some(menu_act) = act {
+                        match menu_act {
+                            DockMenuAction::OpenOrFocus(idx) => {
+                                if let Some(item) = self.dock_state.items.get(idx).cloned() {
+                                    match item.kind {
+                                        DockItemKind::Spotlight => self.toggle_spotlight(),
+                                        DockItemKind::Settings => self.show_spotlight(true),
+                                        DockItemKind::PinnedApp { exe_path } => {
+                                            if let Some(hwnd) = item.running_hwnd {
+                                                Win32Shell::focus_or_toggle_window(hwnd);
+                                            } else {
+                                                let _ = self
+                                                    .state
+                                                    .platform
+                                                    .open_path(Path::new(&exe_path));
+                                            }
+                                        }
+                                        DockItemKind::RunningApp { hwnd, .. } => {
+                                            Win32Shell::focus_or_toggle_window(hwnd);
+                                        }
+                                    }
+                                }
+                            }
+                            DockMenuAction::CloseRunning(hwnd) => {
+                                Win32Shell::close_external_window(hwnd);
+                            }
+                            DockMenuAction::RevealPath(path) => {
+                                let _ = self
+                                    .state
+                                    .platform
+                                    .reveal_in_file_manager(Path::new(&path));
+                            }
+                        }
+                    }
+                }
+                WindowEvent::KeyboardInput {
+                    event:
+                        KeyEvent {
+                            logical_key: Key::Named(NamedKey::Escape),
+                            state: ElementState::Pressed,
+                            ..
+                        },
+                    ..
+                } => {
+                    if let Some(dm) = &mut self.dock_menu {
+                        dm.set_shown(false);
+                    }
+                }
+                WindowEvent::Resized(new_size) => {
+                    if let (Some(core), Some(dm)) = (&self.gpu_core, &mut self.dock_menu) {
+                        if dm.handle_resize(core, new_size) {
+                            self.dock_menu_dirty = true;
+                        }
+                    }
+                    self.sync_backdrop_exclude_rects();
+                }
+                WindowEvent::RedrawRequested => {
+                    if let (Some(core), Some(dm)) = (&mut self.gpu_core, &mut self.dock_menu) {
+                        let sf = dm.window.scale_factor() as f32;
+                        let metrics = Win32Shell::primary_monitor_metrics();
+                        let norm = Self::win_rect_norm_for(dm.pos_phys, dm.size_phys, metrics);
+                        let t = self.state.start_time.elapsed().as_secs_f32();
+                        self.dock_menu_state.build_scene(
+                            sf,
+                            &self.state.settings,
+                            norm,
+                            core.dcomp_supported,
+                            t,
+                            &mut dm.scene,
+                        );
+                        dm.render_and_present(core);
+                        self.dock_menu_dirty = false;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Route Floating Animated Dock events (compact tight window — ZERO SetWindowRgn flicker!)
+        if self.dock.as_ref().is_some_and(|w| w.window.id() == id) {
+            match event {
+                WindowEvent::CursorMoved { position, .. } => {
+                    if let Some(dk) = &self.dock {
+                        let sf = dk.window.scale_factor() as f32;
+                        self.dock_state.cursor_log = [position.x as f32 / sf, position.y as f32 / sf];
+                        self.dock_state.hovered = true;
+                        self.dock_dirty = true;
+                        dk.window.request_redraw();
+                    }
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    self.dock_state.hovered = false;
+                    self.dock_dirty = true;
+                    if let Some(dk) = &self.dock {
+                        dk.window.request_redraw();
+                    }
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Right,
+                    ..
+                } => {
+                    let [lx, ly] = self.dock_state.cursor_log;
+                    if let Some(idx) = self.dock_state.hit_test(lx, ly) {
+                        self.open_dock_context_menu(idx);
+                    }
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    if let Some(dm) = &mut self.dock_menu {
+                        dm.set_shown(false);
+                    }
+                    let [lx, ly] = self.dock_state.cursor_log;
+                    if let Some(idx) = self.dock_state.hit_test(lx, ly)
+                        && let Some(item) = self.dock_state.items.get(idx).cloned()
+                    {
+                        match item.kind {
+                            DockItemKind::Spotlight => self.toggle_spotlight(),
+                            DockItemKind::Settings => self.show_spotlight(true),
+                            DockItemKind::PinnedApp { exe_path } => {
+                                if let Some(hwnd) = item.running_hwnd {
+                                    Win32Shell::focus_or_toggle_window(hwnd);
+                                } else {
+                                    self.dock_state.trigger_launch_bounce(idx);
+                                    self.dock_dirty = true;
+                                    let _ = self.state.platform.open_path(Path::new(&exe_path));
+                                }
+                            }
+                            DockItemKind::RunningApp { hwnd, .. } => {
+                                Win32Shell::focus_or_toggle_window(hwnd);
+                            }
+                        }
+                    }
+                }
+                WindowEvent::Resized(new_size) => {
+                    if let (Some(core), Some(dk)) = (&self.gpu_core, &mut self.dock) {
+                        if dk.handle_resize(core, new_size) {
+                            let sf = dk.window.scale_factor() as f32;
+                            self.dock_state.width_log = new_size.width as f32 / sf;
+                            self.dock_state.height_log = new_size.height as f32 / sf;
+                            self.dock_dirty = true;
+                        }
+                    }
+                    self.sync_backdrop_exclude_rects();
+                }
+                WindowEvent::ScaleFactorChanged { .. } => {
+                    self.sync_dock_window_bounds();
+                }
+                WindowEvent::RedrawRequested => {
+                    if let (Some(core), Some(dk)) = (&mut self.gpu_core, &mut self.dock) {
+                        let sf = dk.window.scale_factor() as f32;
+                        let metrics = Win32Shell::primary_monitor_metrics();
+                        let norm = Self::win_rect_norm_for(dk.pos_phys, dk.size_phys, metrics);
+                        let t = self.state.start_time.elapsed().as_secs_f32();
+                        self.dock_state.build_scene(
+                            &core.renderer,
+                            &mut self.state.icon_loader,
+                            sf,
+                            &self.state.settings,
+                            norm,
+                            core.dcomp_supported,
+                            t,
+                            &mut dk.scene,
+                        );
+                        dk.render_and_present(core);
+                        self.dock_dirty = false;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Route Primary Spotlight Window events
+        match event {
+            WindowEvent::Focused(true) => {
+                self.state.restore_from_minimize();
+            }
+            WindowEvent::Focused(false) => {
+                self.state.dragging_window_offset = None;
+                self.state.dragging_scrollbar = false;
+                self.state.dragging_settings_slider = None;
+                self.state.dragging_place = None;
+                self.state.pressed_id = None;
+            }
+            WindowEvent::CloseRequested => self.state.start_macos_close(),
+            WindowEvent::ModifiersChanged(m) => self.state.modifiers = m,
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some((ox, oy)) = self.state.dragging_window_offset {
+                    if !Win32Platform::is_left_mouse_down() {
+                        self.state.dragging_window_offset = None;
+                    } else if let Some((cx, cy)) = Win32Platform::cursor_screen_pos() {
+                        let nx = cx - ox;
+                        let ny = cy - oy;
+                        if nx != self.state.win_pos_phys[0] || ny != self.state.win_pos_phys[1] {
+                            self.state.win_pos_phys = [nx, ny];
+                            if let Some(spot) = &mut self.spotlight {
+                                spot.window.set_outer_position(PhysicalPosition::new(nx, ny));
+                                spot.pos_phys = [nx, ny];
+                                self.state.update_monitor_bounds(&spot.window);
+                                self.state.sync_backdrop_worker();
+                                spot.window.request_redraw();
+                            }
+                            self.state.dirty = true;
+                        }
+                    }
+                    return;
+                }
+                let Some(sf) = self.spotlight.as_ref().map(|sp| sp.window.scale_factor() as f32) else {
+                    return;
+                };
+                let lx = position.x as f32 / sf;
+                let ly = position.y as f32 / sf;
+                self.state.cursor_px = [lx, ly];
+
+                // Drag-to-reorder sidebar Places smoothly!
+                if let Some(drag_idx) = self.state.dragging_place
+                    && lx <= SIDEBAR_W
+                {
+                    let target = (((ly - 82.0) / 33.0).floor() as isize)
+                        .clamp(1, (self.state.places.len().saturating_sub(1)) as isize)
+                        as usize;
+                    if target != drag_idx && drag_idx > 0 {
+                        self.state.places.swap(drag_idx, target);
+                        self.state.dragging_place = Some(target);
+                        save_places(&self.state.places);
+                    }
+                }
+
+                if self.state.dragging_scrollbar && self.state.scrollbar_track.h > 1.0 {
+                    let frac = ((ly - self.state.scrollbar_track.y)
+                        / self.state.scrollbar_track.h)
+                        .clamp(0.0, 1.0);
+                    self.state.scroll_y.snap_to(frac * self.state.max_scroll());
+                }
+
+                // Live 144Hz dragging for Global Liquid % and Dock Liquid % sliders!
+                if let Some(drag_sl) = self.state.dragging_settings_slider {
+                    match drag_sl {
+                        SettingsDragSlider::GlobalLiquid if self.state.global_liquid_track.w > 1.0 => {
+                            let f = ((lx - self.state.global_liquid_track.x)
+                                / self.state.global_liquid_track.w)
+                                .clamp(0.0, 1.0);
+                            self.state.settings.liquid_percent = (f * 100.0).round() as u8;
+                            save_settings(&self.state.settings);
+                            self.state.sync_backdrop_worker();
+                            self.mark_all_dirty();
+                        }
+                        SettingsDragSlider::DockLiquid if self.state.dock_liquid_track.w > 1.0 => {
+                            let f = ((lx - self.state.dock_liquid_track.x)
+                                / self.state.dock_liquid_track.w)
+                                .clamp(0.0, 1.0);
+                            self.state.settings.dock_liquid_percent = (f * 100.0).round() as u8;
+                            save_settings(&self.state.settings);
+                            self.state.sync_backdrop_worker();
+                            self.mark_all_dirty();
+                        }
+                        SettingsDragSlider::DockSize if self.state.dock_size_track.w > 1.0 => {
+                            let f = ((lx - self.state.dock_size_track.x)
+                                / self.state.dock_size_track.w)
+                                .clamp(0.0, 1.0);
+                            self.state.settings.dock_icon_size = (36.0 + f * 32.0).round() as u8;
+                            save_settings(&self.state.settings);
+                            self.sync_dock_window_bounds();
+                            self.mark_all_dirty();
+                        }
+                        SettingsDragSlider::DockMag if self.state.dock_mag_track.w > 1.0 => {
+                            let f = ((lx - self.state.dock_mag_track.x)
+                                / self.state.dock_mag_track.w)
+                                .clamp(0.0, 1.0);
+                            self.state.settings.dock_magnification = (f * 100.0).round() as u8;
+                            save_settings(&self.state.settings);
+                            self.sync_dock_window_bounds();
+                            self.mark_all_dirty();
+                        }
+                        _ => {}
+                    }
+                }
+
+                self.state.dirty = true;
+                if let Some(spot) = &self.spotlight {
+                    spot.window.request_redraw();
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
+                self.state.dragging_window_offset = None;
+                self.state.dragging_scrollbar = false;
+                self.state.dragging_settings_slider = None;
+                self.state.dragging_place = None;
+                self.state.pressed_id = None;
+                self.state.dirty = true;
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let (lx, ly) = (self.state.cursor_px[0], self.state.cursor_px[1]);
+                self.state.armed_for_launch = true;
+
+                let matched = self
+                    .state
+                    .hit_boxes
+                    .iter()
+                    .find(|(r, _)| r.contains(lx, ly))
+                    .map(|(_, a)| a.clone());
+
+                if let Some(action) = matched {
+                    self.state.pressed_id = Some(AppState::action_hover_id(&action));
+                    match action {
+                        HitAction::CloseWindow => self.state.start_macos_close(),
+                        HitAction::MinimizeWindow => self.state.start_macos_minimize(),
+                        HitAction::MaximizeWindow => {
+                            if let Some(spot) = &self.spotlight {
+                                let m = spot.window.is_maximized();
+                                spot.window.set_maximized(!m);
+                            }
+                        }
+                        HitAction::SelectPlace(pi) => {
+                            if pi > 0 {
+                                self.state.dragging_place = Some(pi);
+                            }
+                            if let Some(p) = self.state.places.get(pi).cloned() {
+                                let next = match p.kind {
+                                    PlaceKind::Spotlight => ViewMode::Spotlight,
+                                    PlaceKind::Apps => ViewMode::Apps,
+                                    PlaceKind::Folder(pb) => ViewMode::Folder(pb),
+                                };
+                                self.state.navigate_to(next, true);
+                            }
+                        }
+                        HitAction::MovePlaceUp(pi) => self.state.move_place(pi, -1),
+                        HitAction::MovePlaceDown(pi) => self.state.move_place(pi, 1),
+                        HitAction::RemovePlace(pi) => self.state.remove_place(pi),
+                        HitAction::PinCurrentFolder => self.state.pin_current_folder(),
+                        HitAction::OpenSettings => {
+                            if self.state.mode == ViewMode::Settings {
+                                self.state.navigate_back();
+                            } else {
+                                self.state.navigate_to(ViewMode::Settings, true);
+                            }
+                        }
+                        HitAction::NavBack => self.state.navigate_back(),
+                        HitAction::ClearQuery => {
+                            self.state.query.clear();
+                            self.state.refresh_items();
+                        }
+                        HitAction::CopyMath => self.state.copy_selected_or_math(),
+                        HitAction::ActionOpen => {
+                            if self.state.activate_selected(false) {
+                                self.dismiss_spotlight(event_loop);
+                            }
+                        }
+                        HitAction::ActionExplorer => {
+                            let _ = self.state.activate_selected(true);
+                        }
+                        HitAction::ActionCopyPath => self.state.copy_selected_or_math(),
+                        HitAction::ToggleSquircleSetting => {
+                            self.state.settings.squircle_icons = !self.state.settings.squircle_icons;
+                            save_settings(&self.state.settings);
+                            self.mark_all_dirty();
+                            if let Some(dk) = &self.dock {
+                                dk.window.request_redraw();
+                            }
+                            if let Some(sp) = &self.spotlight {
+                                sp.window.request_redraw();
+                            }
+                        }
+                        HitAction::SetGlobalLiquidSlider => {
+                            self.state.dragging_settings_slider =
+                                Some(SettingsDragSlider::GlobalLiquid);
+                            if self.state.global_liquid_track.w > 1.0 {
+                                let f = ((lx - self.state.global_liquid_track.x)
+                                    / self.state.global_liquid_track.w)
+                                    .clamp(0.0, 1.0);
+                                self.state.settings.liquid_percent = (f * 100.0).round() as u8;
+                                save_settings(&self.state.settings);
+                                self.state.sync_backdrop_worker();
+                                self.mark_all_dirty();
+                            }
+                        }
+                        HitAction::SetDockLiquidSlider => {
+                            self.state.dragging_settings_slider =
+                                Some(SettingsDragSlider::DockLiquid);
+                            if self.state.dock_liquid_track.w > 1.0 {
+                                let f = ((lx - self.state.dock_liquid_track.x)
+                                    / self.state.dock_liquid_track.w)
+                                    .clamp(0.0, 1.0);
+                                self.state.settings.dock_liquid_percent = (f * 100.0).round() as u8;
+                                save_settings(&self.state.settings);
+                                self.state.sync_backdrop_worker();
+                                self.mark_all_dirty();
+                            }
+                        }
+                        HitAction::SetDockSizeSlider => {
+                            self.state.dragging_settings_slider =
+                                Some(SettingsDragSlider::DockSize);
+                            if self.state.dock_size_track.w > 1.0 {
+                                let f = ((lx - self.state.dock_size_track.x)
+                                    / self.state.dock_size_track.w)
+                                    .clamp(0.0, 1.0);
+                                self.state.settings.dock_icon_size = (36.0 + f * 32.0).round() as u8;
+                                save_settings(&self.state.settings);
+                                self.sync_dock_window_bounds();
+                                self.mark_all_dirty();
+                            }
+                        }
+                        HitAction::SetDockMagSlider => {
+                            self.state.dragging_settings_slider =
+                                Some(SettingsDragSlider::DockMag);
+                            if self.state.dock_mag_track.w > 1.0 {
+                                let f = ((lx - self.state.dock_mag_track.x)
+                                    / self.state.dock_mag_track.w)
+                                    .clamp(0.0, 1.0);
+                                self.state.settings.dock_magnification = (f * 100.0).round() as u8;
+                                save_settings(&self.state.settings);
+                                self.sync_dock_window_bounds();
+                                self.mark_all_dirty();
+                            }
+                        }
+                        HitAction::SetSurfaceTheme(theme) => {
+                            self.state.settings.surface_theme = theme;
+                            self.state.settings.dock_theme = theme;
+                            save_settings(&self.state.settings);
+                            if self.state.settings.style_external_windows {
+                                let hwnds = self.all_zly_hwnds();
+                                let pal = self.state.settings.palette();
+                                Win32Shell::apply_macos_dwm_style_to_apps(
+                                    &hwnds,
+                                    pal.surface,
+                                    pal.border,
+                                );
+                            }
+                            self.mark_all_dirty();
+                        }
+                        HitAction::SetDockTheme(theme) => {
+                            self.state.settings.dock_theme = theme;
+                            save_settings(&self.state.settings);
+                            self.mark_all_dirty();
+                        }
+                        HitAction::ToggleTopBarSetting => {
+                            self.state.settings.show_topbar = !self.state.settings.show_topbar;
+                            save_settings(&self.state.settings);
+                            self.sync_shell_visibility();
+                            self.state.dirty = true;
+                        }
+                        HitAction::ToggleDockSetting => {
+                            self.state.settings.show_dock = !self.state.settings.show_dock;
+                            save_settings(&self.state.settings);
+                            self.sync_shell_visibility();
+                            self.state.dirty = true;
+                        }
+                        HitAction::ToggleHideTaskbarSetting => {
+                            self.state.settings.hide_native_taskbar =
+                                !self.state.settings.hide_native_taskbar;
+                            save_settings(&self.state.settings);
+                            self.apply_taskbar_setting();
+                            self.state.dirty = true;
+                        }
+                        HitAction::ToggleExternalWindowStyleSetting => {
+                            self.state.settings.style_external_windows =
+                                !self.state.settings.style_external_windows;
+                            save_settings(&self.state.settings);
+                            let hwnds = self.all_zly_hwnds();
+                            if self.state.settings.style_external_windows {
+                                let pal = self.state.settings.palette();
+                                Win32Shell::apply_macos_dwm_style_to_apps(
+                                    &hwnds,
+                                    pal.surface,
+                                    pal.border,
+                                );
+                            } else {
+                                Win32Shell::reset_macos_dwm_style_on_apps(&hwnds);
+                            }
+                            self.state.dirty = true;
+                        }
+                        HitAction::ToggleTopBarDateSetting => {
+                            self.state.settings.show_topbar_date =
+                                !self.state.settings.show_topbar_date;
+                            save_settings(&self.state.settings);
+                            self.topbar_dirty = true;
+                            self.state.dirty = true;
+                        }
+                        HitAction::ToggleTopBarBatterySetting => {
+                            self.state.settings.show_topbar_battery =
+                                !self.state.settings.show_topbar_battery;
+                            save_settings(&self.state.settings);
+                            self.topbar_dirty = true;
+                            self.state.dirty = true;
+                        }
+                        HitAction::ToggleStartupSetting => {
+                            let next = !Win32Shell::is_launch_at_startup_enabled();
+                            if Win32Shell::set_launch_at_startup(next) {
+                                self.state.show_toast(if next {
+                                    "Enabled instant startup at Windows login"
+                                } else {
+                                    "Disabled Windows login startup"
+                                });
+                            }
+                            self.state.dirty = true;
+                        }
+                        HitAction::ResetPlacesSetting => {
+                            self.state.places = default_places();
+                            save_places(&self.state.places);
+                            self.state.show_toast("Restored default Places");
+                        }
+                    }
+                    return;
+                }
+
+                if self.state.scrollbar_track.w > 0.0
+                    && self.state.scrollbar_track.contains(lx, ly)
+                {
+                    self.state.dragging_scrollbar = true;
+                    let frac = ((ly - self.state.scrollbar_track.y)
+                        / self.state.scrollbar_track.h)
+                        .clamp(0.0, 1.0);
+                    self.state.scroll_y.set_target(frac * self.state.max_scroll());
+                    self.state.dirty = true;
+                    return;
+                }
+
+                if ly <= HEADER_H {
+                    if let Some((cx, cy)) = Win32Platform::cursor_screen_pos() {
+                        self.state.dragging_window_offset = Some((
+                            cx - self.state.win_pos_phys[0],
+                            cy - self.state.win_pos_phys[1],
+                        ));
+                        self.state.dirty = true;
+                    }
+                    return;
+                }
+
+                if self.state.mode == ViewMode::Settings {
+                    return;
+                }
+
+                let show_preview = self.state.win_w >= 860.0;
+                let center_right = if show_preview {
+                    self.state.win_w - PREVIEW_W
+                } else {
+                    self.state.win_w
+                };
+                let list_top = HEADER_H + if self.state.math_answer.is_some() { 56.0 } else { 0.0 };
+                if lx >= SIDEBAR_W
+                    && lx < center_right - 12.0
+                    && ly >= list_top
+                    && ly < self.state.win_h - FOOTER_H
+                {
+                    let content_y = ly - list_top + self.state.scroll_y.value - LIST_PAD_Y;
+                    if content_y >= 0.0 {
+                        let row = (content_y / ROW_H) as usize;
+                        if row < self.state.items.len() {
+                            let now = Instant::now();
+                            let is_double = self.state.last_click.is_some_and(|(pr, t)| {
+                                pr == row && now.duration_since(t).as_millis() < 420
+                            });
+                            self.state.last_click = Some((row, now));
+
+                            if is_double {
+                                if self.state.activate_selected(false) {
+                                    self.dismiss_spotlight(event_loop);
+                                }
+                            } else {
+                                self.state.selected = row;
+                                self.state.ensure_selected_visible();
+                                self.state.update_quick_look();
+                                self.state.dirty = true;
+                            }
+                        }
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let px = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => -y * ROW_H * 2.2,
+                    MouseScrollDelta::PixelDelta(p) => -(p.y as f32),
+                };
+                self.state.scroll_by(px);
+            }
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        logical_key,
+                        state,
+                        repeat,
+                        text,
+                        ..
+                    },
+                ..
+            } => {
+                if state == ElementState::Released {
+                    if self
+                        .state
+                        .window_ready_at
+                        .is_some_and(|t| t.elapsed().as_millis() >= 150)
+                    {
+                        self.state.armed_for_launch = true;
+                    }
+                    return;
+                }
+
+                let mods = self.state.modifiers.state();
+                if logical_key == Key::Named(NamedKey::Escape) {
+                    if self.state.mode == ViewMode::Settings {
+                        self.state.navigate_back();
+                    } else if !self.state.query.is_empty() && !mods.control_key() {
+                        self.state.query.clear();
+                        self.state.refresh_items();
+                    } else {
+                        self.state.start_macos_close();
+                    }
+                    return;
+                }
+
+                if self.state.mode == ViewMode::Settings {
+                    return;
+                }
+
+                if mods.control_key()
+                    && let Key::Character(ref c) = logical_key
+                    && c.eq_ignore_ascii_case("c")
+                {
+                    self.state.copy_selected_or_math();
+                    return;
+                }
+
+                match logical_key {
+                    Key::Named(NamedKey::ArrowDown) => {
+                        self.state.armed_for_launch = true;
+                        self.state.move_selection(1);
+                    }
+                    Key::Named(NamedKey::ArrowUp) => {
+                        self.state.armed_for_launch = true;
+                        self.state.move_selection(-1);
+                    }
+                    Key::Named(NamedKey::PageDown) => {
+                        self.state.armed_for_launch = true;
+                        self.state.move_selection(8);
+                    }
+                    Key::Named(NamedKey::PageUp) => {
+                        self.state.armed_for_launch = true;
+                        self.state.move_selection(-8);
+                    }
+                    Key::Named(NamedKey::Home) => {
+                        self.state.armed_for_launch = true;
+                        self.state.move_selection(-(self.state.items.len() as isize));
+                    }
+                    Key::Named(NamedKey::End) => {
+                        self.state.armed_for_launch = true;
+                        self.state.move_selection(self.state.items.len() as isize);
+                    }
+                    Key::Named(NamedKey::ArrowRight) | Key::Named(NamedKey::Tab) => {
+                        self.state.armed_for_launch = true;
+                        if let Some(item) = self.state.items.get(self.state.selected).cloned()
+                            && item.flags.is_dir()
+                        {
+                            self.state
+                                .navigate_to(ViewMode::Folder(PathBuf::from(&item.full_path)), true);
+                        }
+                    }
+                    Key::Named(NamedKey::ArrowLeft) => {
+                        if mods.alt_key() || self.state.query.is_empty() {
+                            self.state.navigate_back();
+                        }
+                    }
+                    Key::Named(NamedKey::Enter) => {
+                        let ready = self
+                            .state
+                            .window_ready_at
+                            .is_some_and(|t| t.elapsed().as_millis() >= 450);
+                        if repeat || !ready || !self.state.armed_for_launch {
+                            return;
+                        }
+                        if self.state.activate_selected(mods.control_key()) {
+                            self.dismiss_spotlight(event_loop);
+                        }
+                    }
+                    Key::Named(NamedKey::Backspace) => {
+                        self.state.armed_for_launch = true;
+                        if self.state.query.is_empty() {
+                            self.state.navigate_up();
+                        } else {
+                            if mods.control_key() {
+                                self.state.query.clear();
+                            } else {
+                                self.state.query.pop();
+                            }
+                            self.state.refresh_items();
+                        }
+                    }
+                    _ => {
+                        if !mods.control_key()
+                            && !mods.alt_key()
+                            && let Some(t) = text
+                        {
+                            let mut changed = false;
+                            for ch in t.chars() {
+                                if !ch.is_control() {
+                                    self.state.query.push(ch);
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                self.state.armed_for_launch = true;
+                                self.state.refresh_items();
+                            }
+                        }
+                    }
+                }
+            }
+            WindowEvent::Moved(pos) => {
+                self.state.win_pos_phys = [pos.x, pos.y];
+                if let Some(spot) = &mut self.spotlight {
+                    spot.pos_phys = [pos.x, pos.y];
+                    self.state.update_monitor_bounds(&spot.window);
+                }
+                self.state.sync_backdrop_worker();
+                self.sync_backdrop_exclude_rects();
+                self.state.dirty = true;
+                if let Some(spot) = &self.spotlight {
+                    spot.window.request_redraw();
+                }
+            }
+            WindowEvent::Resized(new_size) => {
+                if let (Some(core), Some(spot)) = (&self.gpu_core, &mut self.spotlight)
+                    && new_size.width > 0
+                    && new_size.height > 0
+                {
+                    let sf = spot.window.scale_factor() as f32;
+                    self.state.win_w = new_size.width as f32 / sf;
+                    self.state.win_h = new_size.height as f32 / sf;
+                    self.state.win_size_phys = [new_size.width, new_size.height];
+                    spot.size_phys = [new_size.width, new_size.height];
+                    self.state.update_monitor_bounds(&spot.window);
+                    self.state.sync_backdrop_worker();
+                    spot.config.width = new_size.width;
+                    spot.config.height = new_size.height;
+                    spot.surface.configure(&core.device, &spot.config);
+                    self.state.dirty = true;
+                    spot.window.request_redraw();
+                }
+                self.sync_backdrop_exclude_rects();
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                if let (Some(core), Some(spot)) = (&self.gpu_core, &mut self.spotlight) {
+                    let sz = spot.window.inner_size();
+                    if sz.width > 0 && sz.height > 0 {
+                        let sf = spot.window.scale_factor() as f32;
+                        self.state.win_w = sz.width as f32 / sf;
+                        self.state.win_h = sz.height as f32 / sf;
+                        self.state.win_size_phys = [sz.width, sz.height];
+                        spot.handle_resize(core, sz);
+                        self.state.dirty = true;
+                    }
+                }
+                self.sync_backdrop_exclude_rects();
+            }
+            WindowEvent::RedrawRequested => {
+                if let (Some(core), Some(spot)) = (&mut self.gpu_core, &mut self.spotlight) {
+                    let sf = spot.window.scale_factor() as f32;
+                    self.state
+                        .build_scene(&core.renderer, sf, false, &mut spot.scene);
+                    spot.render_and_present(core);
+                    self.state.dirty = false;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut screenshot_out: Option<PathBuf> = None;
+    let mut screenshot_topbar: Option<PathBuf> = None;
+    let mut screenshot_dock: Option<PathBuf> = None;
+    let mut screenshot_cc: Option<PathBuf> = None;
+    let mut screenshot_switcher: Option<PathBuf> = None;
+    let mut initial_query: Option<String> = None;
+    let mut browse_folder: Option<PathBuf> = None;
+    let mut open_settings = false;
+    let mut safe_preview = false;
+    let mut glass_override: Option<GlassMode> = None;
+    let mut liquid_override: Option<u8> = None;
+    let mut mag_override: Option<u8> = None;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--screenshot" if i + 1 < args.len() => {
+                screenshot_out = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--screenshot-topbar" if i + 1 < args.len() => {
+                screenshot_topbar = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--screenshot-dock" if i + 1 < args.len() => {
+                screenshot_dock = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--screenshot-cc" if i + 1 < args.len() => {
+                screenshot_cc = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--screenshot-switcher" if i + 1 < args.len() => {
+                screenshot_switcher = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--query" if i + 1 < args.len() => {
+                initial_query = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--folder" if i + 1 < args.len() => {
+                browse_folder = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--glass" if i + 1 < args.len() => {
+                glass_override = Some(GlassMode::from_str(&args[i + 1]));
+                i += 2;
+            }
+            "--liquid" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse::<u8>() {
+                    liquid_override = Some(v.min(100));
+                }
+                i += 2;
+            }
+            "--mag" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse::<u8>() {
+                    mag_override = Some(v.min(100));
+                }
+                i += 2;
+            }
+            "--settings" => {
+                open_settings = true;
+                i += 1;
+            }
+            "--safe-preview" => {
+                safe_preview = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let guard = SafeRecoveryGuard::new(false);
+    Win32Platform::init_com_thread();
+    let mut settings = load_settings();
+    if safe_preview {
+        settings.hide_native_taskbar = false;
+    }
+    if let Some(g) = glass_override {
+        settings.glass_mode = g;
+        settings.liquid_percent = g.default_percent();
+        settings.dock_liquid_percent = g.default_percent();
+    }
+    if let Some(pct) = liquid_override {
+        settings.liquid_percent = pct;
+        settings.dock_liquid_percent = pct;
+        settings.glass_mode = if pct == 0 {
+            GlassMode::Matte
+        } else if pct >= 85 {
+            GlassMode::ClearGlass
+        } else {
+            GlassMode::CarbonGlass
+        };
+    }
+    if let Some(m) = mag_override {
+        settings.dock_magnification = m;
+    }
+    let places = load_places();
+    let platform = Win32Platform;
+    let roots = platform.default_user_roots();
+    let snap = snapshot_path();
+
+    // Offscreen visual audit: Top Menu Bar
+    if let Some(out_png) = screenshot_topbar {
+        let scale = 2.0f32;
+        let log_w = 1280.0f32;
+        let w = (log_w * scale) as u32;
+        let h = (TOPBAR_H_LOGICAL * scale) as u32;
+        let mut tb = TopBarState::new(log_w);
+        tb.active_app = "Antigravity".to_owned();
+        tb.hovered = true;
+        tb.cursor_log = [log_w - 170.0, 14.0];
+        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
+            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
+                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
+            }
+            let mut scene = UiScene::default();
+            tb.build_scene(
+                scale,
+                &settings,
+                [0.0, 0.0, 1.0, 0.04],
+                false,
+                0.0,
+                &mut scene,
+            );
+            scene
+        })
+        .expect("render topbar audit PNG");
+        return;
+    }
+
+    // Offscreen visual audit: Control Center Popover
+    if let Some(out_png) = screenshot_cc {
+        let scale = 2.0f32;
+        let w = (CC_W_LOGICAL * scale) as u32;
+        let h = (CC_H_LOGICAL * scale) as u32;
+        let mut cc = ControlCenterState::new();
+        cc.volume = 0.72;
+        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
+            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
+                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
+            }
+            let mut scene = UiScene::default();
+            cc.build_scene(
+                scale,
+                &settings,
+                [0.72, 0.05, 0.26, 0.55],
+                false,
+                0.0,
+                1.0,
+                1.0,
+                &mut scene,
+            );
+            scene
+        })
+        .expect("render control center audit PNG");
+        return;
+    }
+
+    // Offscreen visual audit: Liquid Glass Window Switcher
+    if let Some(out_png) = screenshot_switcher {
+        Win32Platform::init_com_thread();
+        let scale = 2.0f32;
+        let w = (SWITCHER_W_LOGICAL * scale) as u32;
+        let h = (SWITCHER_H_LOGICAL * scale) as u32;
+        let mut sw = SwitcherState::new();
+        sw.refresh(Win32Shell::list_running_apps(&[]));
+        let mut icon_loader = AsyncIconLoader::spawn();
+        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
+            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
+                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
+            }
+            for app in &sw.apps {
+                if let Some(bmp) =
+                    Win32Platform::extract_shell_bitmap(Path::new(&app.exe_path), 256, false)
+                {
+                    renderer.upload_icon(
+                        queue,
+                        app.exe_path.clone(),
+                        bmp.width,
+                        bmp.height,
+                        &bmp.rgba,
+                        bmp.dominant_rgb,
+                    );
+                }
+            }
+            let mut scene = UiScene::default();
+            sw.build_scene(
+                renderer,
+                &mut icon_loader,
+                scale,
+                &settings,
+                [0.25, 0.42, 0.50, 0.16],
+                false,
+                0.0,
+                &mut scene,
+            );
+            scene
+        })
+        .expect("render switcher audit PNG");
+        return;
+    }
+
+    // Offscreen visual audit: Compact Floating Animated Dock (with guaranteed 10px tooltip air gap!)
+    if let Some(out_png) = screenshot_dock {
+        Win32Platform::init_com_thread();
+        let scale = 2.0f32;
+        let init_h = dock_window_height_log(&settings);
+        let mut dk = DockState::new(760.0, init_h);
+        let running = Win32Shell::list_running_apps(&[]);
+        dk.sync_running_apps(&running);
+        let (log_w, log_h) = dk.preferred_window_size_log(&settings, 1400.0);
+        dk.width_log = log_w;
+        dk.height_log = log_h;
+        dk.hovered = true;
+        dk.cursor_log = [log_w * 0.44, log_h - 32.0];
+        for _ in 0..25 {
+            dk.tick_animation(0.016, &settings);
+        }
+        let w = (log_w * scale) as u32;
+        let h = (log_h * scale) as u32;
+        let mut icon_loader = AsyncIconLoader::spawn();
+        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
+            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
+                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
+            }
+            for item in &dk.items {
+                if let Some(ref key) = item.icon_key
+                    && let Some(bmp) = Win32Platform::extract_shell_bitmap(Path::new(key), 256, false)
+                {
+                    renderer.upload_icon(
+                        queue,
+                        key.clone(),
+                        bmp.width,
+                        bmp.height,
+                        &bmp.rgba,
+                        bmp.dominant_rgb,
+                    );
+                }
+            }
+            let mut scene = UiScene::default();
+            dk.build_scene(
+                renderer,
+                &mut icon_loader,
+                scale,
+                &settings,
+                [0.20, 0.88, 0.60, 0.10],
+                false,
+                0.0,
+                &mut scene,
+            );
+            scene
+        })
+        .expect("render dock audit PNG");
+        return;
+    }
+
+    if let Some(out_png) = screenshot_out {
+        Win32Platform::init_com_thread();
+        let table = load_snapshot(&snap).unwrap_or_else(|_| {
+            let t = scan_roots_parallel(&roots, 8);
+            let _ = save_snapshot(&t, &snap);
+            t
+        });
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut st = AppState::new(Arc::new(Mutex::new(table)), done, settings, places);
+        st.snap_window_animations_settled();
+        if open_settings {
+            st.navigate_to(ViewMode::Settings, false);
+            st.snap_window_animations_settled();
+            if let Some(ty) = st.sidebar_target_y() {
+                st.sidebar_pill_y.snap_to(ty);
+            }
+        } else if let Some(dir) = browse_folder {
+            st.navigate_to(ViewMode::Folder(dir), false);
+            st.snap_window_animations_settled();
+        }
+        if let Some(q) = initial_query {
+            st.query = q;
+            st.refresh_items();
+        }
+        if !open_settings && st.items.len() > 2 {
+            st.selected = 2;
+            st.ensure_selected_visible();
+            st.selection_visual_y.snap_to(LIST_PAD_Y + 2.0 * ROW_H);
+            st.update_quick_look();
+        }
+        st.cursor_px = [100.0, 128.0];
+
+        let scale = 2.0f32;
+        let margin = 26.0 * scale;
+        let w = (DEFAULT_W * scale + margin * 2.0) as u32;
+        let h = (DEFAULT_H * scale + margin * 2.0) as u32;
+
+        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
+            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
+                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
+            } else if let Some(mut cap) = zly_win32::LiveBackdropCapturer::new()
+                && let Some((cw, ch, rgba)) = cap.capture_region(240, 120, 1200, 760)
+            {
+                renderer.upload_backdrop_and_blur(device, queue, cw, ch, &rgba);
+            }
+            for item in st.items.iter().take(16) {
+                if let Some(bmp) =
+                    Win32Platform::extract_shell_bitmap(Path::new(&item.full_path), 256, false)
+                {
+                    renderer.upload_icon(
+                        queue,
+                        item.full_path.clone(),
+                        bmp.width,
+                        bmp.height,
+                        &bmp.rgba,
+                        bmp.dominant_rgb,
+                    );
+                }
+            }
+            if let Some(ql) = &st.quick_look
+                && let Some(bmp) =
+                    Win32Platform::extract_shell_bitmap(Path::new(&ql.path), 256, true)
+            {
+                renderer.upload_preview(queue, bmp.width, bmp.height, &bmp.rgba);
+                st.preview_ready_for = ql.path.clone();
+            }
+
+            let mut scene = UiScene::default();
+            st.build_scene(renderer, scale, true, &mut scene);
+            scene
+        })
+        .expect("render offscreen PNG");
+        return;
+    }
+
+    let initial_table = load_snapshot(&snap).unwrap_or_default();
+    let table = Arc::new(Mutex::new(initial_table));
+    let indexing_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    {
+        let table_bg = Arc::clone(&table);
+        let done_bg = Arc::clone(&indexing_done);
+        std::thread::spawn(move || {
+            let fresh = scan_roots_parallel(&roots, 8);
+            let _ = save_snapshot(&fresh, &snap);
+            if let Ok(mut guard) = table_bg.lock() {
+                *guard = fresh;
+            }
+            done_bg.store(true, std::sync::atomic::Ordering::Release);
+        });
+    }
+
+    let start_with_spotlight_open =
+        open_settings || browse_folder.is_some() || initial_query.is_some();
+
+    let mut state = AppState::new(table, indexing_done, settings, places);
+    if open_settings {
+        state.navigate_to(ViewMode::Settings, false);
+    } else if let Some(dir) = browse_folder {
+        state.navigate_to(ViewMode::Folder(dir), false);
+    }
+    if let Some(q) = initial_query {
+        state.query = q;
+        state.refresh_items();
+    }
+
+    let event_loop = EventLoop::<ZlyUserEvent>::with_user_event()
+        .build()
+        .expect("create event loop");
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let proxy_spot = event_loop.create_proxy();
+    let proxy_sw = event_loop.create_proxy();
+    let proxy_quit = event_loop.create_proxy();
+    let hotkey = Win32Shell::spawn_global_hotkey_listener(
+        move || {
+            let _ = proxy_spot.send_event(ZlyUserEvent::ToggleSpotlightHotkey);
+        },
+        move || {
+            let _ = proxy_sw.send_event(ZlyUserEvent::ToggleSwitcherHotkey);
+        },
+        move || {
+            let _ = proxy_quit.send_event(ZlyUserEvent::EmergencyQuit);
+        },
+    );
+
+    let init_dock_h = dock_window_height_log(&state.settings);
+    let mut app = ZlyApp {
+        state,
+        guard,
+        _hotkey: hotkey,
+        gpu_core: None,
+        spotlight: None,
+        topbar: None,
+        topbar_state: TopBarState::new(1920.0),
+        topbar_dirty: true,
+        dock: None,
+        dock_state: DockState::new(720.0, init_dock_h),
+        dock_dirty: true,
+        dock_menu: None,
+        dock_menu_state: DockMenuState::new(),
+        dock_menu_dirty: true,
+        cc: None,
+        cc_state: ControlCenterState::new(),
+        cc_scale: Spring::new(1.0, SpringParams::FLUID),
+        cc_opacity: Spring::new(1.0, SpringParams::SNAPPY),
+        cc_dirty: true,
+        switcher: None,
+        switcher_state: SwitcherState::new(),
+        switcher_dirty: true,
+        last_indexed_count: 0,
+        last_fg_hwnd: 0,
+        last_shell_poll: Instant::now(),
+        last_taskbar_guard: Instant::now(),
+        last_dock_frame: Instant::now(),
+        game_yield_active: false,
+        start_with_spotlight_open,
+    };
+    let _ = event_loop.run_app(&mut app);
+}

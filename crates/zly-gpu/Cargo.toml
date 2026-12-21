@@ -1,0 +1,12 @@
+[package]
+name = "zly-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+glyphon.workspace = true
+png.workspace = true
+pollster.workspace = true
+wgpu.workspace = true

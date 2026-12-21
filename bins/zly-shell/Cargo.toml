@@ -1,0 +1,19 @@
+[package]
+name = "zly-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zly-core.workspace = true
+zly-pal.workspace = true
+zly-index.workspace = true
+zly-win32.workspace = true
+zly-gpu.workspace = true
+
+image.workspace = true
+mimalloc.workspace = true
+pollster.workspace = true
+raw-window-handle.workspace = true
+wgpu.workspace = true
+winit.workspace = true

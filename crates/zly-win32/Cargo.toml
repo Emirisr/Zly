@@ -1,0 +1,9 @@
+[package]
+name = "zly-win32"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zly-pal.workspace = true
+windows.workspace = true

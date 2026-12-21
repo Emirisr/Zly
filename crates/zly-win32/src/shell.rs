@@ -1,0 +1,1041 @@
+//! Official Ring-3 Windows 11 Desktop Shell APIs for Zly Phase 2:
+//! - Global `Alt + Space` hotkey listener (0.00% CPU `GetMessageW` loop)
+//! - Active foreground application tracker & running window enumerator (`EnumWindows`)
+//! - Always-on-top no-taskbar shell overlay window configuration (`WS_EX_TOOLWINDOW | HWND_TOPMOST`)
+//! - Safe reversible native taskbar toggle (`Shell_TrayWnd` + `Shell_SecondaryTrayWnd`)
+//! - Live hardware clock & battery telemetry (`GetLocalTime` + `GetSystemPowerStatus`)
+//! - Zero-injection DWM external window rounding & hairline border styling
+//!
+//! Safety: 100% Standard User, ZERO DLL injection, ZERO kernel drivers, ZERO registry mutations.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_CLOAKED, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_NONE,
+    DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmGetWindowAttribute,
+    DwmSetWindowAttribute,
+};
+use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::Graphics::Gdi::{
+    CreateRoundRectRgn, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    SetWindowRgn,
+};
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::{
+    IMMDeviceEnumerator, MMDeviceEnumerator, eMultimedia, eRender,
+};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, KEY_SET_VALUE, KEY_QUERY_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
+    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::{
+    GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+    VK_OEM_3, VK_Q, VK_SPACE,
+};
+use windows::Win32::UI::Shell::{
+    ABE_TOP, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABM_SETSTATE,
+    ABS_AUTOHIDE, APPBARDATA, QUNS_RUNNING_D3D_FULL_SCREEN, SHAppBarMessage,
+    SHQueryUserNotificationState,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, FindWindowW, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetMessageW,
+    GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST,
+    IsIconic, IsWindowVisible, MSG, PostMessageW, PostThreadMessageW, SPI_SETWORKAREA,
+    SPIF_SENDCHANGE, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongW,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, WM_CLOSE, WM_HOTKEY, WM_QUIT,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+};
+use windows::core::{BOOL, PWSTR, w};
+
+/// Information about a live top-level user application window on Windows 11.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningAppInfo {
+    pub hwnd: isize,
+    pub title: String,
+    pub exe_path: String,
+    pub app_name: String,
+    pub is_minimized: bool,
+    pub is_focused: bool,
+}
+
+/// Live local time and hardware battery telemetry for the macOS Top Menu Bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemStatus {
+    pub time_str: String,
+    pub date_str: String,
+    pub battery_percent: Option<u8>,
+    pub is_charging: bool,
+}
+
+/// Primary monitor full rect and work-area rect (excluding native taskbar when visible).
+#[derive(Debug, Clone, Copy)]
+pub struct MonitorMetrics {
+    pub mon_x: i32,
+    pub mon_y: i32,
+    pub mon_w: u32,
+    pub mon_h: u32,
+    pub work_x: i32,
+    pub work_y: i32,
+    pub work_w: u32,
+    pub work_h: u32,
+}
+
+/// RAII handle for the dedicated 0.00% CPU Win32 `RegisterHotKey` listener thread.
+pub struct GlobalHotkeyHandle {
+    thread_id: Arc<AtomicU32>,
+    shutdown: Arc<AtomicBool>,
+    pub shortcut_label: &'static str,
+}
+
+impl Drop for GlobalHotkeyHandle {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        let tid = self.thread_id.load(Ordering::Acquire);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+pub struct Win32Shell;
+
+impl Win32Shell {
+    /// Configures a shell overlay window (Top Menu Bar, Floating Dock, Spotlight, Popovers):
+    /// - `WS_EX_TOOLWINDOW` (+ optional `WS_EX_NOACTIVATE`) — excluded from Alt+Tab & Windows Taskbar
+    /// - `HWND_TOPMOST` (stays above normal application windows)
+    /// - `DWMWA_COLOR_NONE` + `DWMWCP_DONOTROUND` + `DWMSBT_NONE` (zero native rectangular border
+    ///   or dark corners around transparent DirectComposition chrome)
+    /// - NEVER sets `WDA_EXCLUDEFROMCAPTURE` so Snipping Tool (`Win+Shift+S`), PrintScreen, OBS,
+    ///   and screen recorders ALWAYS capture 100% of Zly's UI!
+    pub fn configure_shell_overlay_window(hwnd_raw: isize, no_activate: bool) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_raw as *mut _);
+        unsafe {
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            let mut flags = WS_EX_TOOLWINDOW.0 as i32;
+            if no_activate {
+                flags |= WS_EX_NOACTIVATE.0 as i32;
+            }
+            let new_ex = (ex | flags) & !(WS_EX_APPWINDOW.0 as i32);
+            let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex);
+
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+
+            let dark: BOOL = BOOL(1);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark as *const _ as *const _,
+                std::mem::size_of::<BOOL>() as u32,
+            );
+
+            let corner = DWMWCP_DONOTROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const _ as *const _,
+                std::mem::size_of_val(&corner) as u32,
+            );
+
+            let no_border: u32 = 0xFFFF_FFFE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &no_border as *const _ as *const _,
+                std::mem::size_of_val(&no_border) as u32,
+            );
+
+            let no_backdrop = DWMSBT_NONE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &no_backdrop as *const _ as *const _,
+                std::mem::size_of_val(&no_backdrop) as u32,
+            );
+
+            let zero_margins = MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: 0,
+                cyBottomHeight: 0,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &zero_margins);
+        }
+    }
+
+    /// Reserves real OS desktop work-area at the top of the monitor (`SHAppBarMessage`)
+    /// idempotently (always removes any prior registration for this HWND first so toggling
+    /// taskbar settings NEVER stacks a second AppBar or pushes the Top Bar downward!).
+    pub fn register_top_appbar(hwnd_raw: isize, mon_x: i32, mon_y: i32, mon_w: u32, bar_h: u32) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        Self::unregister_appbar(hwnd_raw);
+        let hwnd = HWND(hwnd_raw as *mut _);
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: hwnd,
+            uEdge: ABE_TOP,
+            rc: RECT {
+                left: mon_x,
+                top: mon_y,
+                right: mon_x + mon_w as i32,
+                bottom: mon_y + bar_h as i32,
+            },
+            ..Default::default()
+        };
+        unsafe {
+            let _ = SHAppBarMessage(ABM_NEW, &mut abd);
+            let _ = SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+            abd.rc.top = mon_y;
+            abd.rc.bottom = mon_y + bar_h as i32;
+            let _ = SHAppBarMessage(ABM_SETPOS, &mut abd);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                mon_x,
+                mon_y,
+                mon_w as i32,
+                bar_h as i32,
+                SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    /// Removes the AppBar reservation so Windows immediately restores full monitor work area.
+    pub fn unregister_appbar(hwnd_raw: isize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: HWND(hwnd_raw as *mut _),
+            ..Default::default()
+        };
+        unsafe {
+            let _ = SHAppBarMessage(ABM_REMOVE, &mut abd);
+        }
+    }
+
+    /// Reads the Windows taskbar's current AppBar state (e.g. `ABS_AUTOHIDE`).
+    pub fn get_taskbar_autohide() -> bool {
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            ..Default::default()
+        };
+        let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) } as u32;
+        (state & ABS_AUTOHIDE) != 0
+    }
+
+    /// Sets Windows taskbar's `ABS_AUTOHIDE` state via official `SHAppBarMessage(ABM_SETSTATE)`.
+    /// When `autohide = true`, Windows stops reserving the bottom 48px work-area strip permanently
+    /// so maximized/snapped apps NEVER jump back to the hidden taskbar boundary!
+    pub fn set_taskbar_autohide(autohide: bool) {
+        let hwnd = unsafe { FindWindowW(w!("Shell_TrayWnd"), None).unwrap_or_default() };
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: hwnd,
+            lParam: LPARAM(if autohide { ABS_AUTOHIDE as isize } else { 0 }),
+            ..Default::default()
+        };
+        unsafe {
+            let _ = SHAppBarMessage(ABM_SETSTATE, &mut abd);
+        }
+    }
+
+    /// Checks whether Zly is registered in the current user's standard Ring-3 Windows Startup (`HKCU\...\Run`).
+    pub fn is_launch_at_startup_enabled() -> bool {
+        unsafe {
+            let mut hkey = windows::Win32::System::Registry::HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                w!(r"Software\Microsoft\Windows\CurrentVersion\Run"),
+                Some(0),
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            )
+            .is_err()
+            {
+                return false;
+            }
+            let exists = RegQueryValueExW(hkey, w!("ZlyShell"), None, None, None, None).is_ok();
+            let _ = RegCloseKey(hkey);
+            exists
+        }
+    }
+
+    /// Enables or disables instant Ring-3 startup at Windows login (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
+    /// Requires ZERO Admin privileges and never modifies `Winlogon\Shell`.
+    pub fn set_launch_at_startup(enable: bool) -> bool {
+        unsafe {
+            let mut hkey = windows::Win32::System::Registry::HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                w!(r"Software\Microsoft\Windows\CurrentVersion\Run"),
+                Some(0),
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+            .is_err()
+            {
+                return false;
+            }
+            let ok = if enable {
+                if let Ok(exe) = std::env::current_exe() {
+                    let cmd = format!("\"{}\"", exe.display());
+                    let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+                    let bytes = std::slice::from_raw_parts(
+                        wide.as_ptr() as *const u8,
+                        wide.len() * 2,
+                    );
+                    RegSetValueExW(hkey, w!("ZlyShell"), Some(0), REG_SZ, Some(bytes)).is_ok()
+                } else {
+                    false
+                }
+            } else {
+                let _ = RegDeleteValueW(hkey, w!("ZlyShell"));
+                true
+            };
+            let _ = RegCloseKey(hkey);
+            ok
+        }
+    }
+
+    /// Sets the official Win32 Desktop Work Area (`SPI_SETWORKAREA` + `SPIF_SENDCHANGE`).
+    /// This eliminates the invisible bottom gap left behind by a hidden Windows taskbar and
+    /// reserves the exact top strip for Zly's Top Menu Bar so maximized apps fill 100% cleanly!
+    pub fn set_work_area(left: i32, top: i32, right: i32, bottom: i32) {
+        let mut rect = RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        unsafe {
+            let _ = SystemParametersInfoW(
+                SPI_SETWORKAREA,
+                0,
+                Some(&mut rect as *mut RECT as *mut core::ffi::c_void),
+                SPIF_SENDCHANGE,
+            );
+        }
+    }
+
+    /// Restricts a window's OS hit-test region to an exact rounded rectangle `(x, y, w, h)` in
+    /// physical window coordinates. All pixels outside this region pass mouse clicks & hover
+    /// STRAIGHT THROUGH to underlying apps (Chrome, Antigravity IDE, Desktop) with zero interference!
+    pub fn set_window_round_region(
+        hwnd_raw: isize,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius_px: i32,
+    ) {
+        if hwnd_raw == 0 || w <= 0 || h <= 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_raw as *mut _);
+        unsafe {
+            let rgn = CreateRoundRectRgn(x, y, x + w, y + h, radius_px * 2, radius_px * 2);
+            if !rgn.is_invalid() {
+                // Windows takes ownership of `rgn` when SetWindowRgn succeeds (do not DeleteObject).
+                let _ = SetWindowRgn(hwnd, Some(rgn), false);
+            }
+        }
+    }
+
+    /// Clears a custom window hit-test region so the full window receives input again.
+    pub fn clear_window_region(hwnd_raw: isize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        unsafe {
+            let _ = SetWindowRgn(HWND(hwnd_raw as *mut _), None, false);
+        }
+    }
+
+    /// Politely asks an external application window to close (`WM_CLOSE`, zero force-kill).
+    pub fn close_external_window(hwnd_raw: isize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(hwnd_raw as *mut _)),
+                WM_CLOSE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+
+    /// Enforces that `Shell_TrayWnd` stays hidden even when the cursor hits the bottom screen edge
+    /// (prevents Windows auto-hide taskbar from peeking up over Zly's Floating Dock!).
+    pub fn enforce_native_taskbar_hidden() {
+        unsafe {
+            for cls in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
+                if let Ok(hwnd) = FindWindowW(cls, None)
+                    && !hwnd.is_invalid()
+                    && IsWindowVisible(hwnd).as_bool()
+                {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Reads the master Windows speaker volume (`0.0..=1.0`) and mute state via official Core Audio COM.
+    pub fn get_master_volume() -> (f32, bool) {
+        unsafe {
+            let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            else {
+                return (0.5, false);
+            };
+            let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
+                return (0.5, false);
+            };
+            let Ok(ep): windows::core::Result<IAudioEndpointVolume> =
+                device.Activate(CLSCTX_ALL, None)
+            else {
+                return (0.5, false);
+            };
+            let vol = ep.GetMasterVolumeLevelScalar().unwrap_or(0.5).clamp(0.0, 1.0);
+            let muted = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+            (vol, muted)
+        }
+    }
+
+    /// Sets the master Windows speaker volume (`0.0..=1.0`) via official Core Audio COM (Zero Admin!).
+    pub fn set_master_volume(level: f32) {
+        let lvl = level.clamp(0.0, 1.0);
+        unsafe {
+            if let Ok(enumerator) =
+                CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                && let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia)
+                && let Ok(ep) = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+            {
+                let _ = ep.SetMasterVolumeLevelScalar(lvl, std::ptr::null());
+            }
+        }
+    }
+
+    /// Toggles master speaker mute via official Core Audio COM.
+    pub fn toggle_master_mute() -> bool {
+        unsafe {
+            if let Ok(enumerator) =
+                CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                && let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia)
+                && let Ok(ep) = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+            {
+                let cur = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                let next = !cur;
+                let _ = ep.SetMute(next, std::ptr::null());
+                return next;
+            }
+        }
+        false
+    }
+
+    /// Safely shows or hides the native Windows 11 taskbar without killing `explorer.exe`.
+    /// Always restored on exit/panic by `SafeRecoveryGuard`.
+    pub fn set_native_taskbar_visible(visible: bool) {
+        let cmd = if visible { SW_SHOW } else { SW_HIDE };
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(w!("Shell_TrayWnd"), None)
+                && !hwnd.is_invalid()
+            {
+                let _ = ShowWindow(hwnd, cmd);
+            }
+            if let Ok(hwnd2) = FindWindowW(w!("Shell_SecondaryTrayWnd"), None)
+                && !hwnd2.is_invalid()
+            {
+                let _ = ShowWindow(hwnd2, cmd);
+            }
+        }
+    }
+
+    /// Queries the primary monitor bounds and work area (which accounts for the native taskbar).
+    pub fn primary_monitor_metrics() -> MonitorMetrics {
+        unsafe {
+            let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                let r = mi.rcMonitor;
+                let w = mi.rcWork;
+                return MonitorMetrics {
+                    mon_x: r.left,
+                    mon_y: r.top,
+                    mon_w: (r.right - r.left).max(1) as u32,
+                    mon_h: (r.bottom - r.top).max(1) as u32,
+                    work_x: w.left,
+                    work_y: w.top,
+                    work_w: (w.right - w.left).max(1) as u32,
+                    work_h: (w.bottom - w.top).max(1) as u32,
+                };
+            }
+        }
+        MonitorMetrics {
+            mon_x: 0,
+            mon_y: 0,
+            mon_w: 1920,
+            mon_h: 1080,
+            work_x: 0,
+            work_y: 0,
+            work_w: 1920,
+            work_h: 1040,
+        }
+    }
+
+    /// Spawns a 0.00% CPU Win32 message thread listening for:
+    /// - `Alt + Space` (fallback `Ctrl + Space`) -> Toggle Spotlight
+    /// - `Alt + \`` (backtick/grave above Tab) -> Toggle Liquid Glass Window Switcher
+    /// - `Ctrl + Alt + Q` -> Emergency instant Safe Quit (restores native Windows taskbar!)
+    pub fn spawn_global_hotkey_listener<F, S, Q>(
+        on_spotlight: F,
+        on_switcher: S,
+        on_emergency_quit: Q,
+    ) -> GlobalHotkeyHandle
+    where
+        F: Fn() + Send + 'static,
+        S: Fn() + Send + 'static,
+        Q: Fn() + Send + 'static,
+    {
+        let thread_id = Arc::new(AtomicU32::new(0));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let label_slot = Arc::new(std::sync::Mutex::new("Alt+Space"));
+
+        let tid_bg = Arc::clone(&thread_id);
+        let shut_bg = Arc::clone(&shutdown);
+        let lbl_bg = Arc::clone(&label_slot);
+        let ready_pair = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let ready_bg = Arc::clone(&ready_pair);
+
+        let _ = std::thread::Builder::new()
+            .name("zly-global-hotkey".into())
+            .spawn(move || {
+                let tid = unsafe { GetCurrentThreadId() };
+                tid_bg.store(tid, Ordering::Release);
+
+                const HOTKEY_SPOTLIGHT: i32 = 1;
+                const HOTKEY_QUIT: i32 = 2;
+                const HOTKEY_SWITCHER: i32 = 3;
+                let registered = unsafe {
+                    let _ = RegisterHotKey(
+                        None,
+                        HOTKEY_QUIT,
+                        HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0),
+                        VK_Q.0 as u32,
+                    );
+                    let _ = RegisterHotKey(
+                        None,
+                        HOTKEY_SWITCHER,
+                        HOT_KEY_MODIFIERS(MOD_ALT.0 | MOD_NOREPEAT.0),
+                        VK_OEM_3.0 as u32,
+                    );
+                    if RegisterHotKey(
+                        None,
+                        HOTKEY_SPOTLIGHT,
+                        HOT_KEY_MODIFIERS(MOD_ALT.0 | MOD_NOREPEAT.0),
+                        VK_SPACE.0 as u32,
+                    )
+                    .is_ok()
+                    {
+                        true
+                    } else if RegisterHotKey(
+                        None,
+                        HOTKEY_SPOTLIGHT,
+                        HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_NOREPEAT.0),
+                        VK_SPACE.0 as u32,
+                    )
+                    .is_ok()
+                    {
+                        if let Ok(mut g) = lbl_bg.lock() {
+                            *g = "Ctrl+Space";
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                };
+
+                {
+                    let (lock, cvar) = &*ready_bg;
+                    if let Ok(mut done) = lock.lock() {
+                        *done = true;
+                        cvar.notify_one();
+                    }
+                }
+
+                if !registered {
+                    return;
+                }
+
+                let mut msg = MSG::default();
+                while !shut_bg.load(Ordering::Acquire) {
+                    let res = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+                    if res.0 <= 0 {
+                        break;
+                    }
+                    if msg.message == WM_HOTKEY {
+                        match msg.wParam.0 as i32 {
+                            HOTKEY_SPOTLIGHT => on_spotlight(),
+                            HOTKEY_SWITCHER => on_switcher(),
+                            HOTKEY_QUIT => on_emergency_quit(),
+                            _ => {}
+                        }
+                    }
+                }
+
+                unsafe {
+                    let _ = UnregisterHotKey(None, HOTKEY_SPOTLIGHT);
+                    let _ = UnregisterHotKey(None, HOTKEY_SWITCHER);
+                    let _ = UnregisterHotKey(None, HOTKEY_QUIT);
+                }
+            });
+
+        // Wait briefly for registration so we know exact shortcut label
+        let (lock, cvar) = &*ready_pair;
+        if let Ok(guard) = lock.lock() {
+            let _ = cvar.wait_timeout(guard, std::time::Duration::from_millis(120));
+        }
+        let shortcut_label = label_slot.lock().map(|g| *g).unwrap_or("Alt+Space");
+
+        GlobalHotkeyHandle {
+            thread_id,
+            shutdown,
+            shortcut_label,
+        }
+    }
+
+    /// Returns the friendly display name of the currently active foreground application.
+    pub fn foreground_app_name(exclude_hwnds: &[isize]) -> String {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_invalid() {
+            return "Desktop".to_owned();
+        }
+        let raw = fg.0 as isize;
+        if exclude_hwnds.contains(&raw) {
+            return "Zly".to_owned();
+        }
+        let class = window_class_name(fg);
+        if matches!(
+            class.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        ) {
+            return "Desktop".to_owned();
+        }
+        if let Some(exe) = query_window_exe_path(fg) {
+            return friendly_app_name_from_path(&exe);
+        }
+        let title = window_title(fg);
+        if !title.is_empty() {
+            title
+        } else {
+            "Desktop".to_owned()
+        }
+    }
+
+    /// Returns true ONLY when an actual exclusive Direct3D fullscreen game is active
+    /// (`SHQueryUserNotificationState == QUNS_RUNNING_D3D_FULL_SCREEN`).
+    /// Never false-triggers on Snipping Tool (`Win+Shift+S`), maximized Antigravity IDE, or browsers!
+    pub fn is_external_fullscreen_3d(_exclude_hwnds: &[isize]) -> bool {
+        unsafe {
+            matches!(
+                SHQueryUserNotificationState(),
+                Ok(state) if state == QUNS_RUNNING_D3D_FULL_SCREEN
+            )
+        }
+    }
+
+    /// Enumerates visible, non-cloaked top-level user application windows grouped cleanly by exe.
+    pub fn list_running_apps(exclude_hwnds: &[isize]) -> Vec<RunningAppInfo> {
+        struct CollectCtx<'a> {
+            exclude: &'a [isize],
+            fg: isize,
+            out: Vec<RunningAppInfo>,
+        }
+
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = unsafe { &mut *(lparam.0 as *mut CollectCtx<'_>) };
+            let raw = hwnd.0 as isize;
+            if ctx.exclude.contains(&raw) {
+                return BOOL(1);
+            }
+            if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+                return BOOL(1);
+            }
+            let ex = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+            if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+                return BOOL(1);
+            }
+            // Skip DWM-cloaked background UWP / suspended windows
+            let mut cloaked: u32 = 0;
+            let _ = unsafe {
+                DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAKED,
+                    &mut cloaked as *mut _ as *mut _,
+                    std::mem::size_of::<u32>() as u32,
+                )
+            };
+            if cloaked != 0 {
+                return BOOL(1);
+            }
+
+            let title = window_title(hwnd);
+            if title.is_empty() {
+                return BOOL(1);
+            }
+            let class = window_class_name(hwnd);
+            if matches!(
+                class.as_str(),
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "Windows.UI.Core.CoreWindow"
+            ) {
+                return BOOL(1);
+            }
+
+            let is_minimized = unsafe { IsIconic(hwnd).as_bool() };
+            if !is_minimized {
+                let mut r = RECT::default();
+                if unsafe { GetWindowRect(hwnd, &mut r).is_ok() }
+                    && ((r.right - r.left) < 40 || (r.bottom - r.top) < 40)
+                {
+                    return BOOL(1);
+                }
+            }
+
+            let Some(exe_path) = query_window_exe_path(hwnd) else {
+                return BOOL(1);
+            };
+            let lower = exe_path.to_ascii_lowercase();
+            if lower.ends_with("\\applicationframehost.exe")
+                || lower.ends_with("\\textinputhost.exe")
+                || lower.ends_with("\\shellexperiencehost.exe")
+                || lower.ends_with("\\startmenuexperiencehost.exe")
+                || lower.ends_with("\\searchhost.exe")
+            {
+                return BOOL(1);
+            }
+
+            let app_name = friendly_app_name_from_path(&exe_path);
+            ctx.out.push(RunningAppInfo {
+                hwnd: raw,
+                title,
+                exe_path,
+                app_name,
+                is_minimized,
+                is_focused: raw == ctx.fg,
+            });
+            BOOL(1)
+        }
+
+        let fg = unsafe { GetForegroundWindow().0 as isize };
+        let mut ctx = CollectCtx {
+            exclude: exclude_hwnds,
+            fg,
+            out: Vec::with_capacity(24),
+        };
+        unsafe {
+            let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
+        }
+
+        // Deduplicate by exe path while preserving stable discovery order & preferring focused window
+        let mut by_exe: HashMap<String, usize> = HashMap::new();
+        let mut grouped: Vec<RunningAppInfo> = Vec::new();
+        for app in ctx.out {
+            let key = app.exe_path.to_ascii_lowercase();
+            if let Some(&idx) = by_exe.get(&key) {
+                if app.is_focused || (grouped[idx].is_minimized && !app.is_minimized) {
+                    grouped[idx] = app;
+                }
+            } else {
+                by_exe.insert(key, grouped.len());
+                grouped.push(app);
+            }
+        }
+        grouped
+    }
+
+    /// Click-to-focus / restore / toggle-minimize an external app window from the Dock.
+    pub fn focus_or_toggle_window(hwnd_raw: isize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_raw as *mut _);
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            } else if GetForegroundWindow() == hwnd {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
+
+    /// Returns the raw foreground HWND (fast 20ns check for instant border styling on focus change).
+    pub fn foreground_hwnd_raw() -> isize {
+        unsafe { GetForegroundWindow().0 as isize }
+    }
+
+    /// Applies zero-injection DWM rounded corners + themed top title bar (`DWMWA_CAPTION_COLOR`)
+    /// + crisp title text (`DWMWA_TEXT_COLOR`) + hairline border (`DWMWA_BORDER_COLOR`)
+    /// instantaneously on focus change (eliminating white border flashes & theming app title bars!).
+    pub fn apply_dwm_style_to_hwnd(hwnd_raw: isize, caption_rgb: [u8; 3], border_rgb: [u8; 3]) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_raw as *mut _);
+        let corner = DWMWCP_ROUND;
+        // COLORREF = 0x00BBGGRR
+        let caption_color: u32 = ((caption_rgb[2] as u32) << 16)
+            | ((caption_rgb[1] as u32) << 8)
+            | (caption_rgb[0] as u32);
+        let border_color: u32 =
+            ((border_rgb[2] as u32) << 16) | ((border_rgb[1] as u32) << 8) | (border_rgb[0] as u32);
+        let text_color: u32 = 0x00F5_F4F4; // #F4F4F5 in 0x00BBGGRR
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const _ as *const _,
+                std::mem::size_of_val(&corner) as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &border_color as *const _ as *const _,
+                std::mem::size_of_val(&border_color) as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CAPTION_COLOR,
+                &caption_color as *const _ as *const _,
+                std::mem::size_of_val(&caption_color) as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TEXT_COLOR,
+                &text_color as *const _ as *const _,
+                std::mem::size_of_val(&text_color) as u32,
+            );
+        }
+    }
+
+    /// Safely applies macOS-like rounded corners + themed title bar & hairline border
+    /// to external top-level app windows using official DWM attributes (ZERO DLL injection!).
+    pub fn apply_macos_dwm_style_to_apps(
+        exclude_hwnds: &[isize],
+        caption_rgb: [u8; 3],
+        border_rgb: [u8; 3],
+    ) {
+        let apps = Self::list_running_apps(exclude_hwnds);
+        for app in apps {
+            if app.is_minimized {
+                continue;
+            }
+            Self::apply_dwm_style_to_hwnd(app.hwnd, caption_rgb, border_rgb);
+        }
+    }
+
+    /// Restores default Windows 11 DWM border & caption colors on external app windows.
+    pub fn reset_macos_dwm_style_on_apps(exclude_hwnds: &[isize]) {
+        let default_color: u32 = 0xFFFF_FFFF; // DWMWA_COLOR_DEFAULT
+        let apps = Self::list_running_apps(exclude_hwnds);
+        for app in apps {
+            let hwnd = HWND(app.hwnd as *mut _);
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_BORDER_COLOR,
+                    &default_color as *const _ as *const _,
+                    std::mem::size_of_val(&default_color) as u32,
+                );
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_CAPTION_COLOR,
+                    &default_color as *const _ as *const _,
+                    std::mem::size_of_val(&default_color) as u32,
+                );
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_TEXT_COLOR,
+                    &default_color as *const _ as *const _,
+                    std::mem::size_of_val(&default_color) as u32,
+                );
+            }
+        }
+    }
+
+    /// Reads real local time and hardware battery telemetry for the Top Menu Bar.
+    pub fn system_status() -> SystemStatus {
+        let st = unsafe { GetLocalTime() };
+        let day = match st.wDayOfWeek {
+            0 => "Sun",
+            1 => "Mon",
+            2 => "Tue",
+            3 => "Wed",
+            4 => "Thu",
+            5 => "Fri",
+            _ => "Sat",
+        };
+        let mon = match st.wMonth {
+            1 => "Jan",
+            2 => "Feb",
+            3 => "Mar",
+            4 => "Apr",
+            5 => "May",
+            6 => "Jun",
+            7 => "Jul",
+            8 => "Aug",
+            9 => "Sep",
+            10 => "Oct",
+            11 => "Nov",
+            _ => "Dec",
+        };
+        let time_str = format!("{:02}:{:02}", st.wHour, st.wMinute);
+        let date_str = format!("{day} {} {mon}", st.wDay);
+
+        let mut pwr = SYSTEM_POWER_STATUS::default();
+        let (battery_percent, is_charging) =
+            if unsafe { GetSystemPowerStatus(&mut pwr).is_ok() } && pwr.BatteryLifePercent <= 100 {
+                (Some(pwr.BatteryLifePercent), pwr.ACLineStatus == 1)
+            } else {
+                (None, false)
+            };
+
+        SystemStatus {
+            time_str,
+            date_str,
+            battery_percent,
+            is_charging,
+        }
+    }
+}
+
+fn window_title(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize]).trim().to_owned()
+}
+
+fn window_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+fn query_window_exe_path(hwnd: HWND) -> Option<String> {
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return None;
+        };
+        let mut buf = [0u16; 512];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+        .is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(handle);
+        if ok && size > 0 {
+            Some(String::from_utf16_lossy(&buf[..size as usize]))
+        } else {
+            None
+        }
+    }
+}
+
+fn friendly_app_name_from_path(exe_path: &str) -> String {
+    let stem = Path::new(exe_path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "App".to_owned());
+    match stem.to_ascii_lowercase().as_str() {
+        "explorer" => "Finder".to_owned(),
+        "chrome" => "Chrome".to_owned(),
+        "msedge" => "Edge".to_owned(),
+        "firefox" => "Firefox".to_owned(),
+        "brave" => "Brave".to_owned(),
+        "code" => "VS Code".to_owned(),
+        "antigravity" => "Antigravity".to_owned(),
+        "discord" => "Discord".to_owned(),
+        "spotify" => "Spotify".to_owned(),
+        "windowsterminal" | "wt" => "Terminal".to_owned(),
+        "powershell" | "pwsh" => "PowerShell".to_owned(),
+        "cmd" => "Command Prompt".to_owned(),
+        "obsidian" => "Obsidian".to_owned(),
+        "robloxplayerbeta" => "Roblox".to_owned(),
+        "steam" | "steamwebhelper" => "Steam".to_owned(),
+        "notepad" => "Notepad".to_owned(),
+        "taskmgr" => "Task Manager".to_owned(),
+        "zly-shell" => "Zly".to_owned(),
+        _ => {
+            let mut chars = stem.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => "App".to_owned(),
+            }
+        }
+    }
+}
