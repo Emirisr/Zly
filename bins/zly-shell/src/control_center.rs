@@ -328,8 +328,8 @@ impl ControlCenterState {
         let tile_h = 34.0f32;
         let tiles = [
             (
-                if settings.dock_full_width { "Full-Width Dock" } else { "Floating Dock" },
-                settings.dock_full_width,
+                settings.dock_style.label(),
+                settings.dock_style.is_full_width(),
                 ControlCenterAction::ToggleFullWidthDock,
             ),
             (

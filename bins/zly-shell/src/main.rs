@@ -90,8 +90,8 @@ use crate::settings_window::{
     SettingsWinAction, SettingsWindowState,
 };
 use crate::storage::{
-    GlassMode, PlaceKind, SavedPlace, SurfaceTheme, UserSettings, default_places, load_places,
-    load_settings, save_places, save_settings,
+    DockStyle, GlassMode, PlaceKind, SavedPlace, SurfaceTheme, UserSettings, default_places,
+    load_places, load_settings, save_places, save_settings,
 };
 use crate::switcher::{
     SWITCHER_H_LOGICAL, SWITCHER_W_LOGICAL, SwitcherAction, SwitcherState,
@@ -3253,7 +3253,7 @@ struct ZlyApp {
     last_indexed_count: usize,
     last_fg_hwnd: isize,
     last_external_fg_hwnd: isize,
-    dock_hit_region: Option<Option<[i32; 4]>>,
+    dock_hit_region: Option<Option<([i32; 4], i32)>>,
     external_drag_lock: bool,
     last_shell_poll: Instant,
     last_taskbar_guard: Instant,
@@ -3491,6 +3491,12 @@ impl ZlyApp {
             SettingsSliderKind::DockIconSize => {
                 self.state.settings.dock_icon_size = (28.0 + f * 36.0).round() as u8;
                 self.sync_dock_window_bounds();
+                self.dock_hit_region = None;
+            }
+            SettingsSliderKind::DockBottomGap => {
+                self.state.settings.dock_bottom_gap = (f * 16.0).round() as u8;
+                self.sync_dock_window_bounds();
+                self.sync_desktop_work_area();
                 self.dock_hit_region = None;
             }
             SettingsSliderKind::DockMagStrength => {
@@ -4153,18 +4159,12 @@ impl ZlyApp {
             return;
         };
         let sf = dk.window.scale_factor() as f32;
-        let want_reserve: u32 = if self.state.settings.hide_native_taskbar
-            && self.state.settings.reserve_dock_work_area
+        let should_reserve_bottom = self.state.settings.hide_native_taskbar
             && self.state.settings.show_dock
-        {
-            // Razor-tight work-area reservation (ZERO ugly bottom gap!):
-            // - Full-Width Bar: exact bar height (`+0px`!) so maximized windows sit 100% flush!
-            // - Floating Pill: bar height + tight 6px bottom margin + 2px breathing room!
-            let extra_log = if self.state.settings.dock_full_width {
-                0.0
-            } else {
-                8.0
-            };
+            && (self.state.settings.dock_style.is_full_width()
+                || self.state.settings.reserve_dock_work_area);
+        let want_reserve: u32 = if should_reserve_bottom {
+            let extra_log = crate::dock::dock_bottom_margin_log(&self.state.settings);
             ((self.state.settings.dock_capsule_height as f32 + extra_log) * sf)
                 .round()
                 .max(36.0) as u32
@@ -4868,10 +4868,10 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             &mut dock_bundle.scene,
         );
         dock_bundle.render_and_present(&mut core);
-        // Immediately lock the Dock's kernel `SetWindowRgn` strictly to the visible Dock pill so
-        // 100% of empty transparent space above/beside the Dock is click-through from Frame 1!
+        // Immediately lock the Dock's kernel `SetWindowRgn` strictly to the EXACT rounded visible
+        // Dock pill (`CreateRoundRectRgn`) so ZERO rectangle or shadow box ever appears!
         let init_rgn = self.dock_state.idle_hit_region_phys(sf);
-        Win32Shell::set_window_hit_region(dock_hwnd, Some(init_rgn));
+        Win32Shell::set_window_round_hit_region(dock_hwnd, Some(init_rgn));
         self.dock_hit_region = Some(Some(init_rgn));
 
         if self.state.settings.block_windows_snap_bar {
@@ -4909,13 +4909,11 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         let mut init_bottom_reserve = 0u32;
         if self.state.settings.show_dock {
             dock_bundle.set_shown(true);
-            if self.state.settings.hide_native_taskbar && self.state.settings.reserve_dock_work_area
+            if self.state.settings.hide_native_taskbar
+                && (self.state.settings.dock_style.is_full_width()
+                    || self.state.settings.reserve_dock_work_area)
             {
-                let extra_log = if self.state.settings.dock_full_width {
-                    0.0
-                } else {
-                    8.0
-                };
+                let extra_log = crate::dock::dock_bottom_margin_log(&self.state.settings);
                 let reserve_h = ((self.state.settings.dock_capsule_height as f32 + extra_log) * sf)
                     .round()
                     .max(36.0) as u32;
@@ -5055,15 +5053,15 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 || self.dock_state.bounce_timers.iter().any(|&v| v > 0.001)
                 || self.dock_state.press_pops.iter().any(|&v| v > 0.001)
                 || self.dock_state.preview_timer > 0.001;
-            let desired_rgn: Option<[i32; 4]> = if !self.external_drag_lock
+            let desired_rgn: Option<([i32; 4], i32)> = if !self.external_drag_lock
                 && (self.dock_state.hovered || scales_active)
             {
-                None // Full compact Dock window while hovered/animating so magnified icons + tooltip never clip!
+                None
             } else {
                 Some(self.dock_state.idle_hit_region_phys(sf))
             };
             if self.dock_hit_region != Some(desired_rgn) {
-                Win32Shell::set_window_hit_region(dk.hwnd_raw, desired_rgn);
+                Win32Shell::set_window_round_hit_region(dk.hwnd_raw, desired_rgn);
                 self.dock_hit_region = Some(desired_rgn);
             }
         }
@@ -5697,8 +5695,8 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                     self.apply_settings_slider(kind, frac);
                                 }
                             }
-                            SettingsWinAction::SetDockFullWidth(full) => {
-                                self.state.settings.dock_full_width = full;
+                            SettingsWinAction::SetDockStyle(style) => {
+                                self.state.settings.dock_style = style;
                                 save_settings(&self.state.settings);
                                 self.sync_dock_window_bounds();
                                 self.sync_desktop_work_area();
@@ -6771,8 +6769,8 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                 self.apply_unified_theme(theme);
                             }
                             ControlCenterAction::ToggleFullWidthDock => {
-                                self.state.settings.dock_full_width =
-                                    !self.state.settings.dock_full_width;
+                                self.state.settings.dock_style =
+                                    self.state.settings.dock_style.cycle_next();
                                 save_settings(&self.state.settings);
                                 self.sync_dock_window_bounds();
                                 self.sync_desktop_work_area();
@@ -8285,7 +8283,7 @@ fn main() {
     let mut screenshot_audio: Option<PathBuf> = None;
     let mut screenshot_health: Option<PathBuf> = None;
     let mut screenshot_power: Option<PathBuf> = None;
-    let mut full_width_dock_override = false;
+    let mut dock_style_override: Option<DockStyle> = None;
     let mut settings_section_override: Option<SettingsSection> = None;
     let mut initial_query: Option<String> = None;
     let mut browse_folder: Option<PathBuf> = None;
@@ -8357,8 +8355,16 @@ fn main() {
                 i += 2;
             }
             "--full-width-dock" => {
-                full_width_dock_override = true;
+                dock_style_override = Some(DockStyle::FullWidthFlat);
                 i += 1;
+            }
+            "--dock-style" if i + 1 < args.len() => {
+                dock_style_override = match args[i + 1].as_str() {
+                    "glass" | "1" => Some(DockStyle::FullWidthGlass),
+                    "flat" | "2" => Some(DockStyle::FullWidthFlat),
+                    _ => Some(DockStyle::FloatingPill),
+                };
+                i += 2;
             }
             "--section" if i + 1 < args.len() => {
                 settings_section_override = match args[i + 1].as_str() {
@@ -8453,8 +8459,8 @@ fn main() {
         settings.surface_theme = th;
         settings.dock_theme = th;
     }
-    if full_width_dock_override {
-        settings.dock_full_width = true;
+    if let Some(ds) = dock_style_override {
+        settings.dock_style = ds;
     }
     let places = load_places();
     let platform = Win32Platform;

@@ -14,12 +14,21 @@ use zly_gpu::{FULL_CLIP, GlassRenderer, UiQuad, UiScene, UiSprite, UiTextRun, sr
 use zly_win32::RunningAppInfo;
 
 use crate::icons::AsyncIconLoader;
-use crate::storage::UserSettings;
+use crate::storage::{DockStyle, UserSettings};
 
 const ICON_GAP: f32 = 8.0;
-const PILL_BOTTOM_MARGIN_FLOATING: f32 = 6.0; // Razor-tight macOS floating air gap (zero wasted space!)
 const TOOLTIP_H: f32 = 24.0;
 const TOOLTIP_GAP: f32 = 10.0;
+
+#[inline]
+pub fn dock_bottom_margin_log(settings: &UserSettings) -> f32 {
+    match settings.dock_style {
+        DockStyle::FullWidthFlat => 0.0,
+        DockStyle::FloatingPill | DockStyle::FullWidthGlass => {
+            (settings.dock_bottom_gap as f32).clamp(0.0, 16.0)
+        }
+    }
+}
 
 pub const DOCK_MENU_W_LOGICAL: f32 = 224.0;
 pub const DOCK_MENU_H_LOGICAL: f32 = 178.0;
@@ -45,14 +54,10 @@ pub fn dock_max_boost(settings: &UserSettings) -> f32 {
 pub fn dock_window_height_log(settings: &UserSettings) -> f32 {
     let base = (settings.dock_icon_size as f32).clamp(28.0, 64.0);
     let cap_h = (settings.dock_capsule_height as f32).clamp(42.0, 84.0);
-    let bottom_margin = if settings.dock_full_width {
-        0.0
-    } else {
-        PILL_BOTTOM_MARGIN_FLOATING
-    };
+    let bottom_margin = dock_bottom_margin_log(settings);
     let max_possible_boost = (base * 0.96).clamp(24.0, 56.0);
     let max_possible_lift = 20.0f32;
-    let base_bottom_from_bot = bottom_margin + ((cap_h - base) * 0.5).max(6.0);
+    let base_bottom_from_bot = bottom_margin + ((cap_h - base) * 0.5).max(5.0);
     let max_icon_top_from_bottom =
         (base_bottom_from_bot + base + max_possible_boost + max_possible_lift)
             .max(bottom_margin + cap_h + 10.0);
@@ -297,6 +302,8 @@ pub struct DockState {
     pub preview_timer: f32,
     /// Exact visible Dock capsule rect `[x, y, w, h]` in logical window coordinates (for tight hit-testing).
     pub pill_rect_log: [f32; 4],
+    /// Exact visible Dock capsule corner radius in logical px (for exact `CreateRoundRectRgn`!).
+    pub pill_radius_log: f32,
     pub items: Vec<DockItem>,
     pub scales: Vec<f32>,
     /// Smooth macOS launch bounce phase (`0.0` = idle, `> 0.0` = decaying sinusoidal bounce).
@@ -320,7 +327,8 @@ impl DockState {
             was_hovered: false,
             hovered: false,
             preview_timer: 0.0,
-            pill_rect_log: [0.0, 0.0, width_log, 68.0],
+            pill_rect_log: [0.0, 0.0, width_log, 54.0],
+            pill_radius_log: 18.0,
             items: Vec::with_capacity(24),
             scales: Vec::with_capacity(24),
             bounce_timers: Vec::with_capacity(24),
@@ -333,22 +341,22 @@ impl DockState {
         st
     }
 
-    /// Returns the tight physical-pixel hit/clip region `[left, top, right, bottom]` strictly
-    /// wrapping the visible Dock capsule & resting icons so EVERY transparent pixel outside the
-    /// visible pill is 100% excluded from Windows `win32k` mouse hit-testing and drag-and-drop!
-    pub fn idle_hit_region_phys(&self, scale: f32) -> [i32; 4] {
+    /// Returns the EXACT rounded physical-pixel hit/clip region `([left, top, right, bottom], radius)`
+    /// tightly hugging the visible Dock capsule so ZERO rectangular box or dark shadow edge EVER appears!
+    pub fn idle_hit_region_phys(&self, scale: f32) -> ([i32; 4], i32) {
         let [px, py, pw, ph] = self.pill_rect_log;
-        let mut top = py - 4.0;
+        let mut top = py;
         for r in &self.hit_rects {
-            if r.y - 2.0 < top {
-                top = r.y - 2.0;
+            if r.y < top {
+                top = r.y;
             }
         }
-        let l = ((px - 8.0) * scale).floor().max(0.0) as i32;
+        let l = (px * scale).floor().max(0.0) as i32;
         let t = (top * scale).floor().max(0.0) as i32;
-        let r = ((px + pw + 8.0) * scale).ceil() as i32;
-        let b = ((py + ph + 14.0) * scale).ceil() as i32;
-        [l, t, r.max(l + 1), b.max(t + 1)]
+        let r = ((px + pw) * scale).ceil() as i32;
+        let b = ((py + ph) * scale).ceil() as i32;
+        let rad = (self.pill_radius_log * scale).round().max(0.0) as i32;
+        ([l, t, r.max(l + 1), b.max(t + 1)], rad)
     }
 
     pub fn trigger_launch_bounce(&mut self, idx: usize) {
@@ -396,7 +404,7 @@ impl DockState {
         max_mon_w_log: f32,
     ) -> (f32, f32) {
         let h = dock_window_height_log(settings);
-        if settings.dock_full_width {
+        if settings.dock_style.is_full_width() {
             return (max_mon_w_log.ceil().max(360.0), h);
         }
         let base = (settings.dock_icon_size as f32).clamp(28.0, 64.0);
@@ -574,11 +582,7 @@ impl DockState {
         let base = (settings.dock_icon_size as f32).clamp(28.0, 64.0);
         let max_boost = dock_max_boost(settings);
         let pill_h = (settings.dock_capsule_height as f32).clamp(42.0, 84.0);
-        let bottom_margin = if settings.dock_full_width {
-            0.0
-        } else {
-            PILL_BOTTOM_MARGIN_FLOATING
-        };
+        let bottom_margin = dock_bottom_margin_log(settings);
         let pill_y = self.height_log - pill_h - bottom_margin;
         let sep_count = self.items.iter().filter(|i| i.is_separator_before).count();
         let rest_total_w =
@@ -711,11 +715,7 @@ impl DockState {
         let mag_factor = (settings.dock_magnification as f32 / 100.0).clamp(0.0, 1.0);
         let max_boost = dock_max_boost(settings);
         let pill_h = (settings.dock_capsule_height as f32).clamp(42.0, 84.0);
-        let bottom_margin = if settings.dock_full_width {
-            0.0
-        } else {
-            PILL_BOTTOM_MARGIN_FLOATING
-        };
+        let bottom_margin = dock_bottom_margin_log(settings);
         let pill_y = self.height_log - pill_h - bottom_margin;
 
         let mut total_icons_w = 0.0f32;
@@ -729,63 +729,89 @@ impl DockState {
                 total_icons_w += ICON_GAP;
             }
         }
-        let (pill_x, pill_w) = if settings.dock_full_width {
-            (0.0, self.width_log)
-        } else {
-            let pill_pad_x = (pill_h * 0.24).clamp(12.0, 24.0);
-            let max_pill_w = (self.width_log - 24.0).max(220.0);
-            let pw = (total_icons_w + pill_pad_x * 2.0).min(max_pill_w);
-            ((self.width_log - pw) * 0.5, pw)
+        let (pill_x, pill_w) = match settings.dock_style {
+            DockStyle::FullWidthFlat => (0.0, self.width_log),
+            DockStyle::FullWidthGlass => {
+                // Full-Width Liquid Glass Retina: exact same curved 3D glass refraction stretched
+                // edge-to-edge across the entire monitor width!
+                let side_inset = 3.0f32;
+                (side_inset, (self.width_log - side_inset * 2.0).max(220.0))
+            }
+            DockStyle::FloatingPill => {
+                let pill_pad_x = (pill_h * 0.24).clamp(12.0, 24.0);
+                let max_pill_w = (self.width_log - 12.0).max(220.0);
+                let pw = (total_icons_w + pill_pad_x * 2.0).min(max_pill_w);
+                ((self.width_log - pw) * 0.5, pw)
+            }
         };
         self.pill_rect_log = [pill_x, pill_y, pill_w, pill_h];
 
-        // 1. Either Edge-to-Edge Full-Width Taskbar OR Sculpted 3D Floating macOS Pill
-        if settings.dock_full_width {
-            scene.quads.push(UiQuad::squircle(
-                0.0,
-                pill_y * s,
-                self.width_log * s,
-                pill_h * s,
-                0.0,
-                srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
-                [0.0; 4],
-                0.0,
-                if dock_mix > 0.005 { 1.0 } else { 0.0 },
-            ));
-            // Crisp 1px top hairline matching Top Menu Bar
-            scene.quads.push(UiQuad::squircle(
-                0.0,
-                pill_y * s,
-                self.width_log * s,
-                1.0 * s,
-                0.0,
-                if dock_mix > 0.12 {
-                    srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], 0.55)
-                } else {
-                    srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
-                },
-                [0.0; 4],
-                0.0,
-                0.0,
-            ));
-        } else {
-            let pill_radius = (pill_h * 0.34).clamp(14.0, 28.0);
-            scene.quads.push(UiQuad::glass_capsule(
-                pill_x * s,
-                pill_y * s,
-                pill_w * s,
-                pill_h * s,
-                pill_radius * s,
-                srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
-                srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
-                1.0 * s,
-                if dock_mix > 0.005 { 1.0 } else { 0.0 },
-            ));
+        // 1. Render Dock surface according to 3-mode DockStyle
+        match settings.dock_style {
+            DockStyle::FullWidthFlat => {
+                self.pill_radius_log = 0.0;
+                scene.quads.push(UiQuad::squircle(
+                    0.0,
+                    pill_y * s,
+                    self.width_log * s,
+                    pill_h * s,
+                    0.0,
+                    srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
+                    [0.0; 4],
+                    0.0,
+                    if dock_mix > 0.005 { 1.0 } else { 0.0 },
+                ));
+                scene.quads.push(UiQuad::squircle(
+                    0.0,
+                    pill_y * s,
+                    self.width_log * s,
+                    1.0 * s,
+                    0.0,
+                    if dock_mix > 0.12 {
+                        srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], 0.55)
+                    } else {
+                        srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
+                    },
+                    [0.0; 4],
+                    0.0,
+                    0.0,
+                ));
+            }
+            DockStyle::FullWidthGlass => {
+                let pill_radius = (pill_h * 0.28).clamp(12.0, 20.0);
+                self.pill_radius_log = pill_radius;
+                scene.quads.push(UiQuad::glass_capsule(
+                    pill_x * s,
+                    pill_y * s,
+                    pill_w * s,
+                    pill_h * s,
+                    pill_radius * s,
+                    srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
+                    srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
+                    1.0 * s,
+                    if dock_mix > 0.005 { 1.0 } else { 0.0 },
+                ));
+            }
+            DockStyle::FloatingPill => {
+                let pill_radius = (pill_h * 0.34).clamp(14.0, 28.0);
+                self.pill_radius_log = pill_radius;
+                scene.quads.push(UiQuad::glass_capsule(
+                    pill_x * s,
+                    pill_y * s,
+                    pill_w * s,
+                    pill_h * s,
+                    pill_radius * s,
+                    srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
+                    srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
+                    1.0 * s,
+                    if dock_mix > 0.005 { 1.0 } else { 0.0 },
+                ));
+            }
         }
 
         // 2. Render icons, separators & macOS running dots
         let mut cur_x = pill_x + (pill_w - total_icons_w) * 0.5;
-        let base_bottom_y = pill_y + pill_h - ((pill_h - base) * 0.5).max(7.0);
+        let base_bottom_y = pill_y + pill_h - ((pill_h - base) * 0.5).max(6.0);
         let mut hovered_tip: Option<(usize, f32, f32)> = None;
 
         for (i, item) in self.items.iter().enumerate() {

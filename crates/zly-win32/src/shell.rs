@@ -984,17 +984,27 @@ impl Win32Shell {
     /// gives 100.000% cross-process kernel-level click-through and OLE drag-and-drop pass-through
     /// outside the exact visible Dock capsule! Pass `None` to restore the full window region.
     pub fn set_window_hit_region(hwnd_raw: isize, rect: Option<[i32; 4]>) {
+        Self::set_window_round_hit_region(hwnd_raw, rect.map(|r| (r, 0)));
+    }
+
+    /// Exact hardware `win32k` rounded hit-test region (`CreateRoundRectRgn` when `radius > 0`,
+    /// `CreateRectRgn` when `radius == 0`, `None` for full window). Matches the exact rounded
+    /// Liquid Glass Dock pill contour with ZERO visible rectangle or square corner hits!
+    pub fn set_window_round_hit_region(hwnd_raw: isize, region: Option<([i32; 4], i32)>) {
         if hwnd_raw == 0 {
             return;
         }
         let hwnd = HWND(hwnd_raw as *mut _);
         unsafe {
-            match rect {
-                Some([l, t, r, b]) => {
-                    let hrgn = CreateRectRgn(l, t, r, b);
+            match region {
+                Some(([l, t, r, b], rad)) => {
+                    let hrgn = if rad > 1 {
+                        let d = rad * 2;
+                        CreateRoundRectRgn(l, t, r + 1, b + 1, d, d)
+                    } else {
+                        CreateRectRgn(l, t, r, b)
+                    };
                     if !hrgn.is_invalid() {
-                        // Windows takes ownership of `hrgn` when SetWindowRgn succeeds;
-                        // `bRedraw = false` guarantees ZERO repaint flicker!
                         let _ = SetWindowRgn(hwnd, Some(hrgn), false);
                     }
                 }

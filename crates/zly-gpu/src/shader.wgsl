@@ -113,8 +113,9 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstanceInput) -> VertexOutput
         uv = corners[vid % 6u];
     }
     let kind = i32(inst.params.z + 0.5);
-    // 3D floating capsule (`kind == 22`) expands quad to accommodate soft ambient drop shadow
-    let pad = select(2.0, 22.0 * globals.scale, kind == 22);
+    // Keep quad bounds razor-tight (2px AA padding only) so ZERO dark outer shadow rectangle
+    // EVER appears around the Dock or floating menus!
+    let pad = 2.0 * globals.scale;
     let expanded_origin = inst.rect.xy - vec2<f32>(pad, pad);
     let expanded_size = inst.rect.zw + vec2<f32>(pad * 2.0, pad * 2.0);
     let raw_pos = expanded_origin + uv * expanded_size;
@@ -203,28 +204,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let aa = max(fwidth(d) * 0.55, 0.55);
         let shape_alpha = 1.0 - smoothstep(-aa, aa, d);
 
-        // Soft floating 3D ambient drop shadow strictly outside the 3D capsule (ZERO hard clip!)
-        var shadow_alpha = 0.0;
-        if (is_capsule && shape_alpha < 0.999) {
-            let sh_offset = vec2<f32>(0.0, 5.5 * globals.scale);
-            let sh_shrink = vec2<f32>(2.5 * globals.scale, 1.5 * globals.scale);
-            let d_sh = sd_squircle_n(
-                in.local_pos - sh_offset,
-                max(in.half_size - sh_shrink, vec2<f32>(2.0)),
-                max(r - 2.0 * globals.scale, 2.0),
-                n_exp,
-            );
-            let falloff = exp(-max(d_sh, 0.0) / (6.8 * globals.scale));
-            let fade_outer = 1.0 - smoothstep(13.0 * globals.scale, 20.5 * globals.scale, max(d, 0.0));
-            shadow_alpha = falloff * fade_outer * 0.34 * (1.0 - shape_alpha);
-        }
-
+        // ZERO blurry outer drop-shadow halo outside the rounded capsule!
+        // Every single pixel outside the exact rounded Liquid Glass edge is 100.000% pure clear!
         if (shape_alpha <= 0.001) {
-            if (shadow_alpha > 0.002) {
-                return vec4<f32>(0.0, 0.0, 0.0, shadow_alpha * win_alpha);
-            }
             discard;
         }
+        let shadow_alpha = 0.0;
 
         var col = in.fill_color.rgb;
         var alpha = in.fill_color.a;

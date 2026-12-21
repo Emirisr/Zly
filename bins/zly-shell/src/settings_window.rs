@@ -9,7 +9,7 @@
 use zly_gpu::{UiQuad, UiScene, UiTextRun, srgb_rgba};
 use zly_win32::Win32Shell;
 
-use crate::storage::{SurfaceTheme, ThemePalette, UserSettings};
+use crate::storage::{DockStyle, SurfaceTheme, ThemePalette, UserSettings};
 
 pub const SETTINGS_W_LOGICAL: f32 = 788.0;
 pub const SETTINGS_H_LOGICAL: f32 = 576.0;
@@ -46,6 +46,7 @@ pub enum SettingsSliderKind {
     TopBarGlass,
     DockCapsuleHeight,
     DockIconSize,
+    DockBottomGap,
     DockMagStrength,
     DockMagSpread,
     DockMagLift,
@@ -57,7 +58,7 @@ pub enum SettingsWinAction {
     SelectSection(SettingsSection),
     SetUnifiedTheme(SurfaceTheme),
     StartSlider(SettingsSliderKind),
-    SetDockFullWidth(bool),
+    SetDockStyle(DockStyle),
     ToggleSquircleIcons,
     ToggleExternalWindowBorders,
     ToggleDockMagEnabled,
@@ -554,29 +555,31 @@ impl SettingsWindowState {
                 );
             }
             SettingsSection::Dock => {
-                // 1. Dock Layout Style Selector: Floating Pill vs Full-Width Bar
+                // 1. 3-Way Dock Layout Selector: Floating Pill | Full-Width Glass | Full-Width Flat
                 let seg_h = 44.0f32;
-                for (i, (label, sub, is_full)) in [
-                    ("Floating Pill", "Compact centered macOS glass dock", false),
-                    ("Full-Width Taskbar", "Edge-to-edge bar across monitor bottom", true),
+                let third_w = (cw - gap * 2.0) / 3.0;
+                for (i, (label, sub, style)) in [
+                    ("Floating Pill", "Compact centered glass", DockStyle::FloatingPill),
+                    ("Full-Width Glass", "Edge-to-edge 3D glass", DockStyle::FullWidthGlass),
+                    ("Full-Width Flat", "Flush edge-to-edge bar", DockStyle::FullWidthFlat),
                 ]
                 .into_iter()
                 .enumerate()
                 {
-                    let bx = cx + i as f32 * (half_w + gap);
-                    let active = settings.dock_full_width == is_full;
+                    let bx = cx + i as f32 * (third_w + gap);
+                    let active = settings.dock_style == style;
                     let hit = SettingsHit {
                         x: bx,
                         y,
-                        w: half_w,
+                        w: third_w,
                         h: seg_h,
-                        action: SettingsWinAction::SetDockFullWidth(is_full),
+                        action: SettingsWinAction::SetDockStyle(style),
                     };
                     let hov = self.hovered && hit.contains(self.cursor_log[0], self.cursor_log[1]);
                     scene.quads.push(UiQuad::squircle(
                         bx * s,
                         y * s,
-                        half_w * s,
+                        third_w * s,
                         seg_h * s,
                         8.0 * s,
                         if active {
@@ -597,10 +600,10 @@ impl SettingsWindowState {
                     scene.texts.push(
                         UiTextRun::single_line(
                             label.to_owned(),
-                            (bx + 12.0) * s,
+                            (bx + 10.0) * s,
                             (y + 6.5) * s,
-                            (half_w - 24.0) * s,
-                            12.2 * s,
+                            (third_w - 20.0) * s,
+                            11.8 * s,
                             15.0 * s,
                             TEXT_PRIMARY,
                         )
@@ -608,10 +611,10 @@ impl SettingsWindowState {
                     );
                     scene.texts.push(UiTextRun::single_line(
                         sub.to_owned(),
-                        (bx + 12.0) * s,
+                        (bx + 10.0) * s,
                         (y + 23.0) * s,
-                        (half_w - 24.0) * s,
-                        10.4 * s,
+                        (third_w - 20.0) * s,
+                        10.0 * s,
                         14.0 * s,
                         TEXT_SECONDARY,
                     ));
@@ -619,7 +622,7 @@ impl SettingsWindowState {
                 }
                 y += seg_h + 12.0;
 
-                // 2. Size & Magnification Sliders
+                // 2. Size, Bottom Gap & Magnification Sliders
                 self.draw_slider(
                     scene, s, pal, card_a, bdr, cx, y, half_w,
                     "Dock Bar Height",
@@ -657,7 +660,14 @@ impl SettingsWindowState {
                 y += 62.0;
 
                 self.draw_slider(
-                    scene, s, pal, card_a, bdr, cx, y, cw,
+                    scene, s, pal, card_a, bdr, cx, y, half_w,
+                    "Bottom Screen Gap",
+                    format!("{} px", settings.dock_bottom_gap),
+                    (settings.dock_bottom_gap as f32 / 16.0).clamp(0.0, 1.0),
+                    SettingsSliderKind::DockBottomGap,
+                );
+                self.draw_slider(
+                    scene, s, pal, card_a, bdr, cx + half_w + gap, y, half_w,
                     "Hover Icon Lift",
                     format!("{} px", settings.dock_mag_lift),
                     (settings.dock_mag_lift as f32 / 20.0).clamp(0.0, 1.0),
@@ -682,8 +692,8 @@ impl SettingsWindowState {
                             SettingsWinAction::ToggleDockTooltips,
                         ),
                         (
-                            "Reserve Tight Work Area",
-                            "Stop maximized windows flush above Dock",
+                            "Reserve Space in Floating",
+                            "Off lets Desktop lasso reach screen bottom",
                             settings.reserve_dock_work_area,
                             SettingsWinAction::ToggleReserveDockWorkArea,
                         ),

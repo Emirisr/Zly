@@ -35,6 +35,51 @@ impl GlassMode {
     }
 }
 
+/// 3 Distinct Dock / Taskbar Layouts:
+/// - `FloatingPill`: Compact centered 3D curved Liquid Glass Retina capsule (ZERO full-width bottom wall!)
+/// - `FullWidthGlass`: Exact same 3D Liquid Glass Retina optical capsule stretched edge-to-edge across the monitor!
+/// - `FullWidthFlat`: Classic flush edge-to-edge flat bar (`0px` corners, `0px` bottom gap, 1px top hairline).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockStyle {
+    FloatingPill = 0,
+    FullWidthGlass = 1,
+    FullWidthFlat = 2,
+}
+
+impl DockStyle {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::FullWidthGlass,
+            2 => Self::FullWidthFlat,
+            _ => Self::FloatingPill,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn is_full_width(self) -> bool {
+        matches!(self, Self::FullWidthGlass | Self::FullWidthFlat)
+    }
+
+    pub fn cycle_next(self) -> Self {
+        match self {
+            Self::FloatingPill => Self::FullWidthGlass,
+            Self::FullWidthGlass => Self::FullWidthFlat,
+            Self::FullWidthFlat => Self::FloatingPill,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FloatingPill => "Floating Pill",
+            Self::FullWidthGlass => "Full-Width Glass",
+            Self::FullWidthFlat => "Full-Width Flat",
+        }
+    }
+}
+
 /// Complete coherent color hierarchy derived from ONE single universal Zly theme.
 /// EVERY surface — Top Bar, Dock, Dock Menu, Settings, Spotlight, Control Center,
 /// Network/BT Popover, Audio Mixer Popover, System Health Popover, Notifications,
@@ -228,8 +273,10 @@ pub struct UserSettings {
     pub surface_theme: SurfaceTheme,
     /// Mirrors `surface_theme` (kept in sync for backwards compatibility with saved configs).
     pub dock_theme: SurfaceTheme,
-    /// Full-Width edge-to-edge Taskbar Bar mode (`true`) vs compact Floating macOS Pill (`false`).
-    pub dock_full_width: bool,
+    /// 3-mode Dock layout: Floating Pill | Full-Width Glass Retina | Full-Width Flat Bar.
+    pub dock_style: DockStyle,
+    /// Bottom air gap between Dock and monitor bottom edge in logical px (`0..=16`, default `2`).
+    pub dock_bottom_gap: u8,
     /// Dock bar height in logical px (`42..=84`, default `54` — tight zero-gap proportion!).
     pub dock_capsule_height: u8,
     /// Dock base icon size in logical px (`28..=64`, default `38`).
@@ -293,7 +340,8 @@ impl Default for UserSettings {
             popover_glass_percent: 52,
             surface_theme: SurfaceTheme::AegisCarbon,
             dock_theme: SurfaceTheme::AegisCarbon,
-            dock_full_width: false,
+            dock_style: DockStyle::FloatingPill,
+            dock_bottom_gap: 2,
             dock_capsule_height: 54,
             dock_icon_size: 38,
             dock_mag_enabled: true,
@@ -303,7 +351,9 @@ impl Default for UserSettings {
             show_dock_spotlight: true,
             show_dock_settings: false,
             show_dock_tooltips: true,
-            reserve_dock_work_area: true,
+            // Default FALSE in Floating Pill so Desktop lasso & maximized apps NEVER hit an
+            // invisible full-width horizontal wall! Full-Width modes automatically reserve exact bar height!
+            reserve_dock_work_area: false,
             hidden_pinned_apps: Vec::new(),
             topbar_glass_percent: 24,
             show_topbar_battery: true,
@@ -420,7 +470,17 @@ pub fn load_settings() -> UserSettings {
                     s.surface_theme = th;
                     s.dock_theme = th;
                 }
-                "dock_full_width" => s.dock_full_width = b,
+                "dock_style" => {
+                    s.dock_style = DockStyle::from_u8(v.trim().parse().unwrap_or(0))
+                }
+                "dock_full_width" if version < 10 => {
+                    if b {
+                        s.dock_style = DockStyle::FullWidthFlat;
+                    }
+                }
+                "dock_bottom_gap" => {
+                    s.dock_bottom_gap = v.trim().parse::<u8>().unwrap_or(2).min(16)
+                }
                 "dock_capsule_height" if version >= 9 => {
                     s.dock_capsule_height = v.trim().parse::<u8>().unwrap_or(54).clamp(42, 84)
                 }
@@ -440,7 +500,7 @@ pub fn load_settings() -> UserSettings {
                 "show_dock_spotlight" => s.show_dock_spotlight = b,
                 "show_dock_settings" if version >= 9 => s.show_dock_settings = b,
                 "show_dock_tooltips" => s.show_dock_tooltips = b,
-                "reserve_dock_work_area" => s.reserve_dock_work_area = b,
+                "reserve_dock_work_area" if version >= 10 => s.reserve_dock_work_area = b,
                 "hidden_pinned_apps" => {
                     s.hidden_pinned_apps = v
                         .split('|')
@@ -484,7 +544,7 @@ pub fn save_settings(s: &UserSettings) {
     let hidden_joined = s.hidden_pinned_apps.join("|");
     let b = |v: bool| if v { 1 } else { 0 };
     let body = format!(
-        "settings_version=9\nsquircle_icons={}\nglass_mode={}\nliquid_percent={}\ndock_liquid_percent={}\npopover_glass_percent={}\nsurface_theme={}\ndock_theme={}\ndock_full_width={}\ndock_capsule_height={}\ndock_icon_size={}\ndock_mag_enabled={}\ndock_magnification={}\ndock_mag_spread={}\ndock_mag_lift={}\nshow_dock_spotlight={}\nshow_dock_settings={}\nshow_dock_tooltips={}\nreserve_dock_work_area={}\nhidden_pinned_apps={}\ntopbar_glass_percent={}\nshow_topbar_battery={}\nshow_topbar_date={}\nshow_topbar_health={}\nshow_topbar_net={}\nshow_topbar_media={}\nshow_topbar_mixer_icon={}\nshow_topbar_wifi={}\nshow_topbar_volume={}\nshow_topbar_switcher={}\nshow_topbar_search={}\nshow_topbar_dock_btn={}\nshow_hidden={}\nshow_topbar={}\nshow_dock={}\nhide_native_taskbar={}\nblock_windows_snap_bar={}\nstyle_external_windows={}\nenable_desktop_context_menu={}\nenable_genie_animation={}\nenable_zly_notifications={}\n",
+        "settings_version=10\nsquircle_icons={}\nglass_mode={}\nliquid_percent={}\ndock_liquid_percent={}\npopover_glass_percent={}\nsurface_theme={}\ndock_theme={}\ndock_style={}\ndock_bottom_gap={}\ndock_capsule_height={}\ndock_icon_size={}\ndock_mag_enabled={}\ndock_magnification={}\ndock_mag_spread={}\ndock_mag_lift={}\nshow_dock_spotlight={}\nshow_dock_settings={}\nshow_dock_tooltips={}\nreserve_dock_work_area={}\nhidden_pinned_apps={}\ntopbar_glass_percent={}\nshow_topbar_battery={}\nshow_topbar_date={}\nshow_topbar_health={}\nshow_topbar_net={}\nshow_topbar_media={}\nshow_topbar_mixer_icon={}\nshow_topbar_wifi={}\nshow_topbar_volume={}\nshow_topbar_switcher={}\nshow_topbar_search={}\nshow_topbar_dock_btn={}\nshow_hidden={}\nshow_topbar={}\nshow_dock={}\nhide_native_taskbar={}\nblock_windows_snap_bar={}\nstyle_external_windows={}\nenable_desktop_context_menu={}\nenable_genie_animation={}\nenable_zly_notifications={}\n",
         b(s.squircle_icons),
         s.glass_mode.as_u8(),
         s.liquid_percent,
@@ -492,7 +552,8 @@ pub fn save_settings(s: &UserSettings) {
         s.popover_glass_percent,
         s.surface_theme.as_u8(),
         s.surface_theme.as_u8(),
-        b(s.dock_full_width),
+        s.dock_style.as_u8(),
+        s.dock_bottom_gap,
         s.dock_capsule_height,
         s.dock_icon_size,
         b(s.dock_mag_enabled),
