@@ -4494,8 +4494,6 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         }
         if self.state.settings.show_topbar {
             tb_bundle.set_shown(true);
-            // CRITICAL: Register `ABE_TOP` AppBar AFTER `tb_bundle` is VISIBLE (`IsWindowVisible == true`)
-            // so Windows 11 `explorer.exe` NEVER drops the top work-area reservation when `ABE_BOTTOM` registers!
             Win32Shell::register_top_appbar(
                 tb_hwnd,
                 metrics.mon_x,
@@ -4504,6 +4502,12 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 tb_h_phys,
             );
             self.guard.track_appbar(tb_hwnd);
+            // Lock TopBar strictly at `(mon_x, mon_y)` (`y = 0`) so Windows' work-area shift
+            // NEVER pushes TopBar itself down to `y = 48` on top of app titlebars!
+            tb_bundle
+                .window
+                .set_outer_position(PhysicalPosition::new(metrics.mon_x, metrics.mon_y));
+            tb_bundle.pos_phys = [metrics.mon_x, metrics.mon_y];
         }
         let mut init_bottom_reserve = 0u32;
         if self.state.settings.show_dock {
@@ -5744,6 +5748,18 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                             }
                             TopBarAction::QuitShell => self.quit_shell(event_loop),
                         }
+                    }
+                }
+                WindowEvent::Moved(pos) => {
+                    // Windows shifts top-level windows down by `bar_h` when `ABM_SETPOS` updates
+                    // the desktop work area — immediately snap TopBar right back to `(mon_x, mon_y)`!
+                    let metrics = Win32Shell::primary_monitor_metrics();
+                    if (pos.x != metrics.mon_x || pos.y != metrics.mon_y)
+                        && let Some(tb) = &mut self.topbar
+                    {
+                        tb.window
+                            .set_outer_position(PhysicalPosition::new(metrics.mon_x, metrics.mon_y));
+                        tb.pos_phys = [metrics.mon_x, metrics.mon_y];
                     }
                 }
                 WindowEvent::Resized(new_size) => {
