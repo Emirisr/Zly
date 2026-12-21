@@ -1,28 +1,29 @@
-//! Dedicated Liquid Glass System Health & Power-User Utilities Popover (`344 x 368` logical px).
+//! Pure Modular Hardware System Monitor Popover (`356 x 418` logical px).
 //!
-//! Opens when clicking the Top Bar CPU/RAM/Net telemetry pill:
-//! - Live CPU %, Logical Threads, RAM GB / %, Live Network ↓/↑ KB/s, System Uptime
-//! - 1-click Caffeine (Keep Display & System Awake) toggle
-//! - Crisp 2x2 Power-User Shortcuts: Screenshot, Task Manager, Terminal, Windows Settings
+//! ZERO DUPLICATION: Strictly hardware telemetry ONLY (no Network, no Keep Screen Awake,
+//! no Screenshot, no Terminal, no Windows Settings — each of those is its own independent module!).
+//! Every single hardware card below is individually toggleable inside Zly Settings!
+//! - Live CPU Usage & Thread Count
+//! - Live GPU Utilization (direct in-process NVIDIA NVML — 0 child processes!)
+//! - Live VRAM Used / Total GB
+//! - Live System Memory (RAM) GB & %
+//! - Live GPU Temperature (°C), Fan Speed (% / RPM / Auto) & Power Draw (W) + System Uptime
 
 use zly_gpu::{UiQuad, UiScene, UiTextRun, srgb_rgba};
-use zly_win32::SystemHealthMetrics;
+use zly_win32::{GpuTelemetry, SystemHealthMetrics};
 
 use crate::storage::UserSettings;
 
-pub const HEALTH_W_LOGICAL: f32 = 344.0;
-pub const HEALTH_H_LOGICAL: f32 = 372.0;
+pub const HEALTH_W_LOGICAL: f32 = 356.0;
+pub const HEALTH_H_LOGICAL: f32 = 418.0;
 
 const TEXT_PRIMARY: [u8; 4] = [0xF4, 0xF4, 0xF5, 0xFF];
 const TEXT_SECONDARY: [u8; 4] = [0x84, 0x84, 0x8E, 0xFF];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HealthAction {
-    ToggleCaffeine,
     OpenTaskManager,
-    OpenSnippingTool,
-    OpenTerminal,
-    OpenWindowsSettings,
+    OpenCustomize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -42,6 +43,7 @@ impl HealthHit {
 
 pub struct HealthPopoverState {
     pub metrics: SystemHealthMetrics,
+    pub gpu: GpuTelemetry,
     pub cursor_log: [f32; 2],
     pub hovered: bool,
     pub hits: Vec<HealthHit>,
@@ -51,9 +53,10 @@ impl HealthPopoverState {
     pub fn new() -> Self {
         Self {
             metrics: SystemHealthMetrics::default(),
+            gpu: GpuTelemetry::default(),
             cursor_log: [-100.0, -100.0],
             hovered: false,
-            hits: Vec::with_capacity(8),
+            hits: Vec::with_capacity(4),
         }
     }
 
@@ -89,7 +92,7 @@ impl HealthPopoverState {
         let h = HEALTH_H_LOGICAL * s;
         let glass_mix = settings.popover_glass_mix();
         let pal = settings.palette();
-        let card_a = 1.0 - glass_mix * 0.56;
+        let card_a = 1.0 - glass_mix * 0.54;
         let bdr = if glass_mix > 0.15 {
             srgb_rgba(0xFF, 0xFF, 0xFF, 0.14)
         } else {
@@ -129,7 +132,7 @@ impl HealthPopoverState {
         let inner_w = HEALTH_W_LOGICAL - pad * 2.0;
         let mut y = 14.0f32;
 
-        // Header + Uptime
+        // Header + System Uptime
         scene.quads.push(UiQuad::glyph(
             pad * s,
             (y + 2.0) * s,
@@ -139,10 +142,10 @@ impl HealthPopoverState {
         ));
         scene.texts.push(
             UiTextRun::single_line(
-                "System Health".to_owned(),
+                "Hardware Monitor".to_owned(),
                 (pad + 22.0) * s,
                 y * s,
-                140.0 * s,
+                160.0 * s,
                 13.5 * s,
                 18.0 * s,
                 TEXT_PRIMARY,
@@ -165,166 +168,176 @@ impl HealthPopoverState {
         );
         y += 28.0;
 
-        // 1. CPU Meter Card
-        draw_metric_bar(
-            scene,
-            s,
-            pal,
-            card_a,
-            bdr,
-            pad,
-            y,
-            inner_w,
-            &format!("CPU · {} Threads", self.metrics.cpu_cores),
-            &format!("{}%", self.metrics.cpu_percent),
-            self.metrics.cpu_percent as f32 / 100.0,
-        );
-        y += 56.0;
+        // 1. CPU Meter (Modular)
+        if settings.show_mon_cpu {
+            draw_metric_bar(
+                scene,
+                s,
+                pal,
+                card_a,
+                bdr,
+                pad,
+                y,
+                inner_w,
+                &format!("CPU · {} Threads", self.metrics.cpu_cores),
+                &format!("{}%", self.metrics.cpu_percent),
+                self.metrics.cpu_percent as f32 / 100.0,
+            );
+            y += 56.0;
+        }
 
-        // 2. RAM Meter Card
-        draw_metric_bar(
-            scene,
-            s,
-            pal,
-            card_a,
-            bdr,
-            pad,
-            y,
-            inner_w,
-            &format!(
-                "Memory · {:.1} / {:.1} GB",
-                self.metrics.ram_used_gb, self.metrics.ram_total_gb
-            ),
-            &format!("{}%", self.metrics.ram_percent),
-            self.metrics.ram_percent as f32 / 100.0,
-        );
-        y += 56.0;
-
-        // 3. Live Network Throughput Card
-        scene.quads.push(UiQuad::squircle(
-            pad * s,
-            y * s,
-            inner_w * s,
-            46.0 * s,
-            8.0 * s,
-            srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a),
-            bdr,
-            1.0 * s,
-            0.0,
-        ));
-        scene.texts.push(UiTextRun::single_line(
-            "Network Throughput".to_owned(),
-            (pad + 12.0) * s,
-            (y + 7.0) * s,
-            160.0 * s,
-            11.5 * s,
-            15.0 * s,
-            TEXT_SECONDARY,
-        ));
-        let net_txt = format!(
-            "↓ {}    ↑ {}",
-            fmt_rate(self.metrics.net_down_kbps),
-            fmt_rate(self.metrics.net_up_kbps)
-        );
-        scene.texts.push(
-            UiTextRun::single_line(
-                net_txt,
-                (pad + 12.0) * s,
-                (y + 24.0) * s,
-                (inner_w - 24.0) * s,
-                12.2 * s,
-                16.0 * s,
-                TEXT_PRIMARY,
-            )
-            .bold(),
-        );
-        y += 56.0;
-
-        // 4. Caffeine (Keep Screen Awake) Toggle Row
-        let caf_hit = HealthHit {
-            x: pad,
-            y,
-            w: inner_w,
-            h: 40.0,
-            action: HealthAction::ToggleCaffeine,
-        };
-        let caf_hov = self.hovered && caf_hit.contains(self.cursor_log[0], self.cursor_log[1]);
-        scene.quads.push(UiQuad::squircle(
-            caf_hit.x * s,
-            caf_hit.y * s,
-            caf_hit.w * s,
-            caf_hit.h * s,
-            8.0 * s,
-            if settings.caffeine_enabled {
-                srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.28)
-            } else if caf_hov {
-                srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], (card_a + 0.16).min(1.0))
+        // 2. GPU Utilization Meter (Modular — Direct NVML!)
+        if settings.show_mon_gpu {
+            let gpu_label = if self.gpu.available {
+                format!("GPU · {}", self.gpu.name)
             } else {
-                srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a)
-            },
-            if settings.caffeine_enabled {
-                srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.72)
-            } else {
-                bdr
-            },
-            1.0 * s,
-            0.0,
-        ));
-        scene.quads.push(UiQuad::glyph(
-            (caf_hit.x + 12.0) * s,
-            (caf_hit.y + 12.0) * s,
-            15.0 * s,
-            32,
-            if settings.caffeine_enabled {
-                srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 1.0)
-            } else {
-                srgb_rgba(0xD4, 0xD4, 0xDC, 0.90)
-            },
-        ));
-        scene.texts.push(UiTextRun::single_line(
-            "Keep Screen Awake (Caffeine)".to_owned(),
-            (caf_hit.x + 34.0) * s,
-            (caf_hit.y + 12.0) * s,
-            (caf_hit.w - 92.0) * s,
-            12.0 * s,
-            16.0 * s,
-            TEXT_PRIMARY,
-        ));
-        scene.texts.push(
-            UiTextRun::single_line(
-                if settings.caffeine_enabled { "ON" } else { "OFF" }.to_owned(),
-                (caf_hit.x + caf_hit.w - 52.0) * s,
-                (caf_hit.y + 12.0) * s,
-                40.0 * s,
-                11.2 * s,
-                16.0 * s,
-                if settings.caffeine_enabled { TEXT_PRIMARY } else { TEXT_SECONDARY },
-            )
-            .right(),
-        );
-        self.hits.push(caf_hit);
-        y += 50.0;
+                "GPU · Integrated / Standby".to_owned()
+            };
+            draw_metric_bar(
+                scene,
+                s,
+                pal,
+                card_a,
+                bdr,
+                pad,
+                y,
+                inner_w,
+                &gpu_label,
+                &format!("{}%", self.gpu.util_percent),
+                self.gpu.util_percent as f32 / 100.0,
+            );
+            y += 56.0;
+        }
 
-        // 5. 2x2 Quick Power-User Shortcuts (sculpted 6px rounded rects!)
+        // 3. GPU VRAM Meter (Modular)
+        if settings.show_mon_vram && self.gpu.available {
+            draw_metric_bar(
+                scene,
+                s,
+                pal,
+                card_a,
+                bdr,
+                pad,
+                y,
+                inner_w,
+                &format!(
+                    "VRAM · {:.1} / {:.1} GB",
+                    self.gpu.vram_used_gb, self.gpu.vram_total_gb
+                ),
+                &format!("{}%", self.gpu.vram_percent),
+                self.gpu.vram_percent as f32 / 100.0,
+            );
+            y += 56.0;
+        }
+
+        // 4. System RAM Meter (Modular)
+        if settings.show_mon_ram {
+            draw_metric_bar(
+                scene,
+                s,
+                pal,
+                card_a,
+                bdr,
+                pad,
+                y,
+                inner_w,
+                &format!(
+                    "RAM · {:.1} / {:.1} GB",
+                    self.metrics.ram_used_gb, self.metrics.ram_total_gb
+                ),
+                &format!("{}%", self.metrics.ram_percent),
+                self.metrics.ram_percent as f32 / 100.0,
+            );
+            y += 56.0;
+        }
+
+        // 5. Thermals, Fan Speed & Power Telemetry Strip (Modular 3-column hardware readout)
+        if settings.show_mon_temps_fan {
+            let col_gap = 8.0f32;
+            let col_w = (inner_w - col_gap * 2.0) / 3.0;
+            let card_h = 52.0f32;
+            let temp_str = self
+                .gpu
+                .temp_c
+                .map(|t| format!("{t}°C"))
+                .unwrap_or_else(|| "--".to_owned());
+            let fan_str = if let Some(rpm) = self.gpu.fan_rpm {
+                format!("{rpm} RPM")
+            } else if let Some(pct) = self.gpu.fan_percent {
+                format!("{pct}%")
+            } else {
+                "Auto".to_owned()
+            };
+            let pwr_str = self
+                .gpu
+                .power_watts
+                .map(|w| format!("{w:.1} W"))
+                .unwrap_or_else(|| "--".to_owned());
+
+            for (i, (lbl, val)) in [
+                ("GPU Temp", temp_str),
+                ("Fan Speed", fan_str),
+                ("GPU Power", pwr_str),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let bx = pad + i as f32 * (col_w + col_gap);
+                scene.quads.push(UiQuad::squircle(
+                    bx * s,
+                    y * s,
+                    col_w * s,
+                    card_h * s,
+                    8.0 * s,
+                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a),
+                    bdr,
+                    1.0 * s,
+                    0.0,
+                ));
+                scene.texts.push(
+                    UiTextRun::single_line(
+                        lbl.to_owned(),
+                        bx * s,
+                        (y + 8.0) * s,
+                        col_w * s,
+                        10.4 * s,
+                        14.0 * s,
+                        TEXT_SECONDARY,
+                    )
+                    .centered(),
+                );
+                scene.texts.push(
+                    UiTextRun::single_line(
+                        val,
+                        bx * s,
+                        (y + 25.0) * s,
+                        col_w * s,
+                        13.0 * s,
+                        17.0 * s,
+                        TEXT_PRIMARY,
+                    )
+                    .bold()
+                    .centered(),
+                );
+            }
+        }
+
+        // Bottom 2-column action footer: Task Manager + Customize Monitor
+        let btn_y = HEALTH_H_LOGICAL - 42.0;
         let gap = 8.0f32;
         let tw = (inner_w - gap) * 0.5;
-        let th = 32.0f32;
+        let th = 28.0f32;
         for (i, (label, act)) in [
-            ("Screenshot", HealthAction::OpenSnippingTool),
             ("Task Manager", HealthAction::OpenTaskManager),
-            ("Terminal", HealthAction::OpenTerminal),
-            ("Windows Settings", HealthAction::OpenWindowsSettings),
+            ("Customize UI", HealthAction::OpenCustomize),
         ]
         .into_iter()
         .enumerate()
         {
-            let col = (i % 2) as f32;
-            let row = (i / 2) as f32;
-            let bx = pad + col * (tw + gap);
-            let by = y + row * (th + gap);
+            let bx = pad + i as f32 * (tw + gap);
             let hit = HealthHit {
                 x: bx,
-                y: by,
+                y: btn_y,
                 w: tw,
                 h: th,
                 action: act,
@@ -332,7 +345,7 @@ impl HealthPopoverState {
             let hov = self.hovered && hit.contains(self.cursor_log[0], self.cursor_log[1]);
             scene.quads.push(UiQuad::squircle(
                 bx * s,
-                by * s,
+                btn_y * s,
                 tw * s,
                 th * s,
                 6.0 * s,
@@ -349,9 +362,9 @@ impl HealthPopoverState {
                 UiTextRun::single_line(
                     label.to_owned(),
                     bx * s,
-                    (by + 8.0) * s,
+                    (btn_y + 6.5) * s,
                     tw * s,
-                    11.8 * s,
+                    11.5 * s,
                     15.0 * s,
                     TEXT_PRIMARY,
                 )
@@ -392,18 +405,18 @@ fn draw_metric_bar(
         label.to_owned(),
         (x + 12.0) * s,
         (y + 8.0) * s,
-        (w - 70.0) * s,
-        11.8 * s,
+        (w - 64.0) * s,
+        11.6 * s,
         15.0 * s,
         TEXT_PRIMARY,
     ));
     scene.texts.push(
         UiTextRun::single_line(
             val.to_owned(),
-            (x + w - 58.0) * s,
+            (x + w - 54.0) * s,
             (y + 8.0) * s,
-            46.0 * s,
-            11.8 * s,
+            42.0 * s,
+            11.6 * s,
             15.0 * s,
             TEXT_PRIMARY,
         )

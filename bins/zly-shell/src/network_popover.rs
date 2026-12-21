@@ -1,17 +1,17 @@
-//! Dedicated Liquid Glass Wi-Fi & Bluetooth Popover (`356 x 452` logical px).
+//! Dedicated Modular Liquid Glass Network, Ping & Bluetooth Popover (`364 x 496` logical px).
 //!
-//! Opens when clicking the Top Bar Wi-Fi icon — completely separate from Control Center!
-//! - Live Wi-Fi status, signal strength bars, 1-click Scan, Connect (saved profiles) / Disconnect
-//! - Live paired & connected Bluetooth devices list
-//! - Direct shortcuts to native Windows Wi-Fi & Bluetooth settings (`ms-settings:`)
+//! ZERO DUPLICATION: The ONLY place for Networking, Throughput, Latency Ping/Jitter & Bluetooth!
+//! Every sub-section (`show_net_speed`, `show_net_ping`, `show_net_wifi_list`, `show_net_bluetooth`)
+//! is individually toggleable inside Zly Settings!
 
 use zly_gpu::{UiQuad, UiScene, UiTextRun, srgb_rgba};
-use zly_win32::NetworkSnapshot;
+use zly_win32::{NetworkSnapshot, PingTelemetry};
 
+use crate::health_popover::fmt_rate;
 use crate::storage::UserSettings;
 
-pub const NET_W_LOGICAL: f32 = 356.0;
-pub const NET_H_LOGICAL: f32 = 456.0;
+pub const NET_W_LOGICAL: f32 = 364.0;
+pub const NET_H_LOGICAL: f32 = 496.0;
 
 const TEXT_PRIMARY: [u8; 4] = [0xF4, 0xF4, 0xF5, 0xFF];
 const TEXT_SECONDARY: [u8; 4] = [0x84, 0x84, 0x8E, 0xFF];
@@ -42,6 +42,9 @@ impl NetHit {
 
 pub struct NetworkPopoverState {
     pub snapshot: NetworkSnapshot,
+    pub ping: PingTelemetry,
+    pub net_down_kbps: f32,
+    pub net_up_kbps: f32,
     pub cursor_log: [f32; 2],
     pub hovered: bool,
     pub hits: Vec<NetHit>,
@@ -51,6 +54,9 @@ impl NetworkPopoverState {
     pub fn new() -> Self {
         Self {
             snapshot: NetworkSnapshot::default(),
+            ping: PingTelemetry::default(),
+            net_down_kbps: 0.0,
+            net_up_kbps: 0.0,
             cursor_log: [-100.0, -100.0],
             hovered: false,
             hits: Vec::with_capacity(20),
@@ -68,6 +74,7 @@ impl NetworkPopoverState {
             .map(|h| h.action.clone())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn build_scene(
         &mut self,
         scale: f32,
@@ -92,7 +99,7 @@ impl NetworkPopoverState {
         let h = NET_H_LOGICAL * s;
         let glass_mix = settings.popover_glass_mix();
         let pal = settings.palette();
-        let card_a = 1.0 - glass_mix * 0.56;
+        let card_a = 1.0 - glass_mix * 0.54;
         let bdr = if glass_mix > 0.15 {
             srgb_rgba(0xFF, 0xFF, 0xFF, 0.14)
         } else {
@@ -116,7 +123,6 @@ impl NetworkPopoverState {
             scene.quads.push(UiQuad::backdrop_preview(w, h));
         }
 
-        // Main panel
         scene.quads.push(UiQuad::squircle(
             0.0,
             0.0,
@@ -133,7 +139,7 @@ impl NetworkPopoverState {
         let inner_w = NET_W_LOGICAL - pad * 2.0;
         let mut y = 14.0f32;
 
-        // Header: Wi-Fi + Scan Button (sculpted 6px rounded rectangle)
+        // Header + Scan button
         scene.quads.push(UiQuad::glyph(
             pad * s,
             (y + 2.0) * s,
@@ -143,10 +149,10 @@ impl NetworkPopoverState {
         ));
         scene.texts.push(
             UiTextRun::single_line(
-                "Wi-Fi & Bluetooth".to_owned(),
+                "Network & Bluetooth".to_owned(),
                 (pad + 22.0) * s,
                 y * s,
-                180.0 * s,
+                190.0 * s,
                 13.5 * s,
                 18.0 * s,
                 TEXT_PRIMARY,
@@ -192,8 +198,98 @@ impl NetworkPopoverState {
         self.hits.push(scan_hit);
         y += 28.0;
 
+        // Modular Live Throughput & Latency Ping/Jitter Row
+        if settings.show_net_speed || settings.show_net_ping {
+            let row_h = 48.0f32;
+            let both = settings.show_net_speed && settings.show_net_ping;
+            let gap = 8.0f32;
+            let half = if both { (inner_w - gap) * 0.5 } else { inner_w };
+            let mut bx = pad;
+
+            if settings.show_net_speed {
+                scene.quads.push(UiQuad::squircle(
+                    bx * s,
+                    y * s,
+                    half * s,
+                    row_h * s,
+                    8.0 * s,
+                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a),
+                    bdr,
+                    1.0 * s,
+                    0.0,
+                ));
+                scene.texts.push(UiTextRun::single_line(
+                    "Throughput".to_owned(),
+                    (bx + 10.0) * s,
+                    (y + 6.5) * s,
+                    (half - 20.0) * s,
+                    10.4 * s,
+                    14.0 * s,
+                    TEXT_SECONDARY,
+                ));
+                scene.texts.push(
+                    UiTextRun::single_line(
+                        format!(
+                            "↓ {}  ↑ {}",
+                            fmt_rate(self.net_down_kbps),
+                            fmt_rate(self.net_up_kbps)
+                        ),
+                        (bx + 10.0) * s,
+                        (y + 23.0) * s,
+                        (half - 16.0) * s,
+                        11.6 * s,
+                        16.0 * s,
+                        TEXT_PRIMARY,
+                    )
+                    .bold(),
+                );
+                bx += half + gap;
+            }
+            if settings.show_net_ping {
+                scene.quads.push(UiQuad::squircle(
+                    bx * s,
+                    y * s,
+                    half * s,
+                    row_h * s,
+                    8.0 * s,
+                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a),
+                    bdr,
+                    1.0 * s,
+                    0.0,
+                ));
+                scene.texts.push(UiTextRun::single_line(
+                    "Latency & Jitter".to_owned(),
+                    (bx + 10.0) * s,
+                    (y + 6.5) * s,
+                    (half - 20.0) * s,
+                    10.4 * s,
+                    14.0 * s,
+                    TEXT_SECONDARY,
+                ));
+                let ping_txt = if let Some(ms) = self.ping.ping_ms {
+                    let jit = self.ping.jitter_ms.unwrap_or(0);
+                    format!("{ms} ms · ±{jit} ms")
+                } else {
+                    "Measuring...".to_owned()
+                };
+                scene.texts.push(
+                    UiTextRun::single_line(
+                        ping_txt,
+                        (bx + 10.0) * s,
+                        (y + 23.0) * s,
+                        (half - 16.0) * s,
+                        11.8 * s,
+                        16.0 * s,
+                        TEXT_PRIMARY,
+                    )
+                    .bold(),
+                );
+            }
+            y += row_h + 10.0;
+        }
+
         // Active Wi-Fi status banner
-        let conn_h = 46.0f32;
+        let conn_h = 44.0f32;
         scene.quads.push(UiQuad::squircle(
             pad * s,
             y * s,
@@ -214,9 +310,9 @@ impl NetworkPopoverState {
                 UiTextRun::single_line(
                     ssid.clone(),
                     (pad + 12.0) * s,
-                    (y + 7.0) * s,
-                    (inner_w - 110.0) * s,
-                    12.5 * s,
+                    (y + 6.5) * s,
+                    (inner_w - 108.0) * s,
+                    12.2 * s,
                     16.0 * s,
                     TEXT_PRIMARY,
                 )
@@ -225,15 +321,15 @@ impl NetworkPopoverState {
             scene.texts.push(UiTextRun::single_line(
                 format!("Connected · Signal {}%", self.snapshot.connected_signal),
                 (pad + 12.0) * s,
-                (y + 24.5) * s,
-                (inner_w - 110.0) * s,
-                10.8 * s,
+                (y + 23.5) * s,
+                (inner_w - 108.0) * s,
+                10.6 * s,
                 14.0 * s,
                 TEXT_SECONDARY,
             ));
             let disc_hit = NetHit {
                 x: pad + inner_w - 86.0,
-                y: y + 10.0,
+                y: y + 9.0,
                 w: 76.0,
                 h: 26.0,
                 action: NetworkAction::DisconnectWifi,
@@ -275,196 +371,186 @@ impl NetworkPopoverState {
                     "Ethernet / No Wi-Fi Adapter".to_owned()
                 },
                 (pad + 12.0) * s,
-                (y + 15.0) * s,
+                (y + 14.0) * s,
                 (inner_w - 24.0) * s,
-                12.2 * s,
+                12.0 * s,
                 16.0 * s,
                 TEXT_SECONDARY,
             ));
         }
         y += conn_h + 10.0;
 
-        // Available Wi-Fi Networks List (up to 5 nearby networks)
-        scene.texts.push(UiTextRun::single_line(
-            "AVAILABLE NETWORKS".to_owned(),
-            (pad + 2.0) * s,
-            y * s,
-            200.0 * s,
-            10.0 * s,
-            13.0 * s,
-            TEXT_SECONDARY,
-        ));
-        y += 16.0;
-
-        let shown_nets = self.snapshot.networks.iter().enumerate().take(5);
-        let mut net_count = 0usize;
-        for (idx, net) in shown_nets {
-            net_count += 1;
-            let row_h = 31.0f32;
-            let hit = NetHit {
-                x: pad,
-                y,
-                w: inner_w,
-                h: row_h,
-                action: NetworkAction::ConnectWifi(idx),
-            };
-            let hov = self.hovered && hit.contains(self.cursor_log[0], self.cursor_log[1]);
-            scene.quads.push(UiQuad::squircle(
-                hit.x * s,
-                hit.y * s,
-                hit.w * s,
-                hit.h * s,
-                7.0 * s,
-                if hov {
-                    srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], (card_a + 0.16).min(1.0))
-                } else if net.is_connected {
-                    srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], card_a)
-                } else {
-                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a * 0.85)
-                },
-                if net.is_connected {
-                    srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.50)
-                } else {
-                    bdr
-                },
-                1.0 * s,
-                0.0,
+        // Modular Available Wi-Fi Networks List
+        if settings.show_net_wifi_list {
+            scene.texts.push(UiTextRun::single_line(
+                "AVAILABLE NETWORKS".to_owned(),
+                (pad + 2.0) * s,
+                y * s,
+                200.0 * s,
+                10.0 * s,
+                13.0 * s,
+                TEXT_SECONDARY,
             ));
-            scene.quads.push(UiQuad::glyph(
-                (hit.x + 10.0) * s,
-                (hit.y + 8.0) * s,
-                14.0 * s,
-                16,
-                if net.is_connected {
-                    srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 1.0)
+            y += 16.0;
+
+            let max_nets = if settings.show_net_bluetooth { 4 } else { 7 };
+            for (idx, net) in self.snapshot.networks.iter().enumerate().take(max_nets) {
+                let row_h = 30.0f32;
+                let hit = NetHit {
+                    x: pad,
+                    y,
+                    w: inner_w,
+                    h: row_h,
+                    action: NetworkAction::ConnectWifi(idx),
+                };
+                let hov = self.hovered && hit.contains(self.cursor_log[0], self.cursor_log[1]);
+                scene.quads.push(UiQuad::squircle(
+                    hit.x * s,
+                    hit.y * s,
+                    hit.w * s,
+                    hit.h * s,
+                    7.0 * s,
+                    if hov {
+                        srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], (card_a + 0.16).min(1.0))
+                    } else if net.is_connected {
+                        srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], card_a)
+                    } else {
+                        srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a * 0.85)
+                    },
+                    if net.is_connected {
+                        srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.50)
+                    } else {
+                        bdr
+                    },
+                    1.0 * s,
+                    0.0,
+                ));
+                scene.quads.push(UiQuad::glyph(
+                    (hit.x + 10.0) * s,
+                    (hit.y + 8.0) * s,
+                    14.0 * s,
+                    16,
+                    if net.is_connected {
+                        srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 1.0)
+                    } else {
+                        srgb_rgba(0xD4, 0xD4, 0xDC, 0.85)
+                    },
+                ));
+                scene.texts.push(UiTextRun::single_line(
+                    net.ssid.clone(),
+                    (hit.x + 30.0) * s,
+                    (hit.y + 7.0) * s,
+                    (hit.w - 118.0) * s,
+                    11.8 * s,
+                    16.0 * s,
+                    TEXT_PRIMARY,
+                ));
+                let meta = if net.is_connected {
+                    format!("{}% · On", net.signal_quality)
+                } else if net.has_profile {
+                    format!("{}% · Saved", net.signal_quality)
+                } else if net.is_secured {
+                    format!("{}% · Lock", net.signal_quality)
                 } else {
-                    srgb_rgba(0xD4, 0xD4, 0xDC, 0.85)
-                },
+                    format!("{}%", net.signal_quality)
+                };
+                scene.texts.push(
+                    UiTextRun::single_line(
+                        meta,
+                        (hit.x + hit.w - 88.0) * s,
+                        (hit.y + 7.5) * s,
+                        78.0 * s,
+                        10.6 * s,
+                        15.0 * s,
+                        TEXT_SECONDARY,
+                    )
+                    .right(),
+                );
+                self.hits.push(hit);
+                y += row_h + 4.0;
+            }
+            y += 6.0;
+        }
+
+        // Modular Bluetooth Devices Section
+        if settings.show_net_bluetooth && y + 40.0 < NET_H_LOGICAL - 46.0 {
+            scene.quads.push(UiQuad::glyph(
+                (pad + 1.0) * s,
+                (y - 1.0) * s,
+                13.0 * s,
+                27,
+                srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.95),
             ));
             scene.texts.push(UiTextRun::single_line(
-                net.ssid.clone(),
-                (hit.x + 30.0) * s,
-                (hit.y + 7.5) * s,
-                (hit.w - 118.0) * s,
-                12.0 * s,
-                16.0 * s,
-                TEXT_PRIMARY,
+                if self.snapshot.bt_available {
+                    "BLUETOOTH DEVICES".to_owned()
+                } else {
+                    "BLUETOOTH (OFF / UNAVAILABLE)".to_owned()
+                },
+                (pad + 18.0) * s,
+                y * s,
+                240.0 * s,
+                10.0 * s,
+                13.0 * s,
+                TEXT_SECONDARY,
             ));
-            let meta = if net.is_connected {
-                format!("{}% · On", net.signal_quality)
-            } else if net.has_profile {
-                format!("{}% · Saved", net.signal_quality)
-            } else if net.is_secured {
-                format!("{}% · Lock", net.signal_quality)
-            } else {
-                format!("{}%", net.signal_quality)
-            };
-            scene.texts.push(
-                UiTextRun::single_line(
-                    meta,
-                    (hit.x + hit.w - 88.0) * s,
-                    (hit.y + 8.0) * s,
-                    78.0 * s,
-                    10.8 * s,
+            y += 17.0;
+
+            let max_bt_y = NET_H_LOGICAL - 52.0;
+            let mut bt_drawn = 0usize;
+            for dev in self.snapshot.bt_devices.iter().take(3) {
+                if y + 28.0 > max_bt_y {
+                    break;
+                }
+                bt_drawn += 1;
+                scene.quads.push(UiQuad::squircle(
+                    pad * s,
+                    y * s,
+                    inner_w * s,
+                    27.0 * s,
+                    6.0 * s,
+                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a * 0.85),
+                    bdr,
+                    1.0 * s,
+                    0.0,
+                ));
+                scene.texts.push(UiTextRun::single_line(
+                    dev.name.clone(),
+                    (pad + 10.0) * s,
+                    (y + 6.0) * s,
+                    (inner_w - 94.0) * s,
+                    11.8 * s,
+                    15.0 * s,
+                    TEXT_PRIMARY,
+                ));
+                scene.texts.push(
+                    UiTextRun::single_line(
+                        if dev.connected { "Connected" } else { "Paired" }.to_owned(),
+                        (pad + inner_w - 84.0) * s,
+                        (y + 6.5) * s,
+                        74.0 * s,
+                        10.8 * s,
+                        14.0 * s,
+                        if dev.connected { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                    )
+                    .right(),
+                );
+                y += 31.0;
+            }
+            if bt_drawn == 0 && y + 20.0 <= max_bt_y {
+                scene.texts.push(UiTextRun::single_line(
+                    "No paired Bluetooth devices".to_owned(),
+                    (pad + 6.0) * s,
+                    (y + 2.0) * s,
+                    inner_w * s,
+                    11.2 * s,
                     15.0 * s,
                     TEXT_SECONDARY,
-                )
-                .right(),
-            );
-            self.hits.push(hit);
-            y += row_h + 4.0;
-        }
-        if net_count == 0 {
-            scene.texts.push(UiTextRun::single_line(
-                "No nearby Wi-Fi networks detected".to_owned(),
-                (pad + 6.0) * s,
-                (y + 4.0) * s,
-                inner_w * s,
-                11.5 * s,
-                15.0 * s,
-                TEXT_SECONDARY,
-            ));
-            y += 28.0;
-        }
-
-        y += 8.0;
-        // Bluetooth Devices Section
-        scene.quads.push(UiQuad::glyph(
-            (pad + 1.0) * s,
-            (y - 1.0) * s,
-            13.0 * s,
-            27,
-            srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.95),
-        ));
-        scene.texts.push(UiTextRun::single_line(
-            if self.snapshot.bt_available {
-                "BLUETOOTH DEVICES".to_owned()
-            } else {
-                "BLUETOOTH (OFF / UNAVAILABLE)".to_owned()
-            },
-            (pad + 18.0) * s,
-            y * s,
-            240.0 * s,
-            10.0 * s,
-            13.0 * s,
-            TEXT_SECONDARY,
-        ));
-        y += 17.0;
-
-        let max_bt_y = NET_H_LOGICAL - 56.0;
-        let mut bt_drawn = 0usize;
-        for dev in self.snapshot.bt_devices.iter().take(3) {
-            if y + 28.0 > max_bt_y {
-                break;
+                ));
             }
-            bt_drawn += 1;
-            scene.quads.push(UiQuad::squircle(
-                pad * s,
-                y * s,
-                inner_w * s,
-                27.0 * s,
-                6.0 * s,
-                srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a * 0.85),
-                bdr,
-                1.0 * s,
-                0.0,
-            ));
-            scene.texts.push(UiTextRun::single_line(
-                dev.name.clone(),
-                (pad + 10.0) * s,
-                (y + 6.0) * s,
-                (inner_w - 94.0) * s,
-                11.8 * s,
-                15.0 * s,
-                TEXT_PRIMARY,
-            ));
-            scene.texts.push(
-                UiTextRun::single_line(
-                    if dev.connected { "Connected" } else { "Paired" }.to_owned(),
-                    (pad + inner_w - 84.0) * s,
-                    (y + 6.5) * s,
-                    74.0 * s,
-                    10.8 * s,
-                    14.0 * s,
-                    if dev.connected { TEXT_PRIMARY } else { TEXT_SECONDARY },
-                )
-                .right(),
-            );
-            y += 31.0;
-        }
-        if bt_drawn == 0 && y + 22.0 <= max_bt_y {
-            scene.texts.push(UiTextRun::single_line(
-                "No paired Bluetooth devices".to_owned(),
-                (pad + 6.0) * s,
-                (y + 2.0) * s,
-                inner_w * s,
-                11.2 * s,
-                15.0 * s,
-                TEXT_SECONDARY,
-            ));
         }
 
-        // Bottom 2-column native Windows settings footer (sculpted 6px rounded rects!)
+        // Bottom 2-column Native Windows Network/BT Settings
         let btn_y = NET_H_LOGICAL - 42.0;
         let btn_gap = 8.0f32;
         let btn_w = (inner_w - btn_gap) * 0.5;

@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use zly_win32::Win32Platform;
+use zly_win32::{HotkeyActionId, HotkeyBinding, KeyChord, Win32Platform};
 
 /// Quick appearance presets (synced with continuous `liquid_percent` 0..=100).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,15 +309,32 @@ pub struct UserSettings {
     pub show_topbar_date: bool,
     /// Modular Top Bar widgets (ALL individually customizable in Zly Settings!):
     pub show_topbar_health: bool,
+    pub show_topbar_gpu: bool,
     pub show_topbar_net: bool,
     pub show_topbar_media: bool,
+    pub show_topbar_screenshot: bool,
+    pub show_topbar_recorder: bool,
+    pub show_topbar_keep_awake: bool,
+    pub show_topbar_terminal: bool,
     pub show_topbar_mixer_icon: bool,
     pub show_topbar_wifi: bool,
     pub show_topbar_volume: bool,
     pub show_topbar_switcher: bool,
     pub show_topbar_search: bool,
     pub show_topbar_dock_btn: bool,
-    pub caffeine_enabled: bool,
+    /// Modular sub-UI toggles INSIDE System Monitor popover:
+    pub show_mon_cpu: bool,
+    pub show_mon_gpu: bool,
+    pub show_mon_vram: bool,
+    pub show_mon_ram: bool,
+    pub show_mon_temps_fan: bool,
+    /// Modular sub-UI toggles INSIDE Network & Ping popover:
+    pub show_net_speed: bool,
+    pub show_net_ping: bool,
+    pub show_net_wifi_list: bool,
+    pub show_net_bluetooth: bool,
+    /// Keep Screen Awake active state (strictly serious wording — ZERO silly labels!).
+    pub keep_awake_enabled: bool,
     pub show_hidden: bool,
     pub show_topbar: bool,
     pub show_dock: bool,
@@ -364,15 +381,29 @@ impl Default for UserSettings {
             show_topbar_battery: true,
             show_topbar_date: true,
             show_topbar_health: true,
+            show_topbar_gpu: true,
             show_topbar_net: false,
             show_topbar_media: true,
+            show_topbar_screenshot: true,
+            show_topbar_recorder: true,
+            show_topbar_keep_awake: false,
+            show_topbar_terminal: false,
             show_topbar_mixer_icon: true,
             show_topbar_wifi: true,
             show_topbar_volume: true,
             show_topbar_switcher: true,
             show_topbar_search: false,
             show_topbar_dock_btn: false,
-            caffeine_enabled: false,
+            show_mon_cpu: true,
+            show_mon_gpu: true,
+            show_mon_vram: true,
+            show_mon_ram: true,
+            show_mon_temps_fan: true,
+            show_net_speed: true,
+            show_net_ping: true,
+            show_net_wifi_list: true,
+            show_net_bluetooth: true,
+            keep_awake_enabled: false,
             show_hidden: false,
             show_topbar: true,
             show_dock: true,
@@ -521,14 +552,28 @@ pub fn load_settings() -> UserSettings {
                 "show_topbar_battery" => s.show_topbar_battery = b,
                 "show_topbar_date" => s.show_topbar_date = b,
                 "show_topbar_health" => s.show_topbar_health = b,
+                "show_topbar_gpu" => s.show_topbar_gpu = b,
                 "show_topbar_net" => s.show_topbar_net = b,
                 "show_topbar_media" => s.show_topbar_media = b,
+                "show_topbar_screenshot" => s.show_topbar_screenshot = b,
+                "show_topbar_recorder" => s.show_topbar_recorder = b,
+                "show_topbar_keep_awake" => s.show_topbar_keep_awake = b,
+                "show_topbar_terminal" => s.show_topbar_terminal = b,
                 "show_topbar_mixer_icon" => s.show_topbar_mixer_icon = b,
                 "show_topbar_wifi" => s.show_topbar_wifi = b,
                 "show_topbar_volume" => s.show_topbar_volume = b,
                 "show_topbar_switcher" => s.show_topbar_switcher = b,
                 "show_topbar_search" => s.show_topbar_search = b,
                 "show_topbar_dock_btn" => s.show_topbar_dock_btn = b,
+                "show_mon_cpu" => s.show_mon_cpu = b,
+                "show_mon_gpu" => s.show_mon_gpu = b,
+                "show_mon_vram" => s.show_mon_vram = b,
+                "show_mon_ram" => s.show_mon_ram = b,
+                "show_mon_temps_fan" => s.show_mon_temps_fan = b,
+                "show_net_speed" => s.show_net_speed = b,
+                "show_net_ping" => s.show_net_ping = b,
+                "show_net_wifi_list" => s.show_net_wifi_list = b,
+                "show_net_bluetooth" => s.show_net_bluetooth = b,
                 "show_hidden" => s.show_hidden = b,
                 "show_topbar" => s.show_topbar = b,
                 "show_dock" => s.show_dock = b,
@@ -551,7 +596,7 @@ pub fn save_settings(s: &UserSettings) {
     let hidden_joined = s.hidden_pinned_apps.join("|");
     let b = |v: bool| if v { 1 } else { 0 };
     let body = format!(
-        "settings_version=10\nsquircle_icons={}\nglass_mode={}\nliquid_percent={}\ndock_liquid_percent={}\npopover_glass_percent={}\nsurface_theme={}\ndock_theme={}\ndock_style={}\ndock_app_harmony={}\ndock_bottom_gap={}\ndock_capsule_height={}\ndock_icon_size={}\ndock_mag_enabled={}\ndock_magnification={}\ndock_mag_spread={}\ndock_mag_lift={}\nshow_dock_spotlight={}\nshow_dock_settings={}\nshow_dock_tooltips={}\nreserve_dock_work_area={}\nhidden_pinned_apps={}\ntopbar_glass_percent={}\nshow_topbar_battery={}\nshow_topbar_date={}\nshow_topbar_health={}\nshow_topbar_net={}\nshow_topbar_media={}\nshow_topbar_mixer_icon={}\nshow_topbar_wifi={}\nshow_topbar_volume={}\nshow_topbar_switcher={}\nshow_topbar_search={}\nshow_topbar_dock_btn={}\nshow_hidden={}\nshow_topbar={}\nshow_dock={}\nhide_native_taskbar={}\nblock_windows_snap_bar={}\nstyle_external_windows={}\nenable_desktop_context_menu={}\nenable_genie_animation={}\nenable_zly_notifications={}\n",
+        "settings_version=11\nsquircle_icons={}\nglass_mode={}\nliquid_percent={}\ndock_liquid_percent={}\npopover_glass_percent={}\nsurface_theme={}\ndock_theme={}\ndock_style={}\ndock_app_harmony={}\ndock_bottom_gap={}\ndock_capsule_height={}\ndock_icon_size={}\ndock_mag_enabled={}\ndock_magnification={}\ndock_mag_spread={}\ndock_mag_lift={}\nshow_dock_spotlight={}\nshow_dock_settings={}\nshow_dock_tooltips={}\nreserve_dock_work_area={}\nhidden_pinned_apps={}\ntopbar_glass_percent={}\nshow_topbar_battery={}\nshow_topbar_date={}\nshow_topbar_health={}\nshow_topbar_gpu={}\nshow_topbar_net={}\nshow_topbar_media={}\nshow_topbar_screenshot={}\nshow_topbar_recorder={}\nshow_topbar_keep_awake={}\nshow_topbar_terminal={}\nshow_topbar_mixer_icon={}\nshow_topbar_wifi={}\nshow_topbar_volume={}\nshow_topbar_switcher={}\nshow_topbar_search={}\nshow_topbar_dock_btn={}\nshow_mon_cpu={}\nshow_mon_gpu={}\nshow_mon_vram={}\nshow_mon_ram={}\nshow_mon_temps_fan={}\nshow_net_speed={}\nshow_net_ping={}\nshow_net_wifi_list={}\nshow_net_bluetooth={}\nshow_hidden={}\nshow_topbar={}\nshow_dock={}\nhide_native_taskbar={}\nblock_windows_snap_bar={}\nstyle_external_windows={}\nenable_desktop_context_menu={}\nenable_genie_animation={}\nenable_zly_notifications={}\n",
         b(s.squircle_icons),
         s.glass_mode.as_u8(),
         s.liquid_percent,
@@ -577,14 +622,28 @@ pub fn save_settings(s: &UserSettings) {
         b(s.show_topbar_battery),
         b(s.show_topbar_date),
         b(s.show_topbar_health),
+        b(s.show_topbar_gpu),
         b(s.show_topbar_net),
         b(s.show_topbar_media),
+        b(s.show_topbar_screenshot),
+        b(s.show_topbar_recorder),
+        b(s.show_topbar_keep_awake),
+        b(s.show_topbar_terminal),
         b(s.show_topbar_mixer_icon),
         b(s.show_topbar_wifi),
         b(s.show_topbar_volume),
         b(s.show_topbar_switcher),
         b(s.show_topbar_search),
         b(s.show_topbar_dock_btn),
+        b(s.show_mon_cpu),
+        b(s.show_mon_gpu),
+        b(s.show_mon_vram),
+        b(s.show_mon_ram),
+        b(s.show_mon_temps_fan),
+        b(s.show_net_speed),
+        b(s.show_net_ping),
+        b(s.show_net_wifi_list),
+        b(s.show_net_bluetooth),
         b(s.show_hidden),
         b(s.show_topbar),
         b(s.show_dock),
@@ -596,6 +655,43 @@ pub fn save_settings(s: &UserSettings) {
         b(s.enable_zly_notifications),
     );
     let _ = fs::write(dir.join("settings.txt"), body);
+}
+
+pub fn default_hotkeys() -> Vec<HotkeyBinding> {
+    HotkeyActionId::ALL
+        .into_iter()
+        .map(|action| HotkeyBinding {
+            action,
+            chord: action.default_chord(),
+        })
+        .collect()
+}
+
+pub fn load_hotkeys() -> Vec<HotkeyBinding> {
+    let mut bindings = default_hotkeys();
+    let path = config_dir().join("hotkeys.txt");
+    let Ok(content) = fs::read_to_string(path) else {
+        return bindings;
+    };
+    for line in content.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            let k = k.trim();
+            if let Some(b) = bindings.iter_mut().find(|b| b.action.key_name() == k) {
+                b.chord = KeyChord::deserialize(v.trim());
+            }
+        }
+    }
+    bindings
+}
+
+pub fn save_hotkeys(bindings: &[HotkeyBinding]) {
+    let dir = config_dir();
+    let _ = fs::create_dir_all(&dir);
+    let mut out = String::new();
+    for b in bindings {
+        out.push_str(&format!("{}={}\n", b.action.key_name(), b.chord.serialize()));
+    }
+    let _ = fs::write(dir.join("hotkeys.txt"), out);
 }
 
 pub fn default_places() -> Vec<SavedPlace> {

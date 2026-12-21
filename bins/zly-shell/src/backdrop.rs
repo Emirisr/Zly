@@ -23,13 +23,13 @@ pub struct CapturedFrame {
 }
 
 /// Samples a clean horizontal strip across the bottom chrome of the screen just above the Dock
-/// (`~87%` down the monitor height) to match the active maximized app's exact tone!
+/// (`~82%..87%` down the monitor height) to match the active maximized app's exact tone!
 fn sample_bottom_app_rgb(rgba: &[u8], cw: u32, ch: u32) -> [u8; 3] {
     if cw < 16 || ch < 16 {
         return [0x14, 0x14, 0x18];
     }
-    let y0 = ((ch as f32 * 0.85).round() as u32).clamp(1, ch - 2);
-    let y1 = ((ch as f32 * 0.89).round() as u32).clamp(y0, ch - 1);
+    let y0 = ((ch as f32 * 0.82).round() as u32).clamp(1, ch - 2);
+    let y1 = ((ch as f32 * 0.87).round() as u32).clamp(y0, ch - 1);
     let x0 = (cw as f32 * 0.12).round() as u32;
     let x1 = (cw as f32 * 0.88).round() as u32;
     let step_x = ((x1 - x0) / 36).max(1);
@@ -217,6 +217,9 @@ impl LiveBackdropWorker {
 
                     if w >= 64 && h >= 64 {
                         if let Some((cw, ch, mut rgba)) = cap.capture_region(x, y, w, h) {
+                            // Sample the active app's bottom chrome BEFORE inpainting Zly's own
+                            // transparent Dock window bounds so we capture true app pixels!
+                            let bottom_app_rgb = sample_bottom_app_rgb(&rgba, cw, ch);
                             let rects = s_bg
                                 .exclude_rects
                                 .lock()
@@ -225,7 +228,6 @@ impl LiveBackdropWorker {
                             inpaint_excluded_rects(
                                 &mut rgba, cw, ch, x, y, w, h, &rects,
                             );
-                            let bottom_app_rgb = sample_bottom_app_rgb(&rgba, cw, ch);
                             if let Ok(mut slot) = l_bg.lock() {
                                 *slot = Some(CapturedFrame {
                                     width: cw,

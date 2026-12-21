@@ -12,16 +12,22 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 pub mod extras;
+pub mod hotkeys;
+pub mod recorder;
 pub mod shell;
+pub mod telemetry;
 pub use extras::{
     AudioAppSession, AudioOutputDevice, BluetoothDeviceInfo, NetworkSnapshot, SystemHealthMetrics,
     SystemHealthSampler, WifiNetworkInfo, Win32Extras,
 };
+pub use hotkeys::{ChordHookEvent, GlobalChordEngine, HotkeyActionId, HotkeyBinding, KeyChord};
+pub use recorder::ScreenRecorder;
 pub use shell::{
     CapturedNotification, DesktopHitTarget, DesktopRightClickHook, GlobalHotkeyHandle,
-    MonitorMetrics, RunningAppInfo, SystemStatus, Win32Shell, WindowSnapMode,
+    GlobalMinimizeHook, MonitorMetrics, RunningAppInfo, SystemStatus, Win32Shell, WindowSnapMode,
     WpnNotificationWatcher,
 };
+pub use telemetry::{GpuTelemetry, NvmlSampler, PingMonitor, PingTelemetry};
 
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::DirectComposition::{

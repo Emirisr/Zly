@@ -106,9 +106,9 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstanceInput) -> VertexOutput
     if (genie_active) {
         let cell = vid / 6u;
         let ci = vid % 6u;
-        let gx = cell % 12u;
-        let gy = cell / 12u;
-        uv = (vec2<f32>(f32(gx), f32(gy)) + corners[ci]) / vec2<f32>(12.0, 24.0);
+        let gx = cell % 20u;
+        let gy = cell / 20u;
+        uv = (vec2<f32>(f32(gx), f32(gy)) + corners[ci]) / vec2<f32>(20.0, 40.0);
     } else {
         uv = corners[vid % 6u];
     }
@@ -124,7 +124,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstanceInput) -> VertexOutput
     let center = inst.rect.xy + half_size;
     let local_pos = raw_pos - center;
 
-    let anim_pos = apply_macos_window_transform(raw_pos);
+    let anim_pos = select(apply_macos_window_transform(raw_pos), raw_pos, kind == 4);
     let ndc_x = (anim_pos.x / globals.viewport.x) * 2.0 - 1.0;
     let ndc_y = 1.0 - (anim_pos.y / globals.viewport.y) * 2.0;
 
@@ -549,13 +549,36 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let body = abs(sd_box(p - vec2<f32>(0.0, 0.24), vec2<f32>(0.46, 0.34), 0.12)) - stroke * 0.50;
         let shackle = max(abs(length(p - vec2<f32>(0.0, -0.14)) - 0.28) - stroke * 0.50, p.y + 0.10);
         d = min(body, shackle);
+    } else if (kind == 32) {
+        // Kind 32: Serious Keep Screen Awake (Monitor + Active Center Dot)
+        let scr = abs(sd_box(p - vec2<f32>(0.0, -0.10), vec2<f32>(0.64, 0.44), 0.12)) - stroke * 0.48;
+        let dot_c = length(p - vec2<f32>(0.0, -0.10)) - 0.14;
+        let neck = sd_segment(p, vec2<f32>(0.0, 0.34), vec2<f32>(0.0, 0.56)) - stroke * 0.48;
+        let base = sd_segment(p, vec2<f32>(-0.28, 0.56), vec2<f32>(0.28, 0.56)) - stroke * 0.50;
+        d = min(min(scr, dot_c), min(neck, base));
+    } else if (kind == 33) {
+        // Kind 33: Screenshot Viewfinder Frame
+        let tl1 = sd_segment(p, vec2<f32>(-0.60, -0.22), vec2<f32>(-0.60, -0.60)) - stroke * 0.54;
+        let tl2 = sd_segment(p, vec2<f32>(-0.60, -0.60), vec2<f32>(-0.22, -0.60)) - stroke * 0.54;
+        let tr1 = sd_segment(p, vec2<f32>(0.22, -0.60), vec2<f32>(0.60, -0.60)) - stroke * 0.54;
+        let tr2 = sd_segment(p, vec2<f32>(0.60, -0.60), vec2<f32>(0.60, -0.22)) - stroke * 0.54;
+        let bl1 = sd_segment(p, vec2<f32>(-0.60, 0.22), vec2<f32>(-0.60, 0.60)) - stroke * 0.54;
+        let bl2 = sd_segment(p, vec2<f32>(-0.60, 0.60), vec2<f32>(-0.22, 0.60)) - stroke * 0.54;
+        let br1 = sd_segment(p, vec2<f32>(0.22, 0.60), vec2<f32>(0.60, 0.60)) - stroke * 0.54;
+        let br2 = sd_segment(p, vec2<f32>(0.60, 0.60), vec2<f32>(0.60, 0.22)) - stroke * 0.54;
+        let lens = abs(length(p) - 0.22) - stroke * 0.48;
+        d = min(min(min(tl1, tl2), min(tr1, tr2)), min(min(min(bl1, bl2), min(br1, br2)), lens));
+    } else if (kind == 34) {
+        // Kind 34: Screen Recorder Outer Ring + Inner Solid Record Dot
+        let ring = abs(length(p) - 0.60) - stroke * 0.50;
+        let dot_r = length(p) - 0.30;
+        d = min(ring, dot_r);
     } else {
-        // Kind 32: Caffeine / Keep-Awake Spark
-        let cup = abs(sd_box(p - vec2<f32>(-0.08, 0.16), vec2<f32>(0.42, 0.38), 0.12)) - stroke * 0.50;
-        let ear = abs(length(p - vec2<f32>(0.44, 0.16)) - 0.18) - stroke * 0.46;
-        let st1 = sd_segment(p, vec2<f32>(-0.22, -0.36), vec2<f32>(-0.22, -0.60)) - stroke * 0.46;
-        let st2 = sd_segment(p, vec2<f32>(0.08, -0.36), vec2<f32>(0.08, -0.60)) - stroke * 0.46;
-        d = min(min(cup, ear), min(st1, st2));
+        // Kind 35: Terminal Prompt (`>_`)
+        let a1 = sd_segment(p, vec2<f32>(-0.56, -0.34), vec2<f32>(-0.10, 0.0)) - stroke * 0.58;
+        let a2 = sd_segment(p, vec2<f32>(-0.10, 0.0), vec2<f32>(-0.56, 0.34)) - stroke * 0.58;
+        let ul = sd_segment(p, vec2<f32>(0.06, 0.34), vec2<f32>(0.58, 0.34)) - stroke * 0.58;
+        d = min(min(a1, a2), ul);
     }
 
     // Exact 1px analytical antialiasing (eliminates the old 2.4px blurry fringe!)

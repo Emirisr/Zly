@@ -369,7 +369,8 @@ impl DockState {
     /// shaved off when idle (and ZERO dark shadow exists outside the pill -> 100% invisible margin!).
     pub fn idle_hit_region_phys(&self, scale: f32, settings: &UserSettings) -> ([i32; 4], i32) {
         let [px, py, pw, ph] = self.pill_rect_log;
-        let harmony_shelf = settings.dock_app_harmony && self.app_harmony_mix > 0.02;
+        let harmony_shelf =
+            settings.dock_app_harmony && (self.app_harmony_active || self.app_harmony_mix > 0.02);
         if settings.dock_style.is_full_width() || harmony_shelf {
             let t = ((py - 4.0) * scale).floor().max(0.0) as i32;
             let r = (self.width_log * scale).ceil() as i32;
@@ -817,13 +818,17 @@ impl DockState {
             blend_ch(pal.surface[2], self.app_harmony_rgb[2], hmix * 0.92),
         ];
 
-        // 0. Adaptive App Harmony Shelf (in Floating Pill mode when an app is maximized):
-        //    Replaces jarring blue wallpaper corners under Antigravity/Obsidian with a seamless,
-        //    app-color-matched Liquid Glass continuation shelf right across the monitor bottom!
-        if settings.dock_style == DockStyle::FloatingPill && hmix > 0.01 {
-            let shelf_y = pill_y - 2.0;
+        // 0. Adaptive App Harmony Backing Strip (works across ALL 3 Dock styles — FloatingPill,
+        //    FullWidthGlass, AND FullWidthFlat — whenever an external app like Antigravity IDE or
+        //    Chrome is maximized!): neutralizes clashing bright blue desktop wallpaper underneath
+        //    the bottom bar so the Dock feels like a seamless Liquid Glass continuation of the app!
+        if hmix > 0.01 {
+            let shelf_y = (pill_y - 2.0).max(0.0);
             let shelf_h = (self.height_log - shelf_y).max(pill_h + 2.0);
-            let shelf_alpha = (0.84 - dock_mix * 0.22).clamp(0.56, 0.92) * hmix;
+            // High harmonized opacity (0.94) eliminates bright blue wallpaper bleed even when
+            // Dock Liquid Glass % is at 80-100%, while the 3D glass capsule on top provides crisp
+            // curved bevel refraction & Fresnel specular reflections!
+            let shelf_alpha = 0.94 * hmix;
             scene.quads.push(UiQuad::squircle(
                 0.0,
                 shelf_y * s,
@@ -835,14 +840,13 @@ impl DockState {
                 0.0,
                 0.0,
             ));
-            // Razor-thin 1px subtle top divider blending the maximized app cleanly into the shelf
             scene.quads.push(UiQuad::squircle(
                 0.0,
                 shelf_y * s,
                 self.width_log * s,
                 1.0 * s,
                 0.0,
-                srgb_rgba(0xFF, 0xFF, 0xFF, 0.08 * hmix),
+                srgb_rgba(0xFF, 0xFF, 0xFF, 0.09 * hmix),
                 [0.0; 4],
                 0.0,
                 0.0,

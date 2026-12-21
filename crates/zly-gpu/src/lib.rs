@@ -24,7 +24,7 @@ const PREVIEW_TEX_SIZE: u32 = 256;
 const MAX_INSTANCES: usize = 1024;
 const MAX_SPRITES: usize = 256;
 const NUM_WINDOW_SLOTS: usize = 16; // Spotlight, TopBar, Dock, DockMenu, CC, Switcher, DesktopMenu, WinChrome, GenieOverlay, Notifications, Settings, Network, Audio, Health, PowerMenu, Extra
-const GENIE_VERTS: u32 = 12 * 24 * 6; // 12x24 subdivided curved macOS Genie funnel mesh!
+const GENIE_VERTS: u32 = 20 * 40 * 6; // High-density 20x40 curved macOS Quartz Genie mesh (4800 verts!)
 
 // Embedded official Inter v4.1 geometric sans (SIL OFL) — Linear / Vercel / macOS SF Pro lineage.
 const INTER_REGULAR_TTF: &[u8] = include_bytes!("../assets/Inter-Regular.ttf");

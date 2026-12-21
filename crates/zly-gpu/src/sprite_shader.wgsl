@@ -1,11 +1,18 @@
-// Zly Instanced Retina Icon & Quick Look Image Sprite Shader (WGSL)
-// Samples mipmapped 256x256 sRGB icons cleanly and outputs exact sRGB straight RGBA
-// for `Bgra8Unorm` / `Rgba8Unorm` DirectComposition `PreMultiplied` blending!
+// Zly Instanced Retina Icon, Quick Look & Authentic 2-Phase macOS Quartz Genie Shader (WGSL)
+//
+// Genie Funnel Math (20x40 subdivided mesh = 4,800 vertices):
+// - Phase 1 (g: 0.00 -> 0.44): Bottom edge accelerates smoothly to `dock_y`, while left & right
+//   window edges bend inward along a stationary C2-continuous cubic S-curve hourglass channel
+//   anchored between the window's top corners and the exact Dock icon target X!
+// - Phase 2 (g: 0.24 -> 1.00): The window slides continuously downward like liquid fabric through
+//   that stationary curved funnel — pixels passing `dock_y` clip cleanly INTO the Dock icon
+//   (NEVER squashing flat into an ugly horizontal pancake!), while the trailing top edge glides
+//   all the way down through the pinched funnel waist into the Dock icon!
 
 struct Globals {
     viewport: vec2<f32>,
     cursor: vec2<f32>,
-    win_anim: vec4<f32>,
+    win_anim: vec4<f32>,      // scale, opacity, genie_progress (0..1), target_dock_x_norm (0..1)
     win_rect_norm: vec4<f32>,
     time: f32,
     scale: f32,
@@ -37,6 +44,7 @@ struct VertexOutput {
     @location(3) screen_pos: vec2<f32>,
     @location(4) clip_rect: vec4<f32>,
     @location(5) params: vec4<f32>,
+    @location(6) anim_y_clip: vec2<f32>, // (animated_y_px, dock_clip_y_px)
 };
 
 fn lin_to_srgb_ch(c: f32) -> f32 {
@@ -51,64 +59,74 @@ fn lin_to_srgb(c: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(lin_to_srgb_ch(c.r), lin_to_srgb_ch(c.g), lin_to_srgb_ch(c.b));
 }
 
-fn apply_external_genie(c: vec2<f32>, rect: vec4<f32>) -> vec2<f32> {
+// Smooth cubic Hermite S-curve with steep organic waist pinch (authentic macOS Quartz curve!)
+fn quartz_curve(u_in: f32) -> f32 {
+    let u = clamp(u_in, 0.0, 1.0);
+    let c = 0.5 - 0.5 * cos(3.14159265 * u);
+    // Subtle extra curvature bias so the lower funnel bends gracefully like a real genie lamp!
+    return mix(c, c * c * (3.0 - 2.0 * c), 0.38);
+}
+
+fn apply_external_genie(c: vec2<f32>, rect: vec4<f32>) -> vec3<f32> {
     let vp = globals.viewport;
     let g = clamp(globals.win_anim.z, 0.0, 1.0);
     let left0 = rect.x;
     let right0 = rect.x + rect.z;
     let top0 = rect.y;
-    let bot0 = rect.y + rect.w;
+    let win_h = max(rect.w, 1.0);
+    let bot0 = top0 + win_h;
 
     let dock_x_norm = select(0.5, clamp(globals.win_anim.w, 0.06, 0.94), globals.win_anim.w > 0.001);
     let dock_x = vp.x * dock_x_norm;
-    let dock_half = 24.0 * globals.scale;
-    let dock_y = vp.y - 34.0 * globals.scale;
+    let dock_y = vp.y - 26.0 * globals.scale;
 
-    // Authentic 2-Stage Apple macOS Quartz Genie Funnel:
-    // Stage 1 (0.0..0.46): Bottom glides to Dock icon & walls pinch along a stationary S-curve channel.
-    // Stage 2 (0.26..1.0): Top slides gracefully down through the curved channel into the Dock icon.
-    let s1 = smoothstep(0.0, 0.46, g);
-    let s2 = smoothstep(0.26, 1.0, g);
-    let top_cur = mix(top0, dock_y, s2 * s2);
-    let bot_cur = mix(bot0, dock_y, s1);
+    // Phase 1 (0.00 -> 0.42): Pinch rails smoothly into the stationary S-curve funnel AND pull
+    // bottom edge into the Dock slot.
+    let p_pinch = smoothstep(0.0, 0.42, g);
+    // Phase 2 (0.18 -> 1.00): Continuous accelerated slide pouring straight through the funnel!
+    // As `p_slide -> 1.0`, the top edge reaches `dock_y` while lower rows flow past `dock_y` and
+    // clip seamlessly INTO the Dock icon (ZERO flat pancake distortion at the end!).
+    let p_slide_raw = smoothstep(0.18, 1.0, g);
+    let p_slide = p_slide_raw * p_slide_raw * (1.35 - 0.35 * p_slide_raw);
+
+    let total_drop = max(dock_y - top0, win_h * 0.5);
+    let top_cur = top0 + total_drop * p_slide;
+    // Slight natural vertical stretch/flow during slide, then gentle narrowing as tail enters dock
+    let flow_height = mix(win_h, max(win_h * 0.72, dock_y - top0), p_pinch * 0.35);
+    let bot_target = max(bot0, dock_y);
+    let bot_cur = mix(bot0, bot_target, p_pinch) + (flow_height * 0.65) * p_slide;
     let py = mix(top_cur, bot_cur, c.y);
 
+    // Evaluate stationary hourglass S-curve channel along the vertical corridor [top0 .. dock_y]
     let corridor_t = clamp((py - top0) / max(dock_y - top0, 1.0), 0.0, 1.0);
-    // Smooth cosine S-curve waist (C1-continuous at both top & bottom -> zero sharp kinks!)
-    let s_curve = 0.5 - 0.5 * cos(3.14159265 * corridor_t);
-    let pinch = clamp(s_curve * s1, 0.0, 1.0);
+    let s_curve = quartz_curve(corridor_t);
+
+    // As the final 25% of the tail enters the Dock, taper the mouth width gently into the icon
+    let tail_taper = smoothstep(0.68, 1.0, g);
+    let dock_half = mix(22.0, 6.0, tail_taper) * globals.scale;
+
+    // Combine wall pinch with smooth late-stage funnel narrowing so top corners curve gracefully too
+    let pinch = clamp(s_curve * p_pinch + tail_taper * 0.22 * (1.0 - s_curve), 0.0, 1.0);
 
     let left_cur = mix(left0, dock_x - dock_half, pinch);
     let right_cur = mix(right0, dock_x + dock_half, pinch);
     let px = mix(left_cur, right_cur, c.x);
-    return vec2<f32>(px, py);
+    return vec3<f32>(px, py, dock_y);
 }
 
-fn apply_macos_window_transform(pos: vec2<f32>) -> vec2<f32> {
+fn apply_macos_window_transform(pos: vec2<f32>) -> vec3<f32> {
     let vp = globals.viewport;
     let center = vp * 0.5;
     var p = center + (pos - center) * globals.win_anim.x;
+    let dock_y = vp.y - 16.0 * globals.scale;
 
     let g = clamp(globals.win_anim.z, 0.0, 1.0);
     if (g > 0.001) {
-        let dock_x_norm = select(0.5, clamp(globals.win_anim.w, 0.06, 0.94), globals.win_anim.w > 0.001);
-        let dock_x = vp.x * dock_x_norm;
-        let dock_y = vp.y - 14.0 * globals.scale;
-
-        let s1 = smoothstep(0.0, 0.46, g);
-        let s2 = smoothstep(0.26, 1.0, g);
-        let ny = clamp(p.y / max(vp.y, 1.0), 0.0, 1.0);
-        let py = mix(mix(0.0, dock_y, s2 * s2), mix(vp.y, dock_y, s1), ny);
-        let corridor_t = clamp(py / max(dock_y, 1.0), 0.0, 1.0);
-        let s_curve = 0.5 - 0.5 * cos(3.14159265 * corridor_t);
-        let pinch = clamp(s_curve * s1, 0.0, 1.0);
-
-        let dock_half = 26.0 * globals.scale;
         let nx = clamp(p.x / max(vp.x, 1.0), 0.0, 1.0);
-        let px = mix(mix(0.0, dock_x - dock_half, pinch), mix(vp.x, dock_x + dock_half, pinch), nx);
-        p = vec2<f32>(px, py);
+        let ny = clamp(p.y / max(vp.y, 1.0), 0.0, 1.0);
+        return apply_external_genie(vec2<f32>(nx, ny), vec4<f32>(0.0, 0.0, vp.x, vp.y));
     }
-    return p;
+    return vec3<f32>(p.x, p.y, vp.y + 100.0);
 }
 
 @vertex
@@ -126,9 +144,9 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: SpriteInstance) -> VertexOutpu
     if (genie_active) {
         let cell = vid / 6u;
         let ci = vid % 6u;
-        let gx = cell % 12u;
-        let gy = cell / 12u;
-        c = (vec2<f32>(f32(gx), f32(gy)) + corners[ci]) / vec2<f32>(12.0, 24.0);
+        let gx = cell % 20u;
+        let gy = cell / 20u;
+        c = (vec2<f32>(f32(gx), f32(gy)) + corners[ci]) / vec2<f32>(20.0, 40.0);
     } else {
         c = corners[vid % 6u];
     }
@@ -137,14 +155,13 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: SpriteInstance) -> VertexOutpu
     let local_pos = raw_pos - (inst.rect.xy + half_size);
     let uv = mix(inst.uv_rect.xy, inst.uv_rect.zw, c);
 
-    // When `inst.params.z > 0.5`, this sprite is a live external-app Genie snapshot inside the
-    // fullscreen overlay -> deform relative to the app's exact `inst.rect` (ZERO monitor-center shear!).
-    var anim_pos: vec2<f32>;
+    var anim_res: vec3<f32>;
     if (genie_active && inst.params.z > 0.5) {
-        anim_pos = apply_external_genie(c, inst.rect);
+        anim_res = apply_external_genie(c, inst.rect);
     } else {
-        anim_pos = apply_macos_window_transform(raw_pos);
+        anim_res = apply_macos_window_transform(raw_pos);
     }
+    let anim_pos = anim_res.xy;
     let ndc_x = (anim_pos.x / globals.viewport.x) * 2.0 - 1.0;
     let ndc_y = 1.0 - (anim_pos.y / globals.viewport.y) * 2.0;
 
@@ -156,6 +173,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: SpriteInstance) -> VertexOutpu
     out.screen_pos = raw_pos;
     out.clip_rect = inst.clip_rect;
     out.params = inst.params;
+    out.anim_y_clip = vec2<f32>(anim_pos.y, anim_res.z);
     return out;
 }
 
@@ -178,9 +196,19 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         discard;
     }
 
+    // Authentic Pour-Into-Dock clip: pixels sliding past `dock_y` vanish smoothly INTO the Dock icon!
+    if (globals.win_anim.z > 0.001 && in.anim_y_clip.x > in.anim_y_clip.y) {
+        discard;
+    }
+
     let texel = textureSample(sprite_tex, sprite_sampler, in.uv);
     let r = in.params.x;
     var mask = in.params.y * clamp(globals.win_anim.y, 0.0, 1.0);
+    if (globals.win_anim.z > 0.001) {
+        // Soft 6px feather right as the pouring window enters the Dock top rim
+        let dist_to_dock = in.anim_y_clip.y - in.anim_y_clip.x;
+        mask *= smoothstep(0.0, 6.0 * globals.scale, dist_to_dock);
+    }
     if (r > 0.5) {
         let d = sd_squircle(in.local_pos, in.half_size, r);
         let aa = max(fwidth(d) * 0.55, 0.5);

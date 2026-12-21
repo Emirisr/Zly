@@ -27,7 +27,7 @@ mod switcher;
 mod topbar;
 mod window_chrome;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -54,9 +54,10 @@ use zly_index::{
 };
 use zly_pal::FsIndexBackend;
 use zly_win32::{
-    CapturedNotification, DesktopRightClickHook, GlobalHotkeyHandle, MonitorMetrics,
-    SafeRecoveryGuard, SystemHealthSampler, Win32Extras, Win32Platform, Win32Shell,
-    WpnNotificationWatcher,
+    CapturedNotification, ChordHookEvent, DesktopRightClickHook, GlobalChordEngine,
+    GlobalMinimizeHook, HotkeyActionId, HotkeyBinding, KeyChord, MonitorMetrics, NvmlSampler,
+    PingMonitor, SafeRecoveryGuard, ScreenRecorder, SystemHealthSampler, Win32Extras,
+    Win32Platform, Win32Shell, WpnNotificationWatcher,
 };
 
 use crate::audio_popover::{
@@ -90,8 +91,9 @@ use crate::settings_window::{
     SettingsWinAction, SettingsWindowState,
 };
 use crate::storage::{
-    DockStyle, GlassMode, PlaceKind, SavedPlace, SurfaceTheme, UserSettings, default_places,
-    load_places, load_settings, save_places, save_settings,
+    DockStyle, GlassMode, PlaceKind, SavedPlace, SurfaceTheme, UserSettings, default_hotkeys,
+    default_places, load_hotkeys, load_places, load_settings, save_hotkeys, save_places,
+    save_settings,
 };
 use crate::switcher::{
     SWITCHER_H_LOGICAL, SWITCHER_W_LOGICAL, SwitcherAction, SwitcherState,
@@ -215,6 +217,7 @@ enum HitAction {
     MovePlaceDown(usize),
     RemovePlace(usize),
     PinCurrentFolder,
+    #[allow(dead_code)]
     OpenSettings,
     SelectSettingsTab(SettingsTab),
     NavBack,
@@ -445,7 +448,10 @@ impl AppState {
     }
 
     fn sync_backdrop_worker(&self) {
-        let active = self.settings.any_live_glass() && !self.is_minimized;
+        let active = (self.settings.any_live_glass()
+            || self.settings.dock_app_harmony
+            || self.settings.enable_genie_animation)
+            && !self.is_minimized;
         // Capture the ENTIRE active monitor behind Zly into the blurred GPU texture.
         // Moving the window then only shifts `win_rect_norm` UVs on the GPU -> 0.00ms drag latency!
         self.backdrop_worker.update_bounds(
@@ -2989,19 +2995,19 @@ fn format_thousands(n: usize) -> String {
     out
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum ZlyUserEvent {
-    ToggleSpotlightHotkey,
-    ToggleSwitcherHotkey,
+    ChordAction(HotkeyActionId),
+    ChordRecorded(KeyChord),
+    ExternalMinimizeStarted(isize),
     DesktopRightClick(i32, i32),
-    EmergencyQuit,
 }
 
-/// Active live 12x24 curved macOS Genie minimize animation playing for an external app window.
+/// Active live 20x40 curved Pour-Into-Dock macOS Quartz Genie minimize animation.
 struct ActiveExternalGenie {
     win_rect_phys: [f32; 4], // [x, y, w, h] relative to primary monitor origin
     target_dock_x_norm: f32,
-    progress: f32,           // 0.0 -> 1.0 over ~360ms
+    progress: f32,           // 0.0 -> 1.0 over ~425ms
 }
 
 /// Shared DX12 GPU core + ONE single `GlassRenderer` (1× FontSystem, 1× Dual Kawase pyramid,
@@ -3184,8 +3190,16 @@ fn create_window_surface(
 struct ZlyApp {
     state: AppState,
     guard: SafeRecoveryGuard,
-    _hotkey: GlobalHotkeyHandle,
+    chord_engine: GlobalChordEngine,
+    hotkeys: Vec<HotkeyBinding>,
+    minimize_hook: GlobalMinimizeHook,
     desktop_rclick_hook: DesktopRightClickHook,
+    nvml: Option<NvmlSampler>,
+    ping_monitor: PingMonitor,
+    recorder: ScreenRecorder,
+    last_monitor_frame: Option<(u32, u32, Vec<u8>)>,
+    last_window_rects: HashMap<isize, [i32; 4]>,
+    last_genie_hwnd: (isize, Instant),
     gpu_core: Option<SharedGpuCore>,
     spotlight: Option<WindowSurface>,
     topbar: Option<WindowSurface>,
@@ -3392,6 +3406,8 @@ impl ZlyApp {
     fn toggle_settings_window(&mut self) {
         let vis = self.settings_win.as_ref().is_some_and(|w| w.visible);
         if vis {
+            self.settings_win_state.recording_hotkey = None;
+            self.chord_engine.set_recording(false);
             if let Some(sw) = &mut self.settings_win {
                 sw.set_shown(false);
             }
@@ -3408,6 +3424,9 @@ impl ZlyApp {
         self.close_all_top_popovers();
         if !was_open {
             self.net_pop_state.refresh();
+            self.net_pop_state.ping = self.ping_monitor.latest();
+            self.net_pop_state.net_down_kbps = self.topbar_state.health.net_down_kbps;
+            self.net_pop_state.net_up_kbps = self.topbar_state.health.net_up_kbps;
             self.net_pop_scale.snap_to(0.95);
             self.net_pop_scale.set_target(1.0);
             self.net_pop_opacity.snap_to(0.0);
@@ -3446,8 +3465,11 @@ impl ZlyApp {
         self.close_all_top_popovers();
         if !was_open {
             let m = self.health_sampler.sample();
+            let gpu = self.nvml.as_ref().map(|n| n.sample()).unwrap_or_default();
             self.health_pop_state.metrics = m;
+            self.health_pop_state.gpu = gpu.clone();
             self.topbar_state.health = m;
+            self.topbar_state.gpu = gpu;
             self.health_pop_scale.snap_to(0.95);
             self.health_pop_scale.set_target(1.0);
             self.health_pop_opacity.snap_to(0.0);
@@ -3460,6 +3482,83 @@ impl ZlyApp {
             }
         }
         self.sync_backdrop_exclude_rects();
+    }
+
+    fn toggle_keep_awake(&mut self) {
+        self.state.settings.keep_awake_enabled = !self.state.settings.keep_awake_enabled;
+        Win32Extras::set_caffeine(self.state.settings.keep_awake_enabled);
+        save_settings(&self.state.settings);
+        self.mark_all_dirty();
+    }
+
+    fn take_screenshot_action(&mut self) {
+        self.close_all_top_popovers();
+        Win32Extras::open_snipping_tool();
+    }
+
+    fn toggle_screen_recorder(&mut self) {
+        let (active, status) = self.recorder.toggle();
+        self.topbar_state.recording_active = active;
+        self.topbar_state.recording_secs = self.recorder.elapsed_secs();
+        self.topbar_dirty = true;
+        if let Some(tb) = &self.topbar
+            && tb.visible
+        {
+            tb.window.request_redraw();
+        }
+        if self.state.settings.enable_zly_notifications {
+            self.push_zly_notification(CapturedNotification {
+                app_name: "Zly Recorder".to_owned(),
+                title: if active {
+                    "Screen Recording Started".to_owned()
+                } else {
+                    "Screen Recording Saved".to_owned()
+                },
+                body: status,
+            });
+        }
+    }
+
+    fn open_terminal_action() {
+        let _ = std::process::Command::new("wt.exe")
+            .spawn()
+            .or_else(|_| std::process::Command::new("powershell.exe").spawn());
+    }
+
+    fn open_cmd_action() {
+        let _ = std::process::Command::new("cmd.exe").spawn();
+    }
+
+    /// Crops a window rectangle `[wx, wy, ww, wh]` in 0ms from the already-captured monitor frame
+    /// so global `EVENT_SYSTEM_MINIMIZESTART` Genie animations work even after Windows hides the HWND!
+    fn crop_window_from_frame(
+        frame: &(u32, u32, Vec<u8>),
+        metrics: MonitorMetrics,
+        rect: [i32; 4],
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let (fw, fh, ref rgba) = *frame;
+        if fw < 32 || fh < 32 || rgba.len() < (fw * fh * 4) as usize {
+            return None;
+        }
+        let sx = fw as f32 / metrics.mon_w.max(1) as f32;
+        let sy = fh as f32 / metrics.mon_h.max(1) as f32;
+        let x0 = (((rect[0] - metrics.mon_x) as f32 * sx).floor() as i32).clamp(0, fw as i32 - 2) as u32;
+        let y0 = (((rect[1] - metrics.mon_y) as f32 * sy).floor() as i32).clamp(0, fh as i32 - 2) as u32;
+        let x1 = (((rect[0] + rect[2] - metrics.mon_x) as f32 * sx).ceil() as i32).clamp((x0 + 2) as i32, fw as i32) as u32;
+        let y1 = (((rect[1] + rect[3] - metrics.mon_y) as f32 * sy).ceil() as i32).clamp((y0 + 2) as i32, fh as i32) as u32;
+        let cw = x1.saturating_sub(x0);
+        let ch = y1.saturating_sub(y0);
+        if cw < 16 || ch < 16 {
+            return None;
+        }
+        let mut out = vec![0u8; (cw * ch * 4) as usize];
+        for row in 0..ch {
+            let src_off = (((y0 + row) * fw + x0) * 4) as usize;
+            let dst_off = (row * cw * 4) as usize;
+            let len = (cw * 4) as usize;
+            out[dst_off..dst_off + len].copy_from_slice(&rgba[src_off..src_off + len]);
+        }
+        Some((cw, ch, out))
     }
 
     /// Applies any slider drag inside Standalone Zly Settings cleanly in real time.
@@ -3894,12 +3993,13 @@ impl ZlyApp {
         }
     }
 
-    /// Minimizes ANY external Windows app with our genuine 12x24 curved macOS Genie funnel
+    /// Minimizes ANY external Windows app with our genuine 20x40 curved Pour-Into-Dock Quartz Genie
     /// pulling a crisp live GPU snapshot of that window straight down into its Dock icon!
     fn trigger_external_genie_minimize(&mut self, hwnd_raw: isize, dock_item_idx: Option<usize>) {
         if hwnd_raw == 0 {
             return;
         }
+        self.last_genie_hwnd = (hwnd_raw, Instant::now());
         if let Some(wc) = &mut self.win_chrome {
             wc.set_shown(false);
         }
@@ -3909,13 +4009,103 @@ impl ZlyApp {
         }
 
         let metrics = Win32Shell::primary_monitor_metrics();
-        let Some([wx, wy, ww, wh]) = Win32Shell::window_extended_frame_bounds(hwnd_raw) else {
+        let Some([wx, wy, ww, wh]) = Win32Shell::window_extended_frame_bounds(hwnd_raw)
+            .or_else(|| self.last_window_rects.get(&hwnd_raw).copied())
+        else {
             Win32Shell::minimize_window_instant(hwnd_raw);
             return;
         };
 
-        // Compute normalized target X on the Dock for this app's icon!
-        let target_dock_x_norm = if let (Some(idx), Some(dk)) = (dock_item_idx, &self.dock) {
+        let target_dock_x_norm = self.dock_target_x_norm_for(hwnd_raw, dock_item_idx, metrics);
+
+        // Grab crisp live snapshot of the window BEFORE minimizing it (with instant cached-frame fallback!)
+        let snap = zly_win32::LiveBackdropCapturer::new()
+            .and_then(|mut cap| cap.capture_region(wx, wy, ww as u32, wh as u32))
+            .or_else(|| {
+                self.last_monitor_frame
+                    .as_ref()
+                    .and_then(|f| Self::crop_window_from_frame(f, metrics, [wx, wy, ww, wh]))
+            });
+
+        if let Some((sw, sh, rgba)) = snap {
+            self.start_genie_overlay_animation(
+                [wx, wy, ww, wh],
+                metrics,
+                target_dock_x_norm,
+                sw,
+                sh,
+                &rgba,
+                Some(hwnd_raw),
+            );
+        } else {
+            Win32Shell::minimize_window_instant(hwnd_raw);
+        }
+    }
+
+    /// Global `EVENT_SYSTEM_MINIMIZESTART` handler: plays our 20x40 Pour-Into-Dock Quartz Genie
+    /// whenever ANY app, browser, Explorer window, file, or software is minimized via its `-` button,
+    /// `Win+Down`, `Win+D`, or shortcut!
+    fn trigger_global_minimize_genie(&mut self, hwnd_raw: isize) {
+        if hwnd_raw == 0 || !self.state.settings.enable_genie_animation || self.game_yield_active {
+            return;
+        }
+        if self.all_zly_hwnds().contains(&hwnd_raw) {
+            return;
+        }
+        // Debounce if Dock click already started Genie for this exact HWND
+        if self.last_genie_hwnd.0 == hwnd_raw
+            && self.last_genie_hwnd.1.elapsed() < Duration::from_millis(550)
+        {
+            return;
+        }
+        self.last_genie_hwnd = (hwnd_raw, Instant::now());
+
+        let metrics = Win32Shell::primary_monitor_metrics();
+        let Some([wx, wy, ww, wh]) = self
+            .last_window_rects
+            .get(&hwnd_raw)
+            .copied()
+            .or_else(|| Win32Shell::window_extended_frame_bounds(hwnd_raw))
+        else {
+            return;
+        };
+        if ww < 140 || wh < 100 {
+            return;
+        }
+
+        let target_dock_x_norm = self.dock_target_x_norm_for(hwnd_raw, None, metrics);
+
+        // Prefer 0ms crop from cached pre-minimize monitor frame so hardware-accelerated Electron /
+        // Chrome / Antigravity / Explorer windows are captured cleanly BEFORE Windows hides them!
+        let snap = self
+            .last_monitor_frame
+            .as_ref()
+            .and_then(|f| Self::crop_window_from_frame(f, metrics, [wx, wy, ww, wh]))
+            .or_else(|| {
+                zly_win32::LiveBackdropCapturer::new()
+                    .and_then(|mut cap| cap.capture_region(wx, wy, ww as u32, wh as u32))
+            });
+
+        if let Some((sw, sh, rgba)) = snap {
+            self.start_genie_overlay_animation(
+                [wx, wy, ww, wh],
+                metrics,
+                target_dock_x_norm,
+                sw,
+                sh,
+                &rgba,
+                None,
+            );
+        }
+    }
+
+    fn dock_target_x_norm_for(
+        &self,
+        hwnd_raw: isize,
+        dock_item_idx: Option<usize>,
+        metrics: MonitorMetrics,
+    ) -> f32 {
+        if let (Some(idx), Some(dk)) = (dock_item_idx, &self.dock) {
             let sf = dk.window.scale_factor() as f32;
             let icon_screen_x = dk.pos_phys[0] as f32 + self.dock_state.icon_center_x(idx) * sf;
             ((icon_screen_x - metrics.mon_x as f32) / metrics.mon_w.max(1) as f32).clamp(0.10, 0.90)
@@ -3931,18 +4121,24 @@ impl ZlyApp {
             ((icon_screen_x - metrics.mon_x as f32) / metrics.mon_w.max(1) as f32).clamp(0.10, 0.90)
         } else {
             0.5
-        };
+        }
+    }
 
-        // Grab crisp live snapshot of the window BEFORE minimizing it!
-        let snap = zly_win32::LiveBackdropCapturer::new()
-            .and_then(|mut cap| cap.capture_region(wx, wy, ww as u32, wh as u32));
-
-        if let (Some((sw, sh, rgba)), Some(core), Some(go)) =
-            (snap, &mut self.gpu_core, &mut self.genie_overlay)
-        {
+    #[allow(clippy::too_many_arguments)]
+    fn start_genie_overlay_animation(
+        &mut self,
+        [wx, wy, ww, wh]: [i32; 4],
+        metrics: MonitorMetrics,
+        target_dock_x_norm: f32,
+        sw: u32,
+        sh: u32,
+        rgba: &[u8],
+        minimize_hwnd_after: Option<isize>,
+    ) {
+        if let (Some(core), Some(go)) = (&mut self.gpu_core, &mut self.genie_overlay) {
             let sf = go.window.scale_factor() as f32;
             core.renderer
-                .upload_genie_snapshot(&core.device, &core.queue, sw, sh, &rgba);
+                .upload_genie_snapshot(&core.device, &core.queue, sw, sh, rgba);
             let win_rect = [
                 (wx - metrics.mon_x) as f32,
                 (wy - metrics.mon_y) as f32,
@@ -3954,8 +4150,6 @@ impl ZlyApp {
                 target_dock_x_norm,
                 progress: 0.002,
             });
-            // Pre-render Frame 0 (exact 1:1 match to the real window) & uncloak BEFORE minimizing
-            // the real HWND with `DWMWA_TRANSITIONS_FORCEDISABLED = 1` -> ZERO double-window ghost!
             go.scene.quads.clear();
             go.scene.icon_sprites.clear();
             go.scene.preview_sprite = None;
@@ -3968,14 +4162,16 @@ impl ZlyApp {
                 rect: win_rect,
                 uv_rect: [0.0, 0.0, 1.0, 1.0],
                 clip_rect: FULL_CLIP,
-                params: [10.0 * sf, 1.0, 1.0, 0.0], // params.z = 1.0 -> exact per-window S-curve Genie!
+                params: [10.0 * sf, 1.0, 1.0, 0.0],
             });
             go.render_and_present(core);
             go.set_shown(true);
-            Win32Shell::minimize_window_instant(hwnd_raw);
+            if let Some(h) = minimize_hwnd_after {
+                Win32Shell::minimize_window_instant(h);
+            }
             go.window.request_redraw();
-        } else {
-            Win32Shell::minimize_window_instant(hwnd_raw);
+        } else if let Some(h) = minimize_hwnd_after {
+            Win32Shell::minimize_window_instant(h);
         }
     }
 
@@ -3995,9 +4191,6 @@ impl ZlyApp {
         let was_open = self.cc.as_ref().is_some_and(|w| w.visible);
         self.close_all_top_popovers();
         if !was_open {
-            let (vol, muted) = Win32Shell::get_master_volume();
-            self.cc_state.volume = vol;
-            self.cc_state.muted = muted;
             self.cc_scale.snap_to(0.94);
             self.cc_scale.set_target(1.0);
             self.cc_opacity.snap_to(0.0);
@@ -4314,19 +4507,86 @@ impl ZlyApp {
 impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: ZlyUserEvent) {
         match event {
-            ZlyUserEvent::ToggleSpotlightHotkey => {
-                self.toggle_spotlight();
+            ZlyUserEvent::ChordAction(act) => match act {
+                HotkeyActionId::ToggleSpotlight => self.toggle_spotlight(),
+                HotkeyActionId::OpenSettings => self.toggle_settings_window(),
+                HotkeyActionId::TakeScreenshot => self.take_screenshot_action(),
+                HotkeyActionId::ToggleScreenRecord => self.toggle_screen_recorder(),
+                HotkeyActionId::ToggleKeepAwake => self.toggle_keep_awake(),
+                HotkeyActionId::OpenTerminal => Self::open_terminal_action(),
+                HotkeyActionId::OpenCmd => Self::open_cmd_action(),
+                HotkeyActionId::ToggleSwitcher => self.toggle_switcher(),
+                HotkeyActionId::ToggleSystemMonitor => self.toggle_health_popover(),
+                HotkeyActionId::ToggleNetworkPopover => self.toggle_network_popover(),
+                HotkeyActionId::ToggleAudioPopover => self.toggle_audio_popover(),
+                HotkeyActionId::CloseActiveTab => GlobalChordEngine::send_close_active_tab(),
+                HotkeyActionId::CloseActiveWindow => {
+                    if self.last_external_fg_hwnd != 0 {
+                        Win32Shell::close_external_window(self.last_external_fg_hwnd);
+                    }
+                }
+                HotkeyActionId::MinimizeAllWindows => {
+                    let hwnds = self.all_zly_hwnds();
+                    Win32Shell::minimize_all_user_windows(&hwnds);
+                }
+                HotkeyActionId::EmergencyQuit => self.quit_shell(event_loop),
+            },
+            ZlyUserEvent::ChordRecorded(chord) => {
+                let Some(target_action) = self.settings_win_state.recording_hotkey.take() else {
+                    return;
+                };
+                self.chord_engine.set_recording(false);
+                if chord.is_empty() {
+                    self.settings_win_dirty = true;
+                    return;
+                }
+                // Live conflict detection against ALL other Zly shortcuts!
+                if let Some(other) = self
+                    .hotkeys
+                    .iter()
+                    .find(|b| b.action != target_action && b.chord == chord)
+                {
+                    self.settings_win_state.hotkey_warning = Some(format!(
+                        "Conflict: '{}' is already bound to {}",
+                        chord.format_human(),
+                        other.action.label()
+                    ));
+                    self.settings_win_dirty = true;
+                    if let Some(sw) = &self.settings_win
+                        && sw.visible
+                    {
+                        sw.window.request_redraw();
+                    }
+                    return;
+                }
+                // Live warning if chord collides with critical OS/browser shortcuts
+                self.settings_win_state.hotkey_warning = chord.os_conflict_warning().map(|w| {
+                    format!("Bound '{}' — Note: {}", chord.format_human(), w)
+                });
+                if let Some(slot) = self.hotkeys.iter_mut().find(|b| b.action == target_action) {
+                    slot.chord = chord;
+                } else {
+                    self.hotkeys.push(HotkeyBinding {
+                        action: target_action,
+                        chord,
+                    });
+                }
+                save_hotkeys(&self.hotkeys);
+                self.chord_engine.update_bindings(self.hotkeys.clone());
+                self.settings_win_dirty = true;
+                if let Some(sw) = &self.settings_win
+                    && sw.visible
+                {
+                    sw.window.request_redraw();
+                }
             }
-            ZlyUserEvent::ToggleSwitcherHotkey => {
-                self.toggle_switcher();
+            ZlyUserEvent::ExternalMinimizeStarted(hwnd_raw) => {
+                self.trigger_global_minimize_genie(hwnd_raw);
             }
             ZlyUserEvent::DesktopRightClick(px, py) => {
                 if self.state.settings.enable_desktop_context_menu && !self.game_yield_active {
                     self.open_desktop_context_menu(px, py);
                 }
-            }
-            ZlyUserEvent::EmergencyQuit => {
-                self.quit_shell(event_loop);
             }
         }
     }
@@ -4830,14 +5090,28 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         self.topbar_state.active_app = Win32Shell::foreground_app_name(&zly_hwnds);
         self.topbar_state.status = Win32Shell::system_status();
         self.topbar_state.health = self.health_sampler.sample();
+        let init_gpu = self.nvml.as_ref().map(|n| n.sample()).unwrap_or_default();
+        self.topbar_state.gpu = init_gpu.clone();
+        self.topbar_state.ping = self.ping_monitor.latest();
         self.health_pop_state.metrics = self.topbar_state.health;
+        self.health_pop_state.gpu = init_gpu;
         let (vol, muted) = Win32Shell::get_master_volume();
         self.topbar_state.volume_pct = (vol * 100.0).round() as u8;
         self.topbar_state.volume_muted = muted;
-        self.cc_state.volume = vol;
-        self.cc_state.muted = muted;
         let running = Win32Shell::list_running_apps(&zly_hwnds);
+        for app in &running {
+            if !app.is_minimized
+                && let Some(r) = Win32Shell::window_extended_frame_bounds(app.hwnd)
+            {
+                self.last_window_rects.insert(app.hwnd, r);
+            }
+        }
         self.dock_state.sync_running_apps(&running, &self.state.settings);
+        if self.state.settings.dock_app_harmony
+            && Win32Shell::is_external_window_maximized(&zly_hwnds)
+        {
+            self.dock_state.set_app_harmony_active(true);
+        }
 
         // Render Frame 1 offscreen on active windows, THEN uncloak & show -> ZERO startup white flash!
         let time_sec = self.state.start_time.elapsed().as_secs_f32();
@@ -5083,17 +5357,38 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 }
             }
         }
-        // 0f. Live 1.0s System Health Telemetry Sampler (CPU%, RAM%, Net ↓/↑, Uptime)
+        // 0f. Live 1.0s System Hardware Telemetry Sampler (CPU%, RAM%, NVML GPU/VRAM/Temp/Fan/Power, Ping/Jitter, Recorder timer)
         if !self.game_yield_active && self.last_health_poll.elapsed() >= Duration::from_secs(1) {
             self.last_health_poll = Instant::now();
             let m = self.health_sampler.sample();
+            let gpu = self.nvml.as_ref().map(|n| n.sample()).unwrap_or_default();
+            let ping = self.ping_monitor.latest();
+            let rec_on = self.recorder.is_recording();
+            let rec_secs = self.recorder.elapsed_secs();
+
             self.topbar_state.health = m;
+            self.topbar_state.gpu = gpu.clone();
+            self.topbar_state.ping = ping;
+            self.topbar_state.recording_active = rec_on;
+            self.topbar_state.recording_secs = rec_secs;
+
             self.health_pop_state.metrics = m;
-            if self.state.settings.show_topbar_health {
+            self.health_pop_state.gpu = gpu;
+            self.net_pop_state.ping = ping;
+            self.net_pop_state.net_down_kbps = m.net_down_kbps;
+            self.net_pop_state.net_up_kbps = m.net_up_kbps;
+
+            if self.state.settings.show_topbar_health
+                || self.state.settings.show_topbar_net
+                || rec_on
+            {
                 self.topbar_dirty = true;
             }
             if self.health_pop.as_ref().is_some_and(|w| w.visible) {
                 self.health_pop_dirty = true;
+            }
+            if self.net_pop.as_ref().is_some_and(|w| w.visible) {
+                self.net_pop_dirty = true;
             }
         }
         // 0g. 144Hz Smooth Drag for Standalone Zly Settings Window
@@ -5180,15 +5475,18 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                     self.topbar_state.status = sys_st;
                     self.topbar_state.volume_pct = vol_pct;
                     self.topbar_state.volume_muted = muted;
-                    if self.cc_state.dragging_slider != Some(CcDragSlider::Volume) {
-                        self.cc_state.volume = vol;
-                        self.cc_state.muted = muted;
-                    }
                     self.topbar_dirty = true;
                 }
 
+                let running = Win32Shell::list_running_apps(&hwnds);
+                for app in &running {
+                    if !app.is_minimized
+                        && let Some(r) = Win32Shell::window_extended_frame_bounds(app.hwnd)
+                    {
+                        self.last_window_rects.insert(app.hwnd, r);
+                    }
+                }
                 if self.state.settings.show_dock {
-                    let running = Win32Shell::list_running_apps(&hwnds);
                     let prev_len = self.dock_state.items.len();
                     self.dock_state
                         .sync_running_apps(&running, &self.state.settings);
@@ -5224,7 +5522,10 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 self.audio_pop_dirty = true;
             }
 
-            let any_glass_visible = self.state.settings.any_live_glass()
+            let need_backdrop_capture = self.state.settings.any_live_glass()
+                || self.state.settings.dock_app_harmony
+                || self.state.settings.enable_genie_animation;
+            let any_glass_visible = need_backdrop_capture
                 && (self.spotlight.as_ref().is_some_and(|w| w.visible && !self.state.is_minimized)
                     || self.topbar.as_ref().is_some_and(|w| w.visible)
                     || self.dock.as_ref().is_some_and(|w| w.visible)
@@ -5249,6 +5550,8 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                     frame.height,
                     &frame.rgba,
                 );
+                // Cache latest full-monitor frame for instant 0ms global Quartz Genie crops!
+                self.last_monitor_frame = Some((frame.width, frame.height, frame.rgba));
                 self.mark_all_dirty();
                 uploaded_backdrop = true;
             }
@@ -5322,10 +5625,10 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             false
         };
 
-        // 5b. Advance live 12x24 curved macOS Genie minimize funnel for external apps!
+        // 5b. Advance live 20x40 curved Pour-Into-Dock Quartz Genie animation for external apps!
         let mut genie_animating = false;
         if let Some(g) = &mut self.active_genie {
-            g.progress += dock_dt * 2.75; // ~360ms silky macOS Genie funnel pull into Dock!
+            g.progress += dock_dt * 2.35; // ~425ms authentic curved macOS Quartz Genie pour into Dock!
             if g.progress >= 1.0 {
                 self.active_genie = None;
                 if let Some(go) = &mut self.genie_overlay {
@@ -5626,6 +5929,13 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         // Route Standalone Zly Settings Window events (completely separate from Spotlight!)
         if self.settings_win.as_ref().is_some_and(|w| w.window.id() == id) {
             match event {
+                WindowEvent::Focused(false) => {
+                    if self.settings_win_state.recording_hotkey.is_some() {
+                        self.settings_win_state.recording_hotkey = None;
+                        self.chord_engine.set_recording(false);
+                        self.settings_win_dirty = true;
+                    }
+                }
                 WindowEvent::CursorMoved { position, .. } => {
                     if let Some(sf) = self.settings_win.as_ref().map(|sw| sw.window.scale_factor() as f32) {
                         let lx = position.x as f32 / sf;
@@ -5681,6 +5991,8 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                     if let Some(act) = self.settings_win_state.hit_test(lx, ly) {
                         match act {
                             SettingsWinAction::CloseWindow => {
+                                self.settings_win_state.recording_hotkey = None;
+                                self.chord_engine.set_recording(false);
                                 if let Some(sw) = &mut self.settings_win {
                                     sw.set_shown(false);
                                 }
@@ -5771,16 +6083,6 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                 self.dock_hit_region = None;
                                 self.mark_all_dirty();
                             }
-                            SettingsWinAction::ToggleDockSettings => {
-                                self.state.settings.show_dock_settings = !self.state.settings.show_dock_settings;
-                                save_settings(&self.state.settings);
-                                let hwnds = self.all_zly_hwnds();
-                                let running = Win32Shell::list_running_apps(&hwnds);
-                                self.dock_state.sync_running_apps(&running, &self.state.settings);
-                                self.sync_dock_window_bounds();
-                                self.dock_hit_region = None;
-                                self.mark_all_dirty();
-                            }
                             SettingsWinAction::RestoreDockItems => {
                                 self.state.settings.hidden_pinned_apps.clear();
                                 self.state.settings.show_dock_spotlight = true;
@@ -5803,6 +6105,11 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                 save_settings(&self.state.settings);
                                 self.mark_all_dirty();
                             }
+                            SettingsWinAction::ToggleTopBarGpu => {
+                                self.state.settings.show_topbar_gpu = !self.state.settings.show_topbar_gpu;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
                             SettingsWinAction::ToggleTopBarNet => {
                                 self.state.settings.show_topbar_net = !self.state.settings.show_topbar_net;
                                 save_settings(&self.state.settings);
@@ -5810,6 +6117,30 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                             }
                             SettingsWinAction::ToggleTopBarMedia => {
                                 self.state.settings.show_topbar_media = !self.state.settings.show_topbar_media;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleTopBarScreenshot => {
+                                self.state.settings.show_topbar_screenshot =
+                                    !self.state.settings.show_topbar_screenshot;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleTopBarRecorder => {
+                                self.state.settings.show_topbar_recorder =
+                                    !self.state.settings.show_topbar_recorder;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleTopBarKeepAwake => {
+                                self.state.settings.show_topbar_keep_awake =
+                                    !self.state.settings.show_topbar_keep_awake;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleTopBarTerminal => {
+                                self.state.settings.show_topbar_terminal =
+                                    !self.state.settings.show_topbar_terminal;
                                 save_settings(&self.state.settings);
                                 self.mark_all_dirty();
                             }
@@ -5849,10 +6180,79 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                 save_settings(&self.state.settings);
                                 self.mark_all_dirty();
                             }
-                            SettingsWinAction::ToggleTopBarDockBtn => {
-                                self.state.settings.show_topbar_dock_btn = !self.state.settings.show_topbar_dock_btn;
+                            SettingsWinAction::ToggleMonCpu => {
+                                self.state.settings.show_mon_cpu = !self.state.settings.show_mon_cpu;
                                 save_settings(&self.state.settings);
                                 self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleMonGpu => {
+                                self.state.settings.show_mon_gpu = !self.state.settings.show_mon_gpu;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleMonVram => {
+                                self.state.settings.show_mon_vram = !self.state.settings.show_mon_vram;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleMonRam => {
+                                self.state.settings.show_mon_ram = !self.state.settings.show_mon_ram;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleMonTempsFan => {
+                                self.state.settings.show_mon_temps_fan =
+                                    !self.state.settings.show_mon_temps_fan;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleNetSpeed => {
+                                self.state.settings.show_net_speed = !self.state.settings.show_net_speed;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleNetPing => {
+                                self.state.settings.show_net_ping = !self.state.settings.show_net_ping;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleNetWifiList => {
+                                self.state.settings.show_net_wifi_list =
+                                    !self.state.settings.show_net_wifi_list;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleNetBluetooth => {
+                                self.state.settings.show_net_bluetooth =
+                                    !self.state.settings.show_net_bluetooth;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::StartRecordHotkey(action_id) => {
+                                self.settings_win_state.recording_hotkey = Some(action_id);
+                                self.settings_win_state.hotkey_warning = None;
+                                self.chord_engine.set_recording(true);
+                                self.settings_win_dirty = true;
+                            }
+                            SettingsWinAction::ClearHotkey(action_id) => {
+                                self.settings_win_state.recording_hotkey = None;
+                                self.chord_engine.set_recording(false);
+                                if let Some(b) = self.hotkeys.iter_mut().find(|b| b.action == action_id) {
+                                    b.chord = KeyChord::new(Vec::new());
+                                }
+                                save_hotkeys(&self.hotkeys);
+                                self.chord_engine.update_bindings(self.hotkeys.clone());
+                                self.settings_win_state.hotkey_warning = None;
+                                self.settings_win_dirty = true;
+                            }
+                            SettingsWinAction::ResetDefaultHotkeys => {
+                                self.settings_win_state.recording_hotkey = None;
+                                self.chord_engine.set_recording(false);
+                                self.hotkeys = default_hotkeys();
+                                save_hotkeys(&self.hotkeys);
+                                self.chord_engine.update_bindings(self.hotkeys.clone());
+                                self.settings_win_state.hotkey_warning = None;
+                                self.settings_win_dirty = true;
                             }
                             SettingsWinAction::ToggleDesktopMenu => {
                                 self.state.settings.enable_desktop_context_menu =
@@ -5865,7 +6265,10 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                             SettingsWinAction::ToggleGenieAnim => {
                                 self.state.settings.enable_genie_animation =
                                     !self.state.settings.enable_genie_animation;
+                                self.minimize_hook
+                                    .set_enabled(self.state.settings.enable_genie_animation);
                                 save_settings(&self.state.settings);
+                                self.state.sync_backdrop_worker();
                                 self.mark_all_dirty();
                             }
                             SettingsWinAction::ToggleBlockSnapBar => {
@@ -5906,12 +6309,8 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                 Win32Shell::set_launch_at_startup(!cur);
                                 self.mark_all_dirty();
                             }
-                            SettingsWinAction::ToggleCaffeine => {
-                                self.state.settings.caffeine_enabled =
-                                    !self.state.settings.caffeine_enabled;
-                                Win32Extras::set_caffeine(self.state.settings.caffeine_enabled);
-                                save_settings(&self.state.settings);
-                                self.mark_all_dirty();
+                            SettingsWinAction::ToggleKeepAwakeState => {
+                                self.toggle_keep_awake();
                             }
                             SettingsWinAction::PreviewNotification => {
                                 self.push_zly_notification(CapturedNotification {
@@ -5944,7 +6343,11 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                         },
                     ..
                 } => {
-                    if let Some(sw) = &mut self.settings_win {
+                    if self.settings_win_state.recording_hotkey.is_some() {
+                        self.settings_win_state.recording_hotkey = None;
+                        self.chord_engine.set_recording(false);
+                        self.settings_win_dirty = true;
+                    } else if let Some(sw) = &mut self.settings_win {
                         sw.set_shown(false);
                     }
                 }
@@ -5964,6 +6367,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                         self.settings_win_state.build_scene(
                             sf,
                             &self.state.settings,
+                            &self.hotkeys,
                             self.notif_state.do_not_disturb,
                             norm,
                             core.dcomp_supported,
@@ -6116,8 +6520,6 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                     self.audio_pop_state.master_muted = false;
                                     self.topbar_state.volume_pct = (f * 100.0).round() as u8;
                                     self.topbar_state.volume_muted = false;
-                                    self.cc_state.volume = f;
-                                    self.cc_state.muted = false;
                                     Win32Shell::set_master_volume(f);
                                     self.topbar_dirty = true;
                                 }
@@ -6162,7 +6564,6 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                 let m = Win32Shell::toggle_master_mute();
                                 self.audio_pop_state.master_muted = m;
                                 self.topbar_state.volume_muted = m;
-                                self.cc_state.muted = m;
                                 self.mark_all_dirty();
                             }
                             AudioAction::SetMasterSlider => {
@@ -6288,38 +6689,15 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                     let [lx, ly] = self.health_pop_state.cursor_log;
                     if let Some(act) = self.health_pop_state.hit_test(lx, ly) {
                         match act {
-                            HealthAction::ToggleCaffeine => {
-                                self.state.settings.caffeine_enabled =
-                                    !self.state.settings.caffeine_enabled;
-                                Win32Extras::set_caffeine(self.state.settings.caffeine_enabled);
-                                save_settings(&self.state.settings);
-                                self.mark_all_dirty();
-                            }
                             HealthAction::OpenTaskManager => {
                                 if let Some(w) = &mut self.health_pop {
                                     w.set_shown(false);
                                 }
                                 Win32Extras::open_task_manager();
                             }
-                            HealthAction::OpenSnippingTool => {
-                                if let Some(w) = &mut self.health_pop {
-                                    w.set_shown(false);
-                                }
-                                Win32Extras::open_snipping_tool();
-                            }
-                            HealthAction::OpenTerminal => {
-                                if let Some(w) = &mut self.health_pop {
-                                    w.set_shown(false);
-                                }
-                                let _ = std::process::Command::new("wt.exe")
-                                    .spawn()
-                                    .or_else(|_| std::process::Command::new("powershell.exe").spawn());
-                            }
-                            HealthAction::OpenWindowsSettings => {
-                                if let Some(w) = &mut self.health_pop {
-                                    w.set_shown(false);
-                                }
-                                Win32Extras::open_windows_settings("");
+                            HealthAction::OpenCustomize => {
+                                self.settings_win_state.section = SettingsSection::ModuleUi;
+                                self.show_settings_window();
                             }
                         }
                     }
@@ -6682,15 +7060,6 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                     self.cc_state.hovered = true;
                     if let Some(drag) = self.cc_state.dragging_slider {
                         match drag {
-                            CcDragSlider::Volume => {
-                                let f = ControlCenterState::slider_frac(self.cc_state.vol_track, lx);
-                                self.cc_state.volume = f;
-                                self.cc_state.muted = false;
-                                self.topbar_state.volume_pct = (f * 100.0).round() as u8;
-                                self.topbar_state.volume_muted = false;
-                                Win32Shell::set_master_volume(f);
-                                self.topbar_dirty = true;
-                            }
                             CcDragSlider::GlobalLiquid => {
                                 let f = ControlCenterState::slider_frac(self.cc_state.global_liq_track, lx);
                                 self.state.settings.liquid_percent = (f * 100.0).round() as u8;
@@ -6705,11 +7074,11 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                 self.state.sync_backdrop_worker();
                                 self.mark_all_dirty();
                             }
-                            CcDragSlider::DockSize => {
-                                let f = ControlCenterState::slider_frac(self.cc_state.dock_size_track, lx);
-                                self.state.settings.dock_icon_size = (36.0 + f * 32.0).round() as u8;
+                            CcDragSlider::TopBarLiquid => {
+                                let f = ControlCenterState::slider_frac(self.cc_state.topbar_liq_track, lx);
+                                self.state.settings.topbar_glass_percent = (f * 100.0).round() as u8;
                                 save_settings(&self.state.settings);
-                                self.sync_dock_window_bounds();
+                                self.state.sync_backdrop_worker();
                                 self.mark_all_dirty();
                             }
                         }
@@ -6738,24 +7107,6 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                     let [lx, ly] = self.cc_state.cursor_log;
                     if let Some(act) = self.cc_state.hit_test(lx, ly) {
                         match act {
-                            ControlCenterAction::ToggleMute => {
-                                let m = Win32Shell::toggle_master_mute();
-                                self.cc_state.muted = m;
-                                self.topbar_state.volume_muted = m;
-                                self.cc_dirty = true;
-                                self.topbar_dirty = true;
-                            }
-                            ControlCenterAction::SetVolumeSlider => {
-                                self.cc_state.dragging_slider = Some(CcDragSlider::Volume);
-                                let f = ControlCenterState::slider_frac(self.cc_state.vol_track, lx);
-                                self.cc_state.volume = f;
-                                self.cc_state.muted = false;
-                                self.topbar_state.volume_pct = (f * 100.0).round() as u8;
-                                self.topbar_state.volume_muted = false;
-                                Win32Shell::set_master_volume(f);
-                                self.cc_dirty = true;
-                                self.topbar_dirty = true;
-                            }
                             ControlCenterAction::SetGlobalLiquidSlider => {
                                 self.cc_state.dragging_slider = Some(CcDragSlider::GlobalLiquid);
                                 let f = ControlCenterState::slider_frac(self.cc_state.global_liq_track, lx);
@@ -6772,18 +7123,18 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                 self.state.sync_backdrop_worker();
                                 self.mark_all_dirty();
                             }
-                            ControlCenterAction::SetDockSizeSlider => {
-                                self.cc_state.dragging_slider = Some(CcDragSlider::DockSize);
-                                let f = ControlCenterState::slider_frac(self.cc_state.dock_size_track, lx);
-                                self.state.settings.dock_icon_size = (36.0 + f * 32.0).round() as u8;
+                            ControlCenterAction::SetTopBarLiquidSlider => {
+                                self.cc_state.dragging_slider = Some(CcDragSlider::TopBarLiquid);
+                                let f = ControlCenterState::slider_frac(self.cc_state.topbar_liq_track, lx);
+                                self.state.settings.topbar_glass_percent = (f * 100.0).round() as u8;
                                 save_settings(&self.state.settings);
-                                self.sync_dock_window_bounds();
+                                self.state.sync_backdrop_worker();
                                 self.mark_all_dirty();
                             }
                             ControlCenterAction::SetUnifiedTheme(theme) => {
                                 self.apply_unified_theme(theme);
                             }
-                            ControlCenterAction::ToggleFullWidthDock => {
+                            ControlCenterAction::CycleDockStyle => {
                                 self.state.settings.dock_style =
                                     self.state.settings.dock_style.cycle_next();
                                 save_settings(&self.state.settings);
@@ -6792,11 +7143,16 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                 self.dock_hit_region = None;
                                 self.mark_all_dirty();
                             }
-                            ControlCenterAction::ToggleCaffeine => {
-                                self.state.settings.caffeine_enabled =
-                                    !self.state.settings.caffeine_enabled;
-                                Win32Extras::set_caffeine(self.state.settings.caffeine_enabled);
+                            ControlCenterAction::ToggleAppHarmony => {
+                                self.state.settings.dock_app_harmony =
+                                    !self.state.settings.dock_app_harmony;
+                                if !self.state.settings.dock_app_harmony {
+                                    self.dock_state.set_app_harmony_active(false);
+                                }
                                 save_settings(&self.state.settings);
+                                self.state.sync_backdrop_worker();
+                                self.sync_dock_window_bounds();
+                                self.dock_hit_region = None;
                                 self.mark_all_dirty();
                             }
                             ControlCenterAction::ToggleExternalBorders => {
@@ -7054,7 +7410,6 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                             TopBarAction::ToggleAudioPopover => {
                                 let m = Win32Shell::toggle_master_mute();
                                 self.topbar_state.volume_muted = m;
-                                self.cc_state.muted = m;
                                 self.audio_pop_state.master_muted = m;
                                 self.mark_all_dirty();
                             }
@@ -7081,6 +7436,10 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                             TopBarAction::ToggleAudioPopover => self.toggle_audio_popover(),
                             TopBarAction::ToggleHealthPopover => self.toggle_health_popover(),
                             TopBarAction::ToggleSwitcher => self.toggle_switcher(),
+                            TopBarAction::TakeScreenshot => self.take_screenshot_action(),
+                            TopBarAction::ToggleScreenRecord => self.toggle_screen_recorder(),
+                            TopBarAction::ToggleKeepAwake => self.toggle_keep_awake(),
+                            TopBarAction::OpenTerminal => Self::open_terminal_action(),
                             TopBarAction::MediaPrev => Win32Extras::send_media_key(0),
                             TopBarAction::MediaPlayPause => Win32Extras::send_media_key(1),
                             TopBarAction::MediaNext => Win32Extras::send_media_key(2),
@@ -8298,6 +8657,8 @@ fn main() {
     let mut screenshot_audio: Option<PathBuf> = None;
     let mut screenshot_health: Option<PathBuf> = None;
     let mut screenshot_power: Option<PathBuf> = None;
+    let mut screenshot_genie: Option<PathBuf> = None;
+    let mut genie_progress_override: f32 = 0.55;
     let mut dock_style_override: Option<DockStyle> = None;
     let mut settings_section_override: Option<SettingsSection> = None;
     let mut initial_query: Option<String> = None;
@@ -8369,6 +8730,16 @@ fn main() {
                 screenshot_power = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--screenshot-genie" if i + 1 < args.len() => {
+                screenshot_genie = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--genie-progress" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse::<f32>() {
+                    genie_progress_override = v.clamp(0.0, 0.99);
+                }
+                i += 2;
+            }
             "--full-width-dock" => {
                 dock_style_override = Some(DockStyle::FullWidthFlat);
                 i += 1;
@@ -8385,8 +8756,9 @@ fn main() {
                 settings_section_override = match args[i + 1].as_str() {
                     "dock" | "1" => Some(SettingsSection::Dock),
                     "topbar" | "2" => Some(SettingsSection::TopBar),
-                    "desktop" | "3" => Some(SettingsSection::DesktopWindows),
-                    "system" | "4" => Some(SettingsSection::System),
+                    "moduleui" | "modules" | "3" => Some(SettingsSection::ModuleUi),
+                    "shortcuts" | "keys" | "4" => Some(SettingsSection::Shortcuts),
+                    "system" | "5" => Some(SettingsSection::System),
                     _ => Some(SettingsSection::Appearance),
                 };
                 i += 2;
@@ -8482,6 +8854,93 @@ fn main() {
     let roots = platform.default_user_roots();
     let snap = snapshot_path();
 
+    // Offscreen visual audit: 20x40 Pour-Into-Dock Quartz Genie Animation Frame
+    if let Some(out_png) = screenshot_genie {
+        let w = 1280u32;
+        let h = 720u32;
+        let scale = 1.0f32;
+        let prog = genie_progress_override;
+        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
+            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
+                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
+            }
+            // Synthesize a crisp dark IDE-style app window snapshot for visual curvature verification
+            let sw = 640u32;
+            let sh = 420u32;
+            let mut snap = vec![0u8; (sw * sh * 4) as usize];
+            for y in 0..sh {
+                for x in 0..sw {
+                    let i = ((y * sw + x) * 4) as usize;
+                    let is_hdr = y < 34;
+                    let is_side = x < 140 && y >= 34;
+                    let is_border = x < 2 || y < 2 || x + 2 >= sw || y + 2 >= sh;
+                    let is_grid = (x % 40 == 0 || y % 40 == 0) && y >= 34 && x >= 140;
+                    let (r, g, b) = if is_border {
+                        (0x3F, 0x3F, 0x48)
+                    } else if is_hdr {
+                        (0x1C, 0x1C, 0x22)
+                    } else if is_side {
+                        (0x14, 0x14, 0x18)
+                    } else if is_grid {
+                        (0x22, 0x22, 0x2A)
+                    } else {
+                        (0x10, 0x10, 0x14)
+                    };
+                    snap[i] = r;
+                    snap[i + 1] = g;
+                    snap[i + 2] = b;
+                    snap[i + 3] = 255;
+                }
+            }
+            // Traffic-light dots on synthetic app titlebar so user can verify top stays crisp & un-squashed!
+            for (di, (cr, cg, cb)) in [(255, 95, 86), (255, 189, 46), (39, 201, 63)].into_iter().enumerate() {
+                let cx = 20 + di as i32 * 18;
+                let cy = 17i32;
+                for dy in -5..=5 {
+                    for dx in -5..=5 {
+                        if dx * dx + dy * dy <= 25 {
+                            let px = (cx + dx) as u32;
+                            let py = (cy + dy) as u32;
+                            let i = ((py * sw + px) * 4) as usize;
+                            snap[i] = cr;
+                            snap[i + 1] = cg;
+                            snap[i + 2] = cb;
+                        }
+                    }
+                }
+            }
+            renderer.upload_genie_snapshot(device, queue, sw, sh, &snap);
+
+            let mut scene = UiScene::default();
+            scene.scale_factor = scale;
+            scene.clear_color = [0.005, 0.005, 0.007, 1.0];
+            scene.win_rect_norm = [0.0, 0.0, 1.0, 1.0];
+            scene.win_anim = [1.0, 1.0, prog, 0.56];
+            scene.quads.push(UiQuad::backdrop_preview(w as f32, h as f32));
+            // Subtle target Dock indicator at bottom center-right (0.56)
+            scene.quads.push(UiQuad::glass_capsule(
+                360.0,
+                666.0,
+                560.0,
+                48.0,
+                16.0,
+                srgb_rgba(0x14, 0x14, 0x18, 0.85),
+                srgb_rgba(0xFF, 0xFF, 0xFF, 0.14),
+                1.0,
+                1.0,
+            ));
+            scene.genie_sprite = Some(UiSprite {
+                rect: [220.0, 70.0, 740.0, 480.0],
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                clip_rect: FULL_CLIP,
+                params: [12.0, 1.0, 1.0, 0.0],
+            });
+            scene
+        })
+        .expect("render genie audit PNG");
+        return;
+    }
+
     // Offscreen visual audit: Standalone Dedicated Zly Settings Window
     if let Some(out_png) = screenshot_settings_win {
         let scale = 2.0f32;
@@ -8491,25 +8950,33 @@ fn main() {
         if let Some(sec) = settings_section_override {
             sw.section = sec;
         }
+        let audit_hotkeys = load_hotkeys();
         render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
             if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
                 renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
             }
             let mut scene = UiScene::default();
-            sw.build_scene(scale, &settings, false, [0.18, 0.14, 0.64, 0.72], false, 0.0, 1.0, 1.0, &mut scene);
+            sw.build_scene(scale, &settings, &audit_hotkeys, false, [0.18, 0.14, 0.64, 0.72], false, 0.0, 1.0, 1.0, &mut scene);
             scene
         })
         .expect("render settings window audit PNG");
         return;
     }
 
-    // Offscreen visual audit: Dedicated Wi-Fi & Bluetooth Popover
+    // Offscreen visual audit: Dedicated Wi-Fi, Ping & Bluetooth Popover
     if let Some(out_png) = screenshot_network {
         let scale = 2.0f32;
         let w = (NET_W_LOGICAL * scale) as u32;
         let h = (NET_H_LOGICAL * scale) as u32;
         let mut np = NetworkPopoverState::new();
         np.refresh();
+        np.net_down_kbps = 1840.0;
+        np.net_up_kbps = 260.0;
+        np.ping = zly_win32::PingTelemetry {
+            ping_ms: Some(14),
+            jitter_ms: Some(2),
+            online: true,
+        };
         render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
             if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
                 renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
@@ -8550,14 +9017,16 @@ fn main() {
         return;
     }
 
-    // Offscreen visual audit: System Health & Utilities Popover
+    // Offscreen visual audit: Pure Hardware System Monitor Popover (Real NVML GPU!)
     if let Some(out_png) = screenshot_health {
         let scale = 2.0f32;
         let w = (HEALTH_W_LOGICAL * scale) as u32;
         let h = (HEALTH_H_LOGICAL * scale) as u32;
         let mut sampler = SystemHealthSampler::new();
+        let nvml = NvmlSampler::try_new();
         let mut hp = HealthPopoverState::new();
         hp.metrics = sampler.sample();
+        hp.gpu = nvml.as_ref().map(|n| n.sample()).unwrap_or_default();
         render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
             if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
                 renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
@@ -8598,8 +9067,15 @@ fn main() {
         let h = (TOPBAR_H_LOGICAL * scale) as u32;
         let mut tb = TopBarState::new(log_w);
         let mut sampler = SystemHealthSampler::new();
-        tb.active_app = "Obsidian".to_owned();
+        let nvml = NvmlSampler::try_new();
+        tb.active_app = "Antigravity IDE".to_owned();
         tb.health = sampler.sample();
+        tb.gpu = nvml.as_ref().map(|n| n.sample()).unwrap_or_default();
+        tb.ping = zly_win32::PingTelemetry {
+            ping_ms: Some(14),
+            jitter_ms: Some(2),
+            online: true,
+        };
         tb.hovered = true;
         tb.cursor_log = [log_w - 220.0, 14.0];
         render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
@@ -8627,7 +9103,6 @@ fn main() {
         let w = (CC_W_LOGICAL * scale) as u32;
         let h = (CC_H_LOGICAL * scale) as u32;
         let mut cc = ControlCenterState::new();
-        cc.volume = 0.72;
         render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
             if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
                 renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
@@ -8999,19 +9474,22 @@ fn main() {
         .build()
         .expect("create event loop");
     event_loop.set_control_flow(ControlFlow::Wait);
-    let proxy_spot = event_loop.create_proxy();
-    let proxy_sw = event_loop.create_proxy();
-    let proxy_quit = event_loop.create_proxy();
+    let hotkeys = load_hotkeys();
+    let proxy_chord = event_loop.create_proxy();
+    let proxy_min = event_loop.create_proxy();
     let proxy_rclick = event_loop.create_proxy();
-    let hotkey = Win32Shell::spawn_global_hotkey_listener(
-        move || {
-            let _ = proxy_spot.send_event(ZlyUserEvent::ToggleSpotlightHotkey);
-        },
-        move || {
-            let _ = proxy_sw.send_event(ZlyUserEvent::ToggleSwitcherHotkey);
-        },
-        move || {
-            let _ = proxy_quit.send_event(ZlyUserEvent::EmergencyQuit);
+    let chord_engine = GlobalChordEngine::spawn(hotkeys.clone(), move |ev| match ev {
+        ChordHookEvent::Triggered(act) => {
+            let _ = proxy_chord.send_event(ZlyUserEvent::ChordAction(act));
+        }
+        ChordHookEvent::Recorded(chord) => {
+            let _ = proxy_chord.send_event(ZlyUserEvent::ChordRecorded(chord));
+        }
+    });
+    let minimize_hook = Win32Shell::spawn_global_minimize_hook(
+        state.settings.enable_genie_animation,
+        move |hwnd| {
+            let _ = proxy_min.send_event(ZlyUserEvent::ExternalMinimizeStarted(hwnd));
         },
     );
     let desktop_rclick_hook = Win32Shell::spawn_desktop_rclick_hook(
@@ -9021,12 +9499,24 @@ fn main() {
         },
     );
 
+    if state.settings.keep_awake_enabled {
+        Win32Extras::set_caffeine(true);
+    }
+
     let init_dock_h = dock_window_height_log(&state.settings);
     let mut app = ZlyApp {
         state,
         guard,
-        _hotkey: hotkey,
+        chord_engine,
+        hotkeys,
+        minimize_hook,
         desktop_rclick_hook,
+        nvml: NvmlSampler::try_new(),
+        ping_monitor: PingMonitor::spawn(),
+        recorder: ScreenRecorder::new(),
+        last_monitor_frame: None,
+        last_window_rects: HashMap::with_capacity(32),
+        last_genie_hwnd: (0, Instant::now() - Duration::from_secs(5)),
         gpu_core: None,
         spotlight: None,
         topbar: None,

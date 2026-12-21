@@ -1,32 +1,27 @@
-//! macOS-inspired Liquid Glass Control Center Popover (`336 x 452` logical px).
+//! Focused Liquid Glass Control Center Popover (`336 x 426` logical px).
 //!
-//! Features:
-//! - Real Windows Core Audio Master Volume slider + 1-click Mute toggle
-//! - Real-time Global Liquid Glass % slider (0% Matte -> 100% True Clear Crystal Glass)
-//! - Real-time Independent Dock Liquid % slider + Live Dock Icon Size slider (36px -> 68px)
-//! - Full-UI Matte Theme Color Swatches (instantly themes EVERY window, bar, card & border!)
-//! - Quick Desktop Shell tiles + smooth spring open transition
+//! ZERO DUPLICATION: Strictly Visual Appearance & Shell Layout ONLY!
+//! (Sound & Volume live in Sound & Mixer; Network lives in Network & Bluetooth;
+//! Hardware Telemetry lives in Hardware Monitor; Keep Screen Awake is its own standalone module!)
 
 use zly_gpu::{UiQuad, UiScene, UiTextRun, srgb_rgba};
 
 use crate::storage::{SurfaceTheme, ThemePalette, UserSettings};
 
 pub const CC_W_LOGICAL: f32 = 336.0;
-pub const CC_H_LOGICAL: f32 = 462.0;
+pub const CC_H_LOGICAL: f32 = 426.0;
 
 const TEXT_PRIMARY: [u8; 4] = [0xF4, 0xF4, 0xF5, 0xFF];
 const TEXT_SECONDARY: [u8; 4] = [0x84, 0x84, 0x8E, 0xFF];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlCenterAction {
-    ToggleMute,
-    SetVolumeSlider,
     SetGlobalLiquidSlider,
     SetDockLiquidSlider,
-    SetDockSizeSlider,
+    SetTopBarLiquidSlider,
     SetUnifiedTheme(SurfaceTheme),
-    ToggleFullWidthDock,
-    ToggleCaffeine,
+    CycleDockStyle,
+    ToggleAppHarmony,
     ToggleExternalBorders,
     OpenSettings,
 }
@@ -48,22 +43,18 @@ impl CcHit {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CcDragSlider {
-    Volume,
     GlobalLiquid,
     DockLiquid,
-    DockSize,
+    TopBarLiquid,
 }
 
 pub struct ControlCenterState {
     pub cursor_log: [f32; 2],
     pub hovered: bool,
-    pub volume: f32,
-    pub muted: bool,
     pub dragging_slider: Option<CcDragSlider>,
-    pub vol_track: [f32; 4],
     pub global_liq_track: [f32; 4],
     pub dock_liq_track: [f32; 4],
-    pub dock_size_track: [f32; 4],
+    pub topbar_liq_track: [f32; 4],
     pub hits: Vec<CcHit>,
 }
 
@@ -72,14 +63,11 @@ impl ControlCenterState {
         Self {
             cursor_log: [-100.0, -100.0],
             hovered: false,
-            volume: 0.5,
-            muted: false,
             dragging_slider: None,
-            vol_track: [0.0; 4],
             global_liq_track: [0.0; 4],
             dock_liq_track: [0.0; 4],
-            dock_size_track: [0.0; 4],
-            hits: Vec::with_capacity(24),
+            topbar_liq_track: [0.0; 4],
+            hits: Vec::with_capacity(20),
         }
     }
 
@@ -97,6 +85,7 @@ impl ControlCenterState {
         ((lx - track[0]) / track[2]).clamp(0.0, 1.0)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn build_scene(
         &mut self,
         scale: f32,
@@ -111,6 +100,7 @@ impl ControlCenterState {
         scene.quads.clear();
         scene.icon_sprites.clear();
         scene.preview_sprite = None;
+        scene.genie_sprite = None;
         scene.texts.clear();
         scene.caret = None;
         self.hits.clear();
@@ -138,22 +128,19 @@ impl ControlCenterState {
             scene.quads.push(UiQuad::backdrop_preview(w, h));
         }
 
-        // Inner card translucency scales harmoniously with Liquid Glass so cards never look like
-        // opaque black bricks sitting on top of clear glass!
-        let card_a = 1.0 - glass_mix * 0.62;
+        let card_a = 1.0 - glass_mix * 0.56;
         let card_bdr = if glass_mix > 0.15 {
-            srgb_rgba(0xFF, 0xFF, 0xFF, 0.12)
+            srgb_rgba(0xFF, 0xFF, 0xFF, 0.13)
         } else {
             srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
         };
 
-        // Main Liquid Glass Popover Panel (100% solid at 0% Matte!)
         scene.quads.push(UiQuad::squircle(
             0.0,
             0.0,
             w,
             h,
-            16.0 * s,
+            14.0 * s,
             srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
             srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
             1.0 * s,
@@ -164,110 +151,67 @@ impl ControlCenterState {
         let card_w = CC_W_LOGICAL - pad * 2.0;
         let mut y = 14.0f32;
 
-        scene.texts.push(UiTextRun::single_line(
-            "Control Center".to_owned(),
-            pad * s,
-            y * s,
-            180.0 * s,
-            13.5 * s,
-            18.0 * s,
-            TEXT_PRIMARY,
-        ));
-        y += 26.0;
-
-        // 1. Real Audio Volume Card
-        self.vol_track = self.draw_slider_card(
-            scene,
-            s,
-            pal,
-            pad,
-            y,
-            card_w,
-            "Sound",
-            if self.muted {
-                "Muted".to_owned()
-            } else {
-                format!("{}%", (self.volume * 100.0).round() as u8)
-            },
-            if self.muted { 0.0 } else { self.volume },
-            ControlCenterAction::SetVolumeSlider,
-            Some(ControlCenterAction::ToggleMute),
+        scene.texts.push(
+            UiTextRun::single_line(
+                "Appearance & Shell".to_owned(),
+                pad * s,
+                y * s,
+                200.0 * s,
+                13.5 * s,
+                18.0 * s,
+                TEXT_PRIMARY,
+            )
+            .bold(),
         );
-        y += 62.0;
+        y += 28.0;
 
-        // 2. Global Liquid Glass % Slider (True 0% -> 100%)
+        // 1. Global Liquid Glass %
         self.global_liq_track = self.draw_slider_card(
-            scene,
-            s,
-            pal,
-            pad,
-            y,
-            card_w,
+            scene, s, pal, pad, y, card_w,
             "Global Liquid Glass",
-            if settings.liquid_percent == 0 {
-                "Matte".to_owned()
-            } else {
-                format!("{}%", settings.liquid_percent)
-            },
+            if settings.liquid_percent == 0 { "Matte".into() } else { format!("{}%", settings.liquid_percent) },
             settings.global_glass_mix(),
             ControlCenterAction::SetGlobalLiquidSlider,
-            None,
         );
         y += 62.0;
 
-        // 3. Independent Dock Liquid % Slider
+        // 2. Dock Liquid Glass %
         self.dock_liq_track = self.draw_slider_card(
-            scene,
-            s,
-            pal,
-            pad,
-            y,
-            card_w,
+            scene, s, pal, pad, y, card_w,
             "Dock Liquid Glass",
-            if settings.dock_liquid_percent == 0 {
-                "Matte".to_owned()
-            } else {
-                format!("{}%", settings.dock_liquid_percent)
-            },
+            if settings.dock_liquid_percent == 0 { "Matte".into() } else { format!("{}%", settings.dock_liquid_percent) },
             settings.dock_glass_mix(),
             ControlCenterAction::SetDockLiquidSlider,
-            None,
         );
         y += 62.0;
 
-        // 4. Live Dock Icon Scale Slider (36px -> 68px)
-        self.dock_size_track = self.draw_slider_card(
-            scene,
-            s,
-            pal,
-            pad,
-            y,
-            card_w,
-            "Dock Scale",
-            format!("{} px", settings.dock_icon_size),
-            ((settings.dock_icon_size as f32 - 36.0) / 32.0).clamp(0.0, 1.0),
-            ControlCenterAction::SetDockSizeSlider,
-            None,
+        // 3. Top Bar Glass %
+        self.topbar_liq_track = self.draw_slider_card(
+            scene, s, pal, pad, y, card_w,
+            "Top Bar Glass",
+            if settings.topbar_glass_percent == 0 { "Solid".into() } else { format!("{}%", settings.topbar_glass_percent) },
+            settings.topbar_glass_mix(),
+            ControlCenterAction::SetTopBarLiquidSlider,
         );
         y += 62.0;
 
-        // 5. Unified Whole-UI Matte Theme Color Swatches
+        // 4. Unified 8-Palette Global Theme Color Swatches
         scene.quads.push(UiQuad::squircle(
             pad * s,
             y * s,
             card_w * s,
             62.0 * s,
-            10.0 * s,
+            8.0 * s,
             srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a),
             card_bdr,
             1.0 * s,
             0.0,
         ));
         scene.texts.push(UiTextRun::single_line(
-            "Theme Color".to_owned(),
+            "Global Theme Color".to_owned(),
             (pad + 12.0) * s,
             (y + 8.0) * s,
-            140.0 * s,
+            150.0 * s,
             11.5 * s,
             15.0 * s,
             TEXT_SECONDARY,
@@ -292,7 +236,6 @@ impl ControlCenterState {
             let sx = pad + 12.0 + i as f32 * (swatch_w + swatch_gap);
             let active = settings.surface_theme == theme;
             let tpal = theme.palette();
-            let rgb = tpal.elevated;
             let hit = CcHit {
                 x: sx,
                 y: sy,
@@ -307,7 +250,7 @@ impl ControlCenterState {
                 swatch_w * s,
                 23.0 * s,
                 5.0 * s,
-                srgb_rgba(rgb[0], rgb[1], rgb[2], 1.0),
+                srgb_rgba(tpal.elevated[0], tpal.elevated[1], tpal.elevated[2], 1.0),
                 if active {
                     srgb_rgba(tpal.accent[0], tpal.accent[1], tpal.accent[2], 1.0)
                 } else if hov {
@@ -320,9 +263,9 @@ impl ControlCenterState {
             ));
             self.hits.push(hit);
         }
-        y += 70.0;
+        y += 72.0;
 
-        // 6. 2x2 Quick Shell Tiles (unified calm button family, 6px sculpted rounded rects!)
+        // 5. 2x2 Shell Layout Tiles (strictly appearance/layout — zero feature duplication!)
         let tile_gap = 8.0f32;
         let tile_w = (card_w - tile_gap) * 0.5;
         let tile_h = 34.0f32;
@@ -330,12 +273,12 @@ impl ControlCenterState {
             (
                 settings.dock_style.label(),
                 settings.dock_style.is_full_width(),
-                ControlCenterAction::ToggleFullWidthDock,
+                ControlCenterAction::CycleDockStyle,
             ),
             (
-                "Keep Awake",
-                settings.caffeine_enabled,
-                ControlCenterAction::ToggleCaffeine,
+                "App Harmony",
+                settings.dock_app_harmony,
+                ControlCenterAction::ToggleAppHarmony,
             ),
             (
                 "Theme App Frames",
@@ -365,12 +308,10 @@ impl ControlCenterState {
             } else {
                 srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a)
             };
-            let bdr = if hov || on {
-                if glass_mix > 0.15 {
-                    srgb_rgba(0xFF, 0xFF, 0xFF, 0.22)
-                } else {
-                    srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], 1.0)
-                }
+            let bdr = if on {
+                srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.72)
+            } else if hov {
+                srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], 1.0)
             } else {
                 card_bdr
             };
@@ -379,7 +320,7 @@ impl ControlCenterState {
                 ty * s,
                 tile_w * s,
                 tile_h * s,
-                8.0 * s,
+                6.0 * s,
                 fill,
                 bdr,
                 1.0 * s,
@@ -391,7 +332,7 @@ impl ControlCenterState {
                     tx * s,
                     (ty + 9.0) * s,
                     tile_w * s,
-                    12.0 * s,
+                    11.8 * s,
                     16.0 * s,
                     if on || hov { TEXT_PRIMARY } else { TEXT_SECONDARY },
                 )
@@ -414,12 +355,11 @@ impl ControlCenterState {
         value_label: String,
         frac: f32,
         slider_action: ControlCenterAction,
-        right_click_action: Option<ControlCenterAction>,
     ) -> [f32; 4] {
         let card_h = 54.0f32;
-        let card_a = 1.0 - scene.glass_mix * 0.62;
+        let card_a = 1.0 - scene.glass_mix * 0.56;
         let card_bdr = if scene.glass_mix > 0.15 {
-            srgb_rgba(0xFF, 0xFF, 0xFF, 0.12)
+            srgb_rgba(0xFF, 0xFF, 0xFF, 0.13)
         } else {
             srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
         };
@@ -428,7 +368,7 @@ impl ControlCenterState {
             y * s,
             w * s,
             card_h * s,
-            10.0 * s,
+            8.0 * s,
             srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a),
             card_bdr,
             1.0 * s,
@@ -455,15 +395,6 @@ impl ControlCenterState {
             )
             .right(),
         );
-        if let Some(ract) = right_click_action {
-            self.hits.push(CcHit {
-                x: x + w - 78.0,
-                y: y + 4.0,
-                w: 70.0,
-                h: 22.0,
-                action: ract,
-            });
-        }
 
         let tx = x + 12.0;
         let ty = y + 34.0;
@@ -491,7 +422,7 @@ impl ControlCenterState {
                 fill_w * s,
                 th * s,
                 3.0 * s,
-                srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.85),
+                srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.88),
                 [0.0; 4],
                 0.0,
                 0.0,

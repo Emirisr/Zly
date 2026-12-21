@@ -57,18 +57,21 @@ use windows::Win32::UI::Shell::{
     SVGIO_ALLVIEW, SVSI_DESELECTOTHERS, SVSI_ENSUREVISIBLE, SVSI_POSITIONITEM, SVSI_SELECT,
     SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellExecuteExW, ShellExecuteW, ShellWindows,
 };
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, EnumWindows, FindWindowExW, FindWindowW, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE,
-    GetAncestor, GetClassNameW, GetForegroundWindow, GetMessageW, GetParent, GetWindowLongW,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HHOOK, HWND_TOPMOST, IsIconic,
-    IsWindowVisible, IsZoomed, MSG, MSLLHOOKSTRUCT, PostMessageW, PostThreadMessageW,
-    SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow, SetWindowLongW, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, SystemParametersInfoW, UnhookWindowsHookEx, WH_MOUSE_LL,
-    WM_CLOSE, WM_COMMAND, WM_HOTKEY, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
-    WS_THICKFRAME, WindowFromPoint, HWND_BROADCAST, SMTO_ABORTIFHUNG,
+    CallNextHookEx, EVENT_SYSTEM_MINIMIZESTART, EnumWindows, FindWindowExW, FindWindowW,
+    GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
+    GetMessageW, GetParent, GetWindowLongW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, HHOOK, HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, MSG,
+    MSLLHOOKSTRUCT, PostMessageW, PostThreadMessageW, SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_HIDE,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW,
+    SetForegroundWindow, SetWindowLongW, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    SystemParametersInfoW, UnhookWindowsHookEx, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_COMMAND, WM_HOTKEY, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME, WindowFromPoint, HWND_BROADCAST,
+    SMTO_ABORTIFHUNG,
 };
 use windows::core::{BOOL, Interface, PCWSTR, PWSTR, w};
 
@@ -157,6 +160,106 @@ impl Drop for GlobalHotkeyHandle {
                 let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
             }
         }
+    }
+}
+
+/// Pure Ring-3 global WinEvent listener (`EVENT_SYSTEM_MINIMIZESTART`) that catches minimize
+/// actions on EVERY app, browser, Explorer window, file & software across Windows 11 (ZERO DLL injection!).
+pub struct GlobalMinimizeHook {
+    thread_id: Arc<AtomicU32>,
+    enabled: Arc<AtomicBool>,
+}
+
+impl GlobalMinimizeHook {
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
+    }
+}
+
+impl Drop for GlobalMinimizeHook {
+    fn drop(&mut self) {
+        let tid = self.thread_id.load(Ordering::Acquire);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+struct MinimizeHookState {
+    enabled: Arc<AtomicBool>,
+    callback: Box<dyn Fn(isize) + Send + Sync>,
+}
+
+static MINIMIZE_HOOK_STATE: std::sync::OnceLock<MinimizeHookState> = std::sync::OnceLock::new();
+
+unsafe extern "system" fn minimize_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if event != EVENT_SYSTEM_MINIMIZESTART || id_object != 0 || hwnd.is_invalid() {
+        return;
+    }
+    if let Some(st) = MINIMIZE_HOOK_STATE.get()
+        && st.enabled.load(Ordering::Acquire)
+    {
+        let disable: BOOL = BOOL(1);
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                &disable as *const _ as *const _,
+                std::mem::size_of::<BOOL>() as u32,
+            );
+        }
+        (st.callback)(hwnd.0 as isize);
+    }
+}
+
+impl Win32Shell {
+    /// Spawns a 0.00% CPU idle pure Ring-3 `SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART)` monitor
+    /// so minimizing ANY Windows app triggers Zly's 20x40 Quartz Genie animation globally!
+    pub fn spawn_global_minimize_hook<F>(initial_enabled: bool, on_minimize: F) -> GlobalMinimizeHook
+    where
+        F: Fn(isize) + Send + Sync + 'static,
+    {
+        let enabled = Arc::new(AtomicBool::new(initial_enabled));
+        let _ = MINIMIZE_HOOK_STATE.set(MinimizeHookState {
+            enabled: Arc::clone(&enabled),
+            callback: Box::new(on_minimize),
+        });
+        let thread_id = Arc::new(AtomicU32::new(0));
+        let tid_bg = Arc::clone(&thread_id);
+
+        std::thread::Builder::new()
+            .name("zly-global-minimize-hook".into())
+            .spawn(move || unsafe {
+                tid_bg.store(GetCurrentThreadId(), Ordering::Release);
+                let hook = SetWinEventHook(
+                    EVENT_SYSTEM_MINIMIZESTART,
+                    EVENT_SYSTEM_MINIMIZESTART,
+                    None,
+                    Some(minimize_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                );
+                if hook.is_invalid() {
+                    return;
+                }
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+                let _ = UnhookWinEvent(hook);
+            })
+            .ok();
+
+        GlobalMinimizeHook { thread_id, enabled }
     }
 }
 
