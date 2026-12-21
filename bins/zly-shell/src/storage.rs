@@ -256,7 +256,7 @@ impl Default for UserSettings {
             block_windows_snap_bar: true,
             style_external_windows: false,
             enable_desktop_context_menu: true,
-            enable_macos_window_chrome: true,
+            enable_macos_window_chrome: false,
             enable_genie_animation: true,
             enable_zly_notifications: true,
         }

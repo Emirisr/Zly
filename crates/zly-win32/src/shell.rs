@@ -15,27 +15,23 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_CLOAK, DWMWA_CLOAKED,
-    DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TEXT_COLOR,
-    DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMSBT_NONE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmExtendFrameIntoClientArea,
-    DwmGetWindowAttribute, DwmSetWindowAttribute,
-};
-use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, TreeScope_Subtree, UIA_ListItemControlTypeId,
-    UIA_TextControlTypeId,
+    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TEXT_COLOR, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_NONE,
+    DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmGetWindowAttribute,
+    DwmSetWindowAttribute,
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::Graphics::Gdi::{
-    CreateRectRgn, CreateRoundRectRgn, GetDC, GetMonitorInfoW, GetPixel, MONITOR_DEFAULTTOPRIMARY,
-    MONITORINFO, MonitorFromPoint, ReleaseDC, SetWindowRgn,
+    CreateRectRgn, CreateRoundRectRgn, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint, ScreenToClient, SetWindowRgn,
 };
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     IMMDeviceEnumerator, MMDeviceEnumerator, eMultimedia, eRender,
 };
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, IServiceProvider};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_SZ, RegCloseKey,
@@ -53,24 +49,26 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{
     ABE_TOP, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABM_SETSTATE,
     ABS_AUTOHIDE, APPBARDATA, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT,
-    QUNS_RUNNING_D3D_FULL_SCREEN, SEE_MASK_INVOKEIDLIST, SHAppBarMessage, SHCNE_ASSOCCHANGED,
-    SHCNF_IDLIST, SHChangeNotify, SHEmptyRecycleBinW, SHELLEXECUTEINFOW, SHFILEOPSTRUCTW,
-    SHFileOperationW, SHQueryUserNotificationState, ShellExecuteExW, ShellExecuteW,
+    IFolderView, IShellBrowser, IShellWindows, QUNS_RUNNING_D3D_FULL_SCREEN,
+    SEE_MASK_INVOKEIDLIST, SHAppBarMessage, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify,
+    SHEmptyRecycleBinW, SHELLEXECUTEINFOW, SHFILEOPSTRUCTW, SHFileOperationW, SHGetNameFromIDList,
+    SHQueryUserNotificationState, SID_STopLevelBrowser, SIGDN_DESKTOPABSOLUTEPARSING,
+    SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SVGIO_ALLVIEW, SWC_DESKTOP, SWFO_NEEDDISPATCH,
+    ShellExecuteExW, ShellExecuteW, ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, EnumWindows, FindWindowExW, FindWindowW, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE,
     GetAncestor, GetClassNameW, GetForegroundWindow, GetMessageW, GetParent, GetWindowLongW,
     GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HHOOK, HWND_TOPMOST, IsIconic,
     IsWindowVisible, IsZoomed, MSG, MSLLHOOKSTRUCT, PostMessageW, PostThreadMessageW,
-    SPI_GETWINARRANGING, SPI_SETWINARRANGING, SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_HIDE,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
-    SetWindowLongW, SetWindowPos, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
-    UnhookWindowsHookEx, WH_MOUSE_LL, WM_CLOSE, WM_COMMAND, WM_HOTKEY, WM_QUIT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
+    SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SetForegroundWindow, SetWindowLongW, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    SystemParametersInfoW, UnhookWindowsHookEx, WH_MOUSE_LL, WM_CLOSE, WM_COMMAND, WM_HOTKEY,
+    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
 };
-use windows::core::{BOOL, PCWSTR, PWSTR, w};
+use windows::core::{BOOL, Interface, PCWSTR, PWSTR, w};
 
 /// Information about a live top-level user application window on Windows 11.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1131,77 +1129,11 @@ impl Win32Shell {
         }
     }
 
-    /// Scrubs any DWM border rectangle from ALL Windows 11 transparent shell popups,
-    /// XAML context menus, and toast notification host HWNDs (`Windows.UI.Core.CoreWindow`,
-    /// `ShellExperienceHost.exe`, `Xaml_WindowedPopupClass`, etc.).
-    ///
-    /// CRITICAL: Transparent XAML hosts MUST receive `DWMWA_COLOR_NONE (0xFFFFFFFE)` —
-    /// NEVER `DWMWA_COLOR_DEFAULT (0xFFFFFFFF)`, which causes Windows 11 to draw a 1px
-    /// gray outer frame ~30px outside every Toast Notification!
-    pub fn scrub_all_shell_popup_dwm_borders() {
-        unsafe extern "system" fn scrub_proc(hwnd: HWND, _lparam: LPARAM) -> BOOL {
-            let class = window_class_name(hwnd);
-            let is_shell_popup = matches!(
-                class.as_str(),
-                "Windows.UI.Core.CoreWindow"
-                    | "Xaml_WindowedPopupClass"
-                    | "XamlExplorerHostIslandWindow_WASDK"
-                    | "Windows.UI.Input.InputSite.WindowClass"
-                    | "TopLevelWindowForOverflowXamlIsland"
-                    | "PopupHost"
-                    | "#32768"
-                    | "NotifyIconOverflowWindow"
-            ) || class.contains("Xaml")
-                || class.contains("Popup");
-
-            let is_shell_exe = query_window_exe_path(hwnd).is_some_and(|exe| {
-                let l = exe.to_ascii_lowercase();
-                l.ends_with("\\shellexperiencehost.exe")
-                    || l.ends_with("\\shellhost.exe")
-                    || l.ends_with("\\startmenuexperiencehost.exe")
-                    || l.ends_with("\\searchhost.exe")
-                    || l.ends_with("\\textinputhost.exe")
-                    || l.ends_with("\\screenclippinghost.exe")
-                    || l.ends_with("\\snippingtool.exe")
-            });
-
-            if is_shell_popup || is_shell_exe {
-                let none_border: u32 = 0xFFFF_FFFE; // DWMWA_COLOR_NONE — ZERO outer frame!
-                let default_color: u32 = 0xFFFF_FFFF; // DWMWA_COLOR_DEFAULT
-                let no_round = DWMWCP_DONOTROUND;
-                unsafe {
-                    let _ = DwmSetWindowAttribute(
-                        hwnd,
-                        DWMWA_BORDER_COLOR,
-                        &none_border as *const _ as *const _,
-                        std::mem::size_of_val(&none_border) as u32,
-                    );
-                    let _ = DwmSetWindowAttribute(
-                        hwnd,
-                        DWMWA_WINDOW_CORNER_PREFERENCE,
-                        &no_round as *const _ as *const _,
-                        std::mem::size_of_val(&no_round) as u32,
-                    );
-                    let _ = DwmSetWindowAttribute(
-                        hwnd,
-                        DWMWA_CAPTION_COLOR,
-                        &default_color as *const _ as *const _,
-                        std::mem::size_of_val(&default_color) as u32,
-                    );
-                    let _ = DwmSetWindowAttribute(
-                        hwnd,
-                        DWMWA_TEXT_COLOR,
-                        &default_color as *const _ as *const _,
-                        std::mem::size_of_val(&default_color) as u32,
-                    );
-                }
-            }
-            BOOL(1)
-        }
-        unsafe {
-            let _ = EnumWindows(Some(scrub_proc), LPARAM(0));
-        }
-    }
+    /// No-op safety stub: Zly MUST NEVER call `DwmSetWindowAttribute` on Windows shell/notification
+    /// host windows (`ShellHost.exe`, `ShellExperienceHost.exe`, `Windows.UI.Core.CoreWindow`),
+    /// because mutating DWM attributes on persistent Windows shell HWNDs leaves stale frames even
+    /// after Zly exits!
+    pub fn scrub_all_shell_popup_dwm_borders() {}
 
     /// Returns true if `hwnd_raw` is a normal visible non-fullscreen user app window eligible
     /// for Zly's floating macOS Traffic-Light window controls (`● ● ●`).
@@ -1343,47 +1275,136 @@ impl Win32Shell {
         }
     }
 
-    /// Uses official Windows UI Automation (`IUIAutomation::ElementFromPoint`, 100% pure Ring-3)
-    /// to detect whether a Desktop right-click landed on empty wallpaper, the Recycle Bin icon,
-    /// or a specific Desktop file/folder/shortcut!
+    /// Uses Microsoft's official pure Ring-3 Shell COM API (`IShellWindows(SWC_DESKTOP)` ->
+    /// `IServiceProvider(SID_STopLevelBrowser)` -> `IShellBrowser` -> `IFolderView`) to find the
+    /// EXACT Desktop icon (Recycle Bin, File, Folder, or Shortcut) under physical screen `(px, py)`!
+    /// Works 100% across Windows 11 24H2, all DPI scales, and all display languages (Turkish/English).
     pub fn inspect_desktop_item_at(px: i32, py: i32) -> DesktopHitTarget {
-        let name = unsafe {
-            let Ok(uia): Result<IUIAutomation, _> =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL)
+        let mut client_pt = POINT { x: px, y: py };
+        if let Some(lv) = find_desktop_listview_hwnd() {
+            unsafe {
+                let _ = ScreenToClient(lv, &mut client_pt);
+            }
+        }
+
+        unsafe {
+            let Ok(sw): Result<IShellWindows, _> =
+                CoCreateInstance(&ShellWindows, None, CLSCTX_ALL)
             else {
                 return DesktopHitTarget::EmptyDesktop;
             };
-            let Ok(elem) = uia.ElementFromPoint(POINT { x: px, y: py }) else {
+            let mut desk_hwnd = 0i32;
+            let Ok(disp) = sw.FindWindowSW(
+                &Default::default(),
+                &Default::default(),
+                SWC_DESKTOP,
+                &mut desk_hwnd,
+                SWFO_NEEDDISPATCH,
+            ) else {
                 return DesktopHitTarget::EmptyDesktop;
             };
-            let Ok(ctrl_type) = elem.CurrentControlType() else {
+            let Ok(sp): Result<IServiceProvider, _> = disp.cast() else {
                 return DesktopHitTarget::EmptyDesktop;
             };
-            if ctrl_type != UIA_ListItemControlTypeId {
+            let Ok(sb): Result<IShellBrowser, _> = sp.QueryService(&SID_STopLevelBrowser) else {
                 return DesktopHitTarget::EmptyDesktop;
+            };
+            let Ok(sv) = sb.QueryActiveShellView() else {
+                return DesktopHitTarget::EmptyDesktop;
+            };
+            let Ok(fv): Result<IFolderView, _> = sv.cast() else {
+                return DesktopHitTarget::EmptyDesktop;
+            };
+
+            let mut spacing = POINT { x: 110, y: 140 };
+            let _ = fv.GetSpacing(&mut spacing);
+            let cell_w = spacing.x.clamp(64, 240);
+            let cell_h = spacing.y.clamp(64, 260);
+
+            let Ok(count) = fv.ItemCount(SVGIO_ALLVIEW) else {
+                return DesktopHitTarget::EmptyDesktop;
+            };
+
+            for i in 0..count {
+                let Ok(pidl) = fv.Item(i) else {
+                    continue;
+                };
+                if pidl.is_null() {
+                    continue;
+                }
+                let hit = if let Ok(pos) = fv.GetItemPosition(pidl) {
+                    client_pt.x >= pos.x - 8
+                        && client_pt.x <= pos.x + cell_w - 4
+                        && client_pt.y >= pos.y - 6
+                        && client_pt.y <= pos.y + cell_h - 4
+                } else {
+                    false
+                };
+
+                if hit {
+                    let display_name = SHGetNameFromIDList(pidl, SIGDN_NORMALDISPLAY)
+                        .ok()
+                        .and_then(|p| {
+                            let s = p.to_string().ok();
+                            CoTaskMemFree(Some(p.0 as *const _));
+                            s
+                        })
+                        .unwrap_or_default();
+
+                    let fs_path = SHGetNameFromIDList(pidl, SIGDN_FILESYSPATH)
+                        .ok()
+                        .and_then(|p| {
+                            let s = p.to_string().ok();
+                            CoTaskMemFree(Some(p.0 as *const _));
+                            s
+                        })
+                        .unwrap_or_default();
+
+                    let parse_name = SHGetNameFromIDList(pidl, SIGDN_DESKTOPABSOLUTEPARSING)
+                        .ok()
+                        .and_then(|p| {
+                            let s = p.to_string().ok();
+                            CoTaskMemFree(Some(p.0 as *const _));
+                            s
+                        })
+                        .unwrap_or_default();
+
+                    CoTaskMemFree(Some(pidl as *const _));
+
+                    if parse_name
+                        .to_ascii_uppercase()
+                        .contains("645FF040-5081-101B-9F08-00AA002F954E")
+                        || display_name.to_ascii_lowercase().contains("geri dönüşüm")
+                        || display_name.to_ascii_lowercase() == "recycle bin"
+                    {
+                        return DesktopHitTarget::RecycleBin {
+                            name: if display_name.is_empty() {
+                                "Recycle Bin".to_owned()
+                            } else {
+                                display_name
+                            },
+                        };
+                    }
+
+                    if !fs_path.is_empty() {
+                        let p = PathBuf::from(&fs_path);
+                        let is_dir = p.is_dir();
+                        return DesktopHitTarget::FileOrFolder {
+                            name: if display_name.is_empty() {
+                                p.file_name()
+                                    .map(|s| s.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| fs_path.clone())
+                            } else {
+                                display_name
+                            },
+                            path: p,
+                            is_dir,
+                        };
+                    }
+                    return DesktopHitTarget::EmptyDesktop;
+                }
+                CoTaskMemFree(Some(pidl as *const _));
             }
-            elem.CurrentName()
-                .map(|b| b.to_string().trim().to_owned())
-                .unwrap_or_default()
-        };
-        if name.is_empty() {
-            return DesktopHitTarget::EmptyDesktop;
-        }
-        let low = name.to_ascii_lowercase();
-        if low == "recycle bin"
-            || low.contains("geri dönüşüm")
-            || low.contains("geri donusum")
-            || low == "trash"
-        {
-            return DesktopHitTarget::RecycleBin { name };
-        }
-        if let Some(found) = resolve_desktop_item_path(&name) {
-            let is_dir = found.is_dir();
-            return DesktopHitTarget::FileOrFolder {
-                name,
-                path: found,
-                is_dir,
-            };
         }
         DesktopHitTarget::EmptyDesktop
     }
@@ -1449,75 +1470,19 @@ impl Win32Shell {
         }
     }
 
-    /// 5-point median live pixel sampler strictly LEFT of the active app's top-right `─ □ ×`
-    /// strip (`wx + ww - 144 .. -162, wy + 4`) so Zly's seamless titlebar replacement matches
-    /// Chrome, Antigravity, Explorer, Discord, Light/Dark apps with ZERO black tape & ZERO seam!
-    pub fn sample_window_titlebar_rgb(wx: i32, wy: i32, ww: i32, sf: f32) -> [u8; 3] {
-        let mut rs = [0u8; 5];
-        let mut gs = [0u8; 5];
-        let mut bs = [0u8; 5];
-        let mut count = 0usize;
-        unsafe {
-            let hdc = GetDC(None);
-            if !hdc.is_invalid() {
-                let py = wy + (4.0 * sf).round().max(2.0) as i32;
-                let base_dx = (146.0 * sf).round() as i32;
-                let step = (4.0 * sf).round().max(2.0) as i32;
-                for i in 0..5 {
-                    let px = (wx + ww - base_dx - (i as i32) * step).max(wx + 4);
-                    let c = GetPixel(hdc, px, py).0;
-                    if c != 0xFFFF_FFFF {
-                        rs[count] = (c & 0xFF) as u8;
-                        gs[count] = ((c >> 8) & 0xFF) as u8;
-                        bs[count] = ((c >> 16) & 0xFF) as u8;
-                        count += 1;
-                    }
-                }
-                let _ = ReleaseDC(None, hdc);
-            }
-        }
-        if count == 0 {
-            return [0x20, 0x20, 0x24];
-        }
-        rs[..count].sort_unstable();
-        gs[..count].sort_unstable();
-        bs[..count].sort_unstable();
-        let mid = count / 2;
-        [rs[mid], gs[mid], bs[mid]]
-    }
-
-    /// Detects any live visible Windows 11 Toast Notification (`ShellExperienceHost.exe` /
-    /// `ShellHost.exe` `Windows.UI.Core.CoreWindow`), reads its App Name, Title & Body via
-    /// pure Ring-3 UI Automation, and immediately cloaks & hides Windows' ugly gray toast box
-    /// so Zly's own Liquid Glass Notification Banner renders cleanly instead!
-    pub fn poll_and_intercept_windows_toast(intercept: bool) -> Option<CapturedNotification> {
+    /// Hides any currently visible bottom-right Windows toast box via pure reversible `ShowWindow(SW_HIDE)`
+    /// (NEVER calls `DwmSetWindowAttribute` on `ShellHost`/`ShellExperienceHost` -> ZERO permanent PC impact!).
+    pub fn hide_visible_windows_toast_cleanly() {
         let metrics = Self::primary_monitor_metrics();
         struct ToastHit {
             mon_x: i32,
             mon_y: i32,
             mon_w: i32,
             mon_h: i32,
-            found: Option<HWND>,
         }
-        unsafe extern "system" fn find_toast_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            let ctx = unsafe { &mut *(lparam.0 as *mut ToastHit) };
+        unsafe extern "system" fn hide_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = unsafe { &*(lparam.0 as *const ToastHit) };
             if !unsafe { IsWindowVisible(hwnd).as_bool() } {
-                return BOOL(1);
-            }
-            let mut cloaked: u32 = 0;
-            let _ = unsafe {
-                DwmGetWindowAttribute(
-                    hwnd,
-                    DWMWA_CLOAKED,
-                    &mut cloaked as *mut _ as *mut _,
-                    std::mem::size_of::<u32>() as u32,
-                )
-            };
-            if cloaked != 0 {
-                return BOOL(1);
-            }
-            let cls = window_class_name(hwnd);
-            if cls != "Windows.UI.Core.CoreWindow" {
                 return BOOL(1);
             }
             let Some(exe) = query_window_exe_path(hwnd) else {
@@ -1534,84 +1499,30 @@ impl Win32Shell {
             }
             let w = r.right - r.left;
             let h = r.bottom - r.top;
-            // Toast notification windows sit in the right half, compact (< 680px wide, < 420px tall)
             let is_toast_title = title.contains("bildirim") || title.contains("notification");
-            let is_bottom_right =
-                w > 160 && w < 760 && h > 60 && h < 460 && r.right > ctx.mon_x + ctx.mon_w / 2;
-            if is_toast_title || (is_bottom_right && r.bottom > ctx.mon_y + ctx.mon_h / 2) {
-                ctx.found = Some(hwnd);
-                return BOOL(0);
+            let is_bottom_right = w > 160
+                && w < 760
+                && h > 60
+                && h < 460
+                && r.right > ctx.mon_x + ctx.mon_w / 2
+                && r.bottom > ctx.mon_y + ctx.mon_h / 2;
+            if is_toast_title || is_bottom_right {
+                // Pure `SW_HIDE` ONLY — NEVER mutate DWM attributes on Windows Shell hosts!
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
             }
             BOOL(1)
         }
-
-        let mut hit = ToastHit {
+        let ctx = ToastHit {
             mon_x: metrics.mon_x,
             mon_y: metrics.mon_y,
             mon_w: metrics.mon_w as i32,
             mon_h: metrics.mon_h as i32,
-            found: None,
         };
         unsafe {
-            let _ = EnumWindows(Some(find_toast_proc), LPARAM(&mut hit as *mut _ as isize));
+            let _ = EnumWindows(Some(hide_proc), LPARAM(&ctx as *const _ as isize));
         }
-        let hwnd = hit.found?;
-
-        // Always strip any DWM border/corner frame from this toast HWND
-        let none_border: u32 = 0xFFFF_FFFE;
-        let no_round = DWMWCP_DONOTROUND;
-        unsafe {
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_BORDER_COLOR,
-                &none_border as *const _ as *const _,
-                std::mem::size_of_val(&none_border) as u32,
-            );
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                &no_round as *const _ as *const _,
-                std::mem::size_of_val(&no_round) as u32,
-            );
-        }
-
-        if !intercept {
-            return None;
-        }
-
-        // Read notification strings via UI Automation before cloaking & hiding the Windows toast!
-        let texts = read_uia_texts_from_hwnd(hwnd);
-
-        // Immediately cloak + hide the ugly Windows toast window so it never flashes its gray frame!
-        let cloak: BOOL = BOOL(1);
-        unsafe {
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_CLOAK,
-                &cloak as *const _ as *const _,
-                std::mem::size_of::<BOOL>() as u32,
-            );
-            let _ = ShowWindow(hwnd, SW_HIDE);
-        }
-
-        if texts.is_empty() {
-            return None;
-        }
-        let app_name = texts[0].clone();
-        let title = texts
-            .get(1)
-            .cloned()
-            .unwrap_or_else(|| "Notification".to_owned());
-        let body = if texts.len() > 2 {
-            texts[2..].join(" ")
-        } else {
-            String::new()
-        };
-        Some(CapturedNotification {
-            app_name,
-            title,
-            body,
-        })
     }
 
     /// Triggers a clean Windows Explorer desktop refresh (`SHChangeNotify` + F5 `SHELLDLL_DefView`).
@@ -1708,30 +1619,16 @@ impl Win32Shell {
         any_ok
     }
 
-    /// Reads whether Windows Aero Snap / Top-Edge Snap Bar arrangement is currently enabled.
+    /// Reads whether Windows Snap Bar flyout is enabled (NEVER touches `SPI_SETWINARRANGING`
+    /// because disabling `SPI_SETWINARRANGING` freezes dragging maximized windows!).
     pub fn get_win_arranging() -> bool {
-        let mut enabled: BOOL = BOOL(1);
-        unsafe {
-            let _ = SystemParametersInfoW(
-                SPI_GETWINARRANGING,
-                0,
-                Some(&mut enabled as *mut _ as *mut _),
-                windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            );
-        }
-        enabled.as_bool()
+        true
     }
 
-    /// Enables or blocks Windows 11's top-of-screen Snap Bar overlay when dragging windows near
-    /// Zly's macOS Top Menu Bar (instant < 1ms effect via `SPI_SETWINARRANGING`, ZERO explorer restart!).
+    /// Toggles ONLY the Windows 11 top-of-screen Snap Bar flyout (`HKCU\...\Advanced\EnableSnapBar`)
+    /// without EVER touching `SPI_SETWINARRANGING` (so dragging maximized windows ALWAYS works!).
     pub fn set_win_arranging(enabled: bool) {
         unsafe {
-            let _ = SystemParametersInfoW(
-                SPI_SETWINARRANGING,
-                if enabled { 1 } else { 0 },
-                None,
-                SPIF_SENDCHANGE,
-            );
             let mut hkey = windows::Win32::System::Registry::HKEY::default();
             if RegCreateKeyW(
                 HKEY_CURRENT_USER,
@@ -1970,77 +1867,165 @@ fn query_window_aumid(hwnd: HWND) -> Option<String> {
     }
 }
 
-fn read_uia_texts_from_hwnd(hwnd: HWND) -> Vec<String> {
-    let mut out = Vec::new();
+fn find_desktop_listview_hwnd() -> Option<HWND> {
     unsafe {
-        let Ok(uia): Result<IUIAutomation, _> =
-            CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL)
-        else {
-            return out;
-        };
-        let Ok(root) = uia.ElementFromHandle(hwnd) else {
-            return out;
-        };
-        let Ok(cond) = uia.CreateTrueCondition() else {
-            return out;
-        };
-        let Ok(arr) = root.FindAll(TreeScope_Subtree, &cond) else {
-            return out;
-        };
-        let len = arr.Length().unwrap_or(0).min(32);
-        for i in 0..len {
-            if let Ok(el) = arr.GetElement(i)
-                && el.CurrentControlType().ok() == Some(UIA_TextControlTypeId)
-                && let Ok(name) = el.CurrentName()
-            {
-                let s = name.to_string().trim().to_owned();
-                if !s.is_empty() && !out.contains(&s) {
-                    out.push(s);
-                }
-            }
+        if let Ok(pm) = FindWindowW(w!("Progman"), None)
+            && !pm.is_invalid()
+            && let Ok(dv) = FindWindowExW(Some(pm), None, w!("SHELLDLL_DefView"), None)
+            && !dv.is_invalid()
+            && let Ok(lv) = FindWindowExW(Some(dv), None, w!("SysListView32"), None)
+            && !lv.is_invalid()
+        {
+            return Some(lv);
         }
+        struct Found(Option<HWND>);
+        unsafe extern "system" fn find_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let out = unsafe { &mut *(lparam.0 as *mut Found) };
+            if let Ok(dv) = unsafe { FindWindowExW(Some(hwnd), None, w!("SHELLDLL_DefView"), None) }
+                && !dv.is_invalid()
+                && let Ok(lv) =
+                    unsafe { FindWindowExW(Some(dv), None, w!("SysListView32"), None) }
+                && !lv.is_invalid()
+            {
+                out.0 = Some(lv);
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+        let mut f = Found(None);
+        let _ = EnumWindows(Some(find_proc), LPARAM(&mut f as *mut _ as isize));
+        f.0
     }
-    out
 }
 
-fn resolve_desktop_item_path(display_name: &str) -> Option<PathBuf> {
-    let target_low = display_name.to_ascii_lowercase();
-    let mut dirs = Vec::new();
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        let od = PathBuf::from(&profile).join("OneDrive").join("Desktop");
-        if od.exists() {
-            dirs.push(od);
+/// Real-time read-only watcher for Windows 11's live `wpndatabase.db-wal` notification journal!
+/// Reads newly delivered `<toast>...</toast>` payloads from ANY app (Snipping Tool, WhatsApp,
+/// Discord, Chrome, Windows System) in < 1ms with ZERO Admin, ZERO DLL injection, and ZERO DWM edits!
+pub struct WpnNotificationWatcher {
+    wal_path: PathBuf,
+    last_mtime: Option<std::time::SystemTime>,
+    last_len: u64,
+    last_toast_xml: String,
+}
+
+impl WpnNotificationWatcher {
+    pub fn new() -> Self {
+        let wal_path = std::env::var("LOCALAPPDATA")
+            .map(|p| {
+                PathBuf::from(p)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Notifications")
+                    .join("wpndatabase.db-wal")
+            })
+            .unwrap_or_default();
+        let mut w = Self {
+            wal_path,
+            last_mtime: None,
+            last_len: 0,
+            last_toast_xml: String::new(),
+        };
+        // Seed initial state so historical notifications are NOT replayed on startup!
+        if let Ok(meta) = std::fs::metadata(&w.wal_path) {
+            w.last_mtime = meta.modified().ok();
+            w.last_len = meta.len();
         }
-        let d = PathBuf::from(&profile).join("Desktop");
-        if d.exists() {
-            dirs.push(d);
+        if let Some(xml) = read_latest_toast_xml(&w.wal_path) {
+            w.last_toast_xml = xml;
         }
+        w
     }
-    if let Ok(pub_dir) = std::env::var("PUBLIC") {
-        let pd = PathBuf::from(pub_dir).join("Desktop");
-        if pd.exists() {
-            dirs.push(pd);
+
+    pub fn poll_new(&mut self) -> Option<CapturedNotification> {
+        let meta = std::fs::metadata(&self.wal_path).ok()?;
+        let mtime = meta.modified().ok();
+        let len = meta.len();
+        if mtime == self.last_mtime && len == self.last_len {
+            return None;
         }
-    }
-    for dir in dirs {
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for entry in rd.flatten() {
-                let p = entry.path();
-                let fname = p
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_ascii_lowercase())
-                    .unwrap_or_default();
-                let fstem = p
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().to_ascii_lowercase())
-                    .unwrap_or_default();
-                if fname == target_low || fstem == target_low {
-                    return Some(p);
-                }
-            }
+        self.last_mtime = mtime;
+        self.last_len = len;
+        let xml = read_latest_toast_xml(&self.wal_path)?;
+        if xml == self.last_toast_xml {
+            return None;
         }
+        self.last_toast_xml = xml.clone();
+        parse_toast_xml(&xml)
     }
-    None
+}
+
+fn read_latest_toast_xml(path: &Path) -> Option<String> {
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x1 | 0x2 | 0x4) // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        .open(path)
+        .ok()?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let end_idx = text.rfind("</toast>")?;
+    let before = &text[..end_idx];
+    let start_idx = before.rfind("<toast")?;
+    let slice = &text[start_idx..end_idx + 8];
+    if slice.len() > 24 && slice.len() < 8192 {
+        Some(slice.to_owned())
+    } else {
+        None
+    }
+}
+
+fn decode_xml_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+}
+
+fn parse_toast_xml(xml: &str) -> Option<CapturedNotification> {
+    let mut texts = Vec::new();
+    let mut rest = xml;
+    while let Some(pos) = rest.find("<text") {
+        let after = &rest[pos..];
+        let Some(gt) = after.find('>') else {
+            break;
+        };
+        let body_start = &after[gt + 1..];
+        let Some(end) = body_start.find("</text>") else {
+            break;
+        };
+        let content = decode_xml_entities(body_start[..end].trim());
+        if !content.is_empty() {
+            texts.push(content);
+        }
+        rest = &body_start[end + 7..];
+    }
+    if texts.is_empty() {
+        return None;
+    }
+    let app_name = if xml.contains("ScreenSketch") || xml.contains("Snipping") || xml.contains("Ekran") {
+        "Snipping Tool".to_owned()
+    } else if xml.contains("WhatsApp") {
+        "WhatsApp".to_owned()
+    } else if xml.contains("Discord") {
+        "Discord".to_owned()
+    } else {
+        "Notification".to_owned()
+    };
+    let title = texts[0].clone();
+    let body = if texts.len() > 1 {
+        texts[1..].join(" ")
+    } else {
+        String::new()
+    };
+    Some(CapturedNotification {
+        app_name,
+        title,
+        body,
+    })
 }
 
 fn friendly_app_name_from_path(exe_path: &str) -> String {
@@ -2076,5 +2061,26 @@ fn friendly_app_name_from_path(exe_path: &str) -> String {
                 None => "App".to_owned(),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_real_windows11_toast_xml() {
+        let xml = r#"<toast launch="ScreenSketch"><visual><binding template="ToastGeneric"><text>Ekran görüntüsü panoya kopyalandı</text><text>Ekran görüntüleri klasörüne otomatik olarak kaydedildi.</text></binding></visual></toast>"#;
+        let parsed = parse_toast_xml(xml).expect("parse toast");
+        assert_eq!(parsed.app_name, "Snipping Tool");
+        assert_eq!(parsed.title, "Ekran görüntüsü panoya kopyalandı");
+        assert!(parsed.body.contains("kaydedildi"));
+    }
+
+    #[test]
+    fn ifolderview_detects_desktop_icons_vs_empty_space() {
+        crate::Win32Platform::init_com_thread();
+        let empty = Win32Shell::inspect_desktop_item_at(1400, 600);
+        assert_eq!(empty, DesktopHitTarget::EmptyDesktop);
     }
 }

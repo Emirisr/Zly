@@ -50,7 +50,7 @@ use zly_index::{
 use zly_pal::FsIndexBackend;
 use zly_win32::{
     CapturedNotification, DesktopRightClickHook, GlobalHotkeyHandle, MonitorMetrics,
-    SafeRecoveryGuard, Win32Platform, Win32Shell,
+    SafeRecoveryGuard, Win32Platform, Win32Shell, WpnNotificationWatcher,
 };
 
 use crate::backdrop::LiveBackdropWorker;
@@ -2811,13 +2811,6 @@ impl AppState {
                         37u32,
                     ),
                     (
-                        "macOS Traffic-Light Controls",
-                        "Seamless titlebar-matched Red/Yellow/Green",
-                        self.settings.enable_macos_window_chrome,
-                        HitAction::ToggleWindowChromeSetting,
-                        38u32,
-                    ),
-                    (
                         "macOS Genie Minimize Funnel",
                         "Curved 12x24 pull into Dock on minimize",
                         self.settings.enable_genie_animation,
@@ -2826,7 +2819,7 @@ impl AppState {
                     ),
                     (
                         "Zly Liquid Glass Notifications",
-                        "Replaces Windows gray toast boxes live",
+                        "Live WAL reader -> Liquid Glass banners",
                         self.settings.enable_zly_notifications,
                         HitAction::ToggleZlyNotificationsSetting,
                         77u32,
@@ -2840,7 +2833,7 @@ impl AppState {
                     ),
                     (
                         "Block Windows Top Snap Bar",
-                        "Stops Snap flyout when dragging to top",
+                        "HKCU EnableSnapBar (dragging stays 100%)",
                         self.settings.block_windows_snap_bar,
                         HitAction::ToggleBlockSnapBarSetting,
                         75u32,
@@ -2858,6 +2851,13 @@ impl AppState {
                         Win32Shell::is_launch_at_startup_enabled(),
                         HitAction::ToggleStartupSetting,
                         26u32,
+                    ),
+                    (
+                        "Show Top Bar Date",
+                        "Display day & date next to clock",
+                        self.settings.show_topbar_date,
+                        HitAction::ToggleWindowChromeSetting,
+                        38u32,
                     ),
                 ];
                 cur_y_log = draw_toggles(self, scene, cur_y_log, &sys_rows) + 4.0;
@@ -3236,6 +3236,7 @@ struct ZlyApp {
     notif: Option<WindowSurface>,
     notif_state: NotificationState,
     notif_dirty: bool,
+    wpn_watcher: WpnNotificationWatcher,
     last_notif_poll: Instant,
     last_indexed_count: usize,
     last_fg_hwnd: isize,
@@ -3507,7 +3508,10 @@ impl ZlyApp {
                     });
             }
             DesktopMenuAction::OpenDesktopExplorer => {
-                let _ = self.state.platform.open_path(&desktop_dir);
+                // Open Desktop directly in Zly's own 100% Liquid Glass macOS Finder window!
+                self.state
+                    .navigate_to(ViewMode::Folder(desktop_dir), false);
+                self.show_spotlight(false);
             }
             DesktopMenuAction::CycleLiquidGlass => {
                 let next = if self.state.settings.liquid_percent < 20 {
@@ -3545,7 +3549,13 @@ impl ZlyApp {
                 self.state.dirty = true;
             }
             DesktopMenuAction::OpenItem(path) => {
-                let _ = self.state.platform.open_path(&path);
+                if path.is_dir() {
+                    // Open Desktop folders right inside Zly's own Liquid Glass macOS Finder!
+                    self.state.navigate_to(ViewMode::Folder(path), false);
+                    self.show_spotlight(false);
+                } else {
+                    let _ = self.state.platform.open_path(&path);
+                }
             }
             DesktopMenuAction::OpenItemTerminal(path) => {
                 let _ = std::process::Command::new("wt.exe")
@@ -3658,56 +3668,16 @@ impl ZlyApp {
         }
     }
 
-    /// Synchronizes the seamless pixel-matched macOS Window Controls (`● ● ●`) onto the active
-    /// external app's top-right `─ □ ×` strip — erasing Windows' native buttons with the app's
-    /// exact 5-point median titlebar RGB (ZERO black band, ZERO white border, ZERO tab/File overlap!).
+    /// Disabled band-aid overlay: Zly NEVER pastes a fake sticker rectangle over external apps'
+    /// native titlebars (Chrome/Antigravity/Explorer). Zly's own windows (Finder, Spotlight,
+    /// Settings, Control Center, Notifications, Desktop Menu) provide 100% native macOS UI!
     fn sync_window_chrome(&mut self) {
-        let enabled = self.state.settings.enable_macos_window_chrome
-            && !self.game_yield_active
-            && self.active_genie.is_none();
-        if !enabled {
-            if let Some(wc) = &mut self.win_chrome {
-                wc.set_shown(false);
-            }
-            self.win_chrome_state.target_hwnd = 0;
-            return;
+        if let Some(wc) = &mut self.win_chrome
+            && wc.visible
+        {
+            wc.set_shown(false);
         }
-        let hwnds = self.all_zly_hwnds();
-        let fg = Win32Shell::foreground_hwnd_raw();
-        let eligible = Win32Shell::is_chrome_eligible_window(fg, &hwnds);
-        if !eligible {
-            if !self.win_chrome_state.hovered {
-                if let Some(wc) = &mut self.win_chrome {
-                    wc.set_shown(false);
-                }
-                self.win_chrome_state.target_hwnd = 0;
-            }
-            return;
-        }
-        let Some([wx, wy, ww, _wh]) = Win32Shell::window_extended_frame_bounds(fg) else {
-            return;
-        };
-        if let Some(wc) = &mut self.win_chrome {
-            let cw = wc.size_phys[0] as i32;
-            let sf = wc.window.scale_factor() as f32;
-            let nx = wx + ww - cw - (1.0 * sf).round() as i32;
-            let ny = wy + (1.0 * sf).round() as i32;
-            let moved = wc.pos_phys[0] != nx || wc.pos_phys[1] != ny;
-            if moved {
-                wc.window.set_outer_position(PhysicalPosition::new(nx, ny));
-                wc.pos_phys = [nx, ny];
-            }
-            let changed_target = self.win_chrome_state.target_hwnd != fg;
-            self.win_chrome_state.target_hwnd = fg;
-            if changed_target || moved || !wc.visible {
-                self.win_chrome_state.sampled_bg_rgb =
-                    Win32Shell::sample_window_titlebar_rgb(wx, wy, ww, sf);
-                self.win_chrome_dirty = true;
-            }
-            if !wc.visible {
-                wc.set_shown(true);
-            }
-        }
+        self.win_chrome_state.target_hwnd = 0;
     }
 
     fn toggle_control_center(&mut self) {
@@ -4590,14 +4560,16 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             }
         }
 
-        // 0e. Real-Time Windows 11 Toast Notification Interceptor (~110ms):
-        //     Captures live Windows notifications, strips & cloaks the ugly Windows gray toast box,
-        //     and slides in Zly's own Liquid Glass macOS Notification Banner!
-        if !self.game_yield_active && self.last_notif_poll.elapsed() >= Duration::from_millis(110) {
+        // 0e. Real-Time Windows 11 Notification WAL Watcher (~120ms):
+        //     Reads newly delivered Windows notifications from `wpndatabase.db-wal` with ZERO DWM edits,
+        //     cleanly hides any duplicate Windows toast (`SW_HIDE`), and slides in Zly's Liquid Glass Banner!
+        if !self.game_yield_active
+            && self.state.settings.enable_zly_notifications
+            && self.last_notif_poll.elapsed() >= Duration::from_millis(120)
+        {
             self.last_notif_poll = Instant::now();
-            if let Some(captured) = Win32Shell::poll_and_intercept_windows_toast(
-                self.state.settings.enable_zly_notifications,
-            ) {
+            Win32Shell::hide_visible_windows_toast_cleanly();
+            if let Some(captured) = self.wpn_watcher.poll_new() {
                 self.push_zly_notification(captured);
             }
         }
@@ -6416,10 +6388,10 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                             self.state.dirty = true;
                         }
                         HitAction::ToggleWindowChromeSetting => {
-                            self.state.settings.enable_macos_window_chrome =
-                                !self.state.settings.enable_macos_window_chrome;
+                            self.state.settings.show_topbar_date =
+                                !self.state.settings.show_topbar_date;
                             save_settings(&self.state.settings);
-                            self.sync_window_chrome();
+                            self.topbar_dirty = true;
                             self.state.dirty = true;
                         }
                         HitAction::ToggleGenieAnimSetting => {
@@ -7279,6 +7251,7 @@ fn main() {
         notif: None,
         notif_state: NotificationState::new(),
         notif_dirty: false,
+        wpn_watcher: WpnNotificationWatcher::new(),
         last_notif_poll: Instant::now(),
         last_indexed_count: 0,
         last_fg_hwnd: 0,

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 pub mod shell;
 pub use shell::{
     CapturedNotification, DesktopHitTarget, DesktopRightClickHook, GlobalHotkeyHandle,
-    MonitorMetrics, RunningAppInfo, SystemStatus, Win32Shell,
+    MonitorMetrics, RunningAppInfo, SystemStatus, Win32Shell, WpnNotificationWatcher,
 };
 
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, POINT, RECT, SIZE};
