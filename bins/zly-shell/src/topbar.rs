@@ -36,6 +36,7 @@ impl TopBarHitRect {
 pub enum TopBarAction {
     ToggleSpotlight,
     ToggleControlCenter,
+    ToggleNotificationCenter,
     ToggleSwitcher,
     ToggleMute,
     OpenSettings,
@@ -51,6 +52,7 @@ pub struct TopBarState {
     pub status: SystemStatus,
     pub volume_pct: u8,
     pub volume_muted: bool,
+    pub unread_notifs: usize,
     pub hit_rects: Vec<TopBarHitRect>,
 }
 
@@ -64,6 +66,7 @@ impl TopBarState {
             status: zly_win32::Win32Shell::system_status(),
             volume_pct: 50,
             volume_muted: false,
+            unread_notifs: 0,
             hit_rects: Vec::with_capacity(14),
         }
     }
@@ -295,27 +298,29 @@ impl TopBarState {
         self.hit_rects.push(quit_r);
         rx -= 8.0;
 
-        // 2. Live Date & Clock (crisp Inter SemiBold!)
+        // 2. Live Date & Clock Pill -> Opens Zly Liquid Glass Notification Center (`Bildirim Yöneticisi`)!
+        //    100% centered inside its exact hover pill box (ZERO left/right alignment drift!).
         let clock_text = if settings.show_topbar_date {
-            format!("{}   {}", self.status.date_str, self.status.time_str)
+            format!("{}  {}", self.status.date_str, self.status.time_str)
         } else {
             self.status.time_str.clone()
         };
-        let clock_w = if settings.show_topbar_date { 132.0 } else { 48.0 };
+        let extra_dot_w = if self.unread_notifs > 0 { 12.0 } else { 0.0 };
+        let clock_w = if settings.show_topbar_date { 142.0 } else { 58.0 } + extra_dot_w;
         rx -= clock_w;
         let clock_r = TopBarHitRect {
             x: rx,
             y: 3.0,
             w: clock_w,
             h: 26.0,
-            action: TopBarAction::ToggleControlCenter,
+            action: TopBarAction::ToggleNotificationCenter,
         };
         let c_hov = self.hovered && clock_r.contains(self.cursor_log[0], self.cursor_log[1]);
         if c_hov {
             scene.quads.push(UiQuad::squircle(
-                (clock_r.x - 4.0) * s,
+                clock_r.x * s,
                 clock_r.y * s,
-                (clock_r.w + 8.0) * s,
+                clock_r.w * s,
                 clock_r.h * s,
                 6.0 * s,
                 srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], hov_fill_a),
@@ -327,18 +332,31 @@ impl TopBarState {
         scene.texts.push(
             UiTextRun::single_line(
                 clock_text,
-                rx * s,
+                clock_r.x * s,
                 7.5 * s,
-                clock_w * s,
+                (clock_r.w - extra_dot_w) * s,
                 13.0 * s,
                 17.0 * s,
                 TEXT_PRIMARY,
             )
             .bold()
-            .right(),
+            .centered(),
         );
+        if self.unread_notifs > 0 {
+            scene.quads.push(UiQuad::squircle(
+                (clock_r.x + clock_r.w - 12.0) * s,
+                13.0 * s,
+                6.0 * s,
+                6.0 * s,
+                3.0 * s,
+                srgb_rgba(0xFF, 0x5F, 0x56, 1.0),
+                [0.0; 4],
+                0.0,
+                0.0,
+            ));
+        }
         self.hit_rects.push(clock_r);
-        rx -= 10.0;
+        rx -= 8.0;
 
         // 3. Authentic Apple macOS Control Center Twin Toggle-Sliders Vector Icon (16px)
         let cc_w = 30.0;

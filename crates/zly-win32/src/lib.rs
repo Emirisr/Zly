@@ -835,6 +835,8 @@ pub struct SafeRecoveryGuard {
     autohide_saved: std::sync::Arc<std::sync::atomic::AtomicBool>,
     orig_win_arranging: std::sync::Arc<std::sync::atomic::AtomicBool>,
     win_arranging_saved: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    orig_toasts_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    toasts_saved: std::sync::Arc<std::sync::atomic::AtomicBool>,
     appbar_hwnd: std::sync::Arc<std::sync::atomic::AtomicIsize>,
     orig_work_area: std::sync::Arc<std::sync::Mutex<Option<[i32; 4]>>>,
 }
@@ -846,6 +848,8 @@ impl SafeRecoveryGuard {
         let ah_saved = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let orig_wa_snap = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let wa_snap_saved = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let orig_toasts = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let toasts_sv = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ab_hwnd = std::sync::Arc::new(std::sync::atomic::AtomicIsize::new(0));
         let orig_wa: std::sync::Arc<std::sync::Mutex<Option<[i32; 4]>>> =
             std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -854,6 +858,8 @@ impl SafeRecoveryGuard {
         let panic_ah_saved = std::sync::Arc::clone(&ah_saved);
         let panic_snap = std::sync::Arc::clone(&orig_wa_snap);
         let panic_snap_saved = std::sync::Arc::clone(&wa_snap_saved);
+        let panic_toasts = std::sync::Arc::clone(&orig_toasts);
+        let panic_toasts_saved = std::sync::Arc::clone(&toasts_sv);
         let panic_ab = std::sync::Arc::clone(&ab_hwnd);
         let panic_wa = std::sync::Arc::clone(&orig_wa);
         let prev = std::panic::take_hook();
@@ -875,6 +881,11 @@ impl SafeRecoveryGuard {
                     panic_snap.load(std::sync::atomic::Ordering::Acquire),
                 );
             }
+            if panic_toasts_saved.load(std::sync::atomic::Ordering::Acquire) {
+                Win32Shell::set_windows_toasts_enabled(
+                    panic_toasts.load(std::sync::atomic::Ordering::Acquire),
+                );
+            }
             if let Ok(mut g) = panic_wa.lock()
                 && let Some([l, t, r, b]) = g.take()
             {
@@ -888,8 +899,35 @@ impl SafeRecoveryGuard {
             autohide_saved: ah_saved,
             orig_win_arranging: orig_wa_snap,
             win_arranging_saved: wa_snap_saved,
+            orig_toasts_enabled: orig_toasts,
+            toasts_saved: toasts_sv,
             appbar_hwnd: ab_hwnd,
             orig_work_area: orig_wa,
+        }
+    }
+
+    /// Snapshots original Windows native toast popup state once before Zly silences duplicates.
+    pub fn track_windows_toasts(&self) {
+        if !self
+            .toasts_saved
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            let orig = Win32Shell::get_windows_toasts_enabled();
+            self.orig_toasts_enabled
+                .store(orig, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Restores original Windows native toast popup state immediately.
+    pub fn restore_windows_toasts_now(&self) {
+        if self
+            .toasts_saved
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            Win32Shell::set_windows_toasts_enabled(
+                self.orig_toasts_enabled
+                    .load(std::sync::atomic::Ordering::Acquire),
+            );
         }
     }
 
@@ -980,6 +1018,7 @@ impl Drop for SafeRecoveryGuard {
             self.restore_taskbar_now();
         }
         self.restore_win_arranging_now();
+        self.restore_windows_toasts_now();
         if let Ok(mut g) = self.orig_work_area.lock()
             && let Some([l, t, r, b]) = g.take()
         {

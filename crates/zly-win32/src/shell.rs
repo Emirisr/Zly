@@ -63,10 +63,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, IsZoomed, MSG, MSLLHOOKSTRUCT, PostMessageW, PostThreadMessageW,
     SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
     SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetForegroundWindow, SetWindowLongW, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    SystemParametersInfoW, UnhookWindowsHookEx, WH_MOUSE_LL, WM_CLOSE, WM_COMMAND, WM_HOTKEY,
-    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
+    SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow, SetWindowLongW, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, SystemParametersInfoW, UnhookWindowsHookEx, WH_MOUSE_LL,
+    WM_CLOSE, WM_COMMAND, WM_HOTKEY, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_THICKFRAME, WindowFromPoint, HWND_BROADCAST, SMTO_ABORTIFHUNG,
 };
 use windows::core::{BOOL, Interface, PCWSTR, PWSTR, w};
 
@@ -1646,8 +1647,164 @@ impl Win32Shell {
                     Some(&v.to_le_bytes()),
                 );
                 let _ = RegCloseKey(hkey);
+                let _ = SendMessageTimeoutW(
+                    HWND_BROADCAST,
+                    WM_SETTINGCHANGE,
+                    WPARAM(0),
+                    LPARAM(w!("TraySettings").as_ptr() as isize),
+                    SMTO_ABORTIFHUNG,
+                    150,
+                    None,
+                );
             }
         }
+    }
+
+    /// Reads whether native Windows 11 bottom-right toast banners are enabled (`NOC_GLOBAL_SETTING_TOASTS_ENABLED`).
+    pub fn get_windows_toasts_enabled() -> bool {
+        unsafe {
+            let mut hkey = windows::Win32::System::Registry::HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                w!(r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings"),
+                Some(0),
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            )
+            .is_err()
+            {
+                return true;
+            }
+            let mut val: u32 = 1;
+            let mut sz: u32 = std::mem::size_of::<u32>() as u32;
+            let ok = RegQueryValueExW(
+                hkey,
+                w!("NOC_GLOBAL_SETTING_TOASTS_ENABLED"),
+                None,
+                None,
+                Some(&mut val as *mut u32 as *mut u8),
+                Some(&mut sz),
+            )
+            .is_ok();
+            let _ = RegCloseKey(hkey);
+            if ok { val != 0 } else { true }
+        }
+    }
+
+    /// Enables or silences Windows 11's native bottom-right toast popup banners via official
+    /// `HKCU\...\Notifications\Settings\NOC_GLOBAL_SETTING_TOASTS_ENABLED` so Zly's Liquid Glass
+    /// Notification Banners replace Windows' popups cleanly WITHOUT duplicate toasts AND without
+    /// mutating any DWM attributes! (`SafeRecoveryGuard` restores the original value on exit/panic.)
+    pub fn set_windows_toasts_enabled(enabled: bool) {
+        unsafe {
+            let mut hkey = windows::Win32::System::Registry::HKEY::default();
+            if RegCreateKeyW(
+                HKEY_CURRENT_USER,
+                w!(r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings"),
+                &mut hkey,
+            )
+            .is_ok()
+            {
+                let v: u32 = if enabled { 1 } else { 0 };
+                let _ = RegSetValueExW(
+                    hkey,
+                    w!("NOC_GLOBAL_SETTING_TOASTS_ENABLED"),
+                    Some(0),
+                    REG_DWORD,
+                    Some(&v.to_le_bytes()),
+                );
+                let _ = RegCloseKey(hkey);
+                let _ = SendMessageTimeoutW(
+                    HWND_BROADCAST,
+                    WM_SETTINGCHANGE,
+                    WPARAM(0),
+                    LPARAM(w!("Notifications").as_ptr() as isize),
+                    SMTO_ABORTIFHUNG,
+                    150,
+                    None,
+                );
+            }
+        }
+    }
+
+    /// Reads pinned Microsoft Store / UWP / MSIX apps (like WhatsApp, Minecraft, Terminal, Photos)
+    /// directly from Windows 11's official `HKCU\...\Explorer\Taskband\Favorites` registry blob!
+    /// Returns `(FriendlyName, "shell:AppsFolder\\<AUMID>")` pairs so Store apps pinned to the
+    /// user's Windows taskbar ALWAYS appear in Zly's Dock with crisp 256x256 native icons!
+    pub fn discover_pinned_taskband_uwp_apps() -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let bytes = unsafe {
+            let mut hkey = windows::Win32::System::Registry::HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband"),
+                Some(0),
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            )
+            .is_err()
+            {
+                return out;
+            }
+            let mut sz: u32 = 0;
+            if RegQueryValueExW(hkey, w!("Favorites"), None, None, None, Some(&mut sz)).is_err()
+                || sz < 8
+                || sz > 2_000_000
+            {
+                let _ = RegCloseKey(hkey);
+                return out;
+            }
+            let mut buf = vec![0u8; sz as usize];
+            let ok = RegQueryValueExW(
+                hkey,
+                w!("Favorites"),
+                None,
+                None,
+                Some(buf.as_mut_ptr()),
+                Some(&mut sz),
+            )
+            .is_ok();
+            let _ = RegCloseKey(hkey);
+            if !ok {
+                return out;
+            }
+            buf
+        };
+
+        // Scan UTF-16LE characters for AUMID tokens matching `<PackageFamilyName>_<13-char-id>!<AppId>`
+        let mut u16s = Vec::with_capacity(bytes.len() / 2);
+        for ch in bytes.chunks_exact(2) {
+            u16s.push(u16::from_le_bytes([ch[0], ch[1]]));
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut i = 0usize;
+        while i < u16s.len() {
+            if is_aumid_char(u16s[i]) {
+                let start = i;
+                while i < u16s.len() && is_aumid_char(u16s[i]) {
+                    i += 1;
+                }
+                if i - start >= 18 && i - start <= 140 {
+                    let s = String::from_utf16_lossy(&u16s[start..i]);
+                    if let Some((pkg, app_id)) = s.split_once('!')
+                        && !app_id.is_empty()
+                        && let Some((prefix, pub_id)) = pkg.rsplit_once('_')
+                        && pub_id.len() == 13
+                        && pub_id.chars().all(|c| c.is_ascii_alphanumeric())
+                        && prefix.len() >= 3
+                    {
+                        let key = s.to_ascii_lowercase();
+                        if seen.insert(key) {
+                            let label = friendly_uwp_name(prefix, app_id);
+                            out.push((label, format!("shell:AppsFolder\\{s}")));
+                        }
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+        out
     }
 
     /// Returns the raw foreground HWND (fast 20ns check for instant border styling on focus change).
@@ -2026,6 +2183,48 @@ fn parse_toast_xml(xml: &str) -> Option<CapturedNotification> {
         title,
         body,
     })
+}
+
+fn is_aumid_char(u: u16) -> bool {
+    if u > 127 {
+        return false;
+    }
+    let c = u as u8 as char;
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '!')
+}
+
+fn friendly_uwp_name(prefix: &str, app_id: &str) -> String {
+    let low = prefix.to_ascii_lowercase();
+    if low.contains("whatsapp") {
+        return "WhatsApp".to_owned();
+    }
+    if low.contains("spotify") {
+        return "Spotify".to_owned();
+    }
+    if low.contains("windowsterminal") {
+        return "Terminal".to_owned();
+    }
+    if low.contains("screensketch") || low.contains("snipping") {
+        return "Snipping Tool".to_owned();
+    }
+    if low.contains("minecraft") || app_id.eq_ignore_ascii_case("Minecraft") {
+        return "Minecraft".to_owned();
+    }
+    if low.contains("windowsstore") {
+        return "Microsoft Store".to_owned();
+    }
+    if low.contains("xbox") {
+        return "Xbox".to_owned();
+    }
+    if app_id != "App" && app_id.len() >= 3 {
+        return app_id.to_owned();
+    }
+    prefix
+        .rsplit('.')
+        .next()
+        .unwrap_or(prefix)
+        .trim_end_matches("Desktop")
+        .to_owned()
 }
 
 fn friendly_app_name_from_path(exe_path: &str) -> String {

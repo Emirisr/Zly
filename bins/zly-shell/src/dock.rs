@@ -296,6 +296,8 @@ pub struct DockState {
     pub scales: Vec<f32>,
     /// Smooth macOS launch bounce phase (`0.0` = idle, `> 0.0` = decaying sinusoidal bounce).
     pub bounce_timers: Vec<f32>,
+    /// Instant 130ms tactile press-squish feedback (`0.0` = idle, `1.0` -> `0.0` crisp click pop).
+    pub press_pops: Vec<f32>,
     pub hit_rects: Vec<DockHitRect>,
     pinned_templates: Vec<(String, String)>,
     /// Preserves stable slot order for unpinned running apps across Z-order changes!
@@ -317,6 +319,7 @@ impl DockState {
             items: Vec::with_capacity(24),
             scales: Vec::with_capacity(24),
             bounce_timers: Vec::with_capacity(24),
+            press_pops: Vec::with_capacity(24),
             hit_rects: Vec::with_capacity(24),
             pinned_templates,
             running_order: Vec::with_capacity(16),
@@ -345,7 +348,18 @@ impl DockState {
 
     pub fn trigger_launch_bounce(&mut self, idx: usize) {
         if idx < self.bounce_timers.len() {
-            self.bounce_timers[idx] = 0.65;
+            self.bounce_timers[idx] = 0.60;
+        }
+        self.trigger_click_pop(idx);
+    }
+
+    /// Instant tactile macOS click feedback (zero-lag squish & pop on every Dock icon click!).
+    pub fn trigger_click_pop(&mut self, idx: usize) {
+        if self.press_pops.len() != self.items.len() {
+            self.press_pops.resize(self.items.len(), 0.0);
+        }
+        if idx < self.press_pops.len() {
+            self.press_pops[idx] = 1.0;
         }
     }
 
@@ -511,16 +525,17 @@ impl DockState {
 
         self.scales = new_scales;
         self.bounce_timers = new_bounces;
+        self.press_pops.resize(next.len(), 0.0);
         self.items = next;
     }
 
-    /// Advances smooth raised-cosine macOS magnification & launch bounce animations.
-    /// Frame-rate-independent exponential smoothing (`1 - exp(-k*dt)`), finite support
-    /// (distant icons stay 100% locked at 0.0 -> ZERO trembling), and full vertical hover zone!
+    /// Advances smooth raised-cosine macOS magnification, tactile click pop & launch bounce.
+    /// Crisp 144Hz exponential smoothing (`k = 28` / `48`) for instant zero-lag Apple feel!
     pub fn tick_animation(&mut self, dt: f32, settings: &UserSettings) -> bool {
         if self.scales.len() != self.items.len() {
             self.scales.resize(self.items.len(), 0.0);
             self.bounce_timers.resize(self.items.len(), 0.0);
+            self.press_pops.resize(self.items.len(), 0.0);
         }
         let count = self.items.len();
         if count == 0 {
@@ -528,8 +543,8 @@ impl DockState {
         }
 
         let dt = dt.clamp(0.0005, 0.05);
-        let smooth_alpha = 1.0 - (-20.0 * dt).exp();
-        let cursor_alpha = 1.0 - (-30.0 * dt).exp();
+        let smooth_alpha = 1.0 - (-28.0 * dt).exp();
+        let cursor_alpha = 1.0 - (-48.0 * dt).exp();
 
         let preview_active = if self.preview_timer > 0.0 {
             self.preview_timer = (self.preview_timer - dt).max(0.0);
@@ -549,9 +564,9 @@ impl DockState {
         }
         self.was_hovered = self.hovered;
 
-        let base = (settings.dock_icon_size as f32).clamp(36.0, 68.0);
+        let base = (settings.dock_icon_size as f32).clamp(28.0, 68.0);
         let max_boost = dock_max_boost(settings);
-        let pill_h = base + 20.0;
+        let pill_h = (settings.dock_capsule_height as f32).clamp(50.0, 108.0);
         let pill_y = self.height_log - pill_h - PILL_BOTTOM_MARGIN;
         let sep_count = self.items.iter().filter(|i| i.is_separator_before).count();
         let rest_total_w =
@@ -600,6 +615,10 @@ impl DockState {
 
             if self.bounce_timers[i] > 0.0 {
                 self.bounce_timers[i] = (self.bounce_timers[i] - dt).max(0.0);
+                animating = true;
+            }
+            if i < self.press_pops.len() && self.press_pops[i] > 0.0 {
+                self.press_pops[i] = (self.press_pops[i] - dt * 7.5).max(0.0);
                 animating = true;
             }
             x += base + ICON_GAP;
@@ -738,17 +757,21 @@ impl DockState {
             }
 
             let mag = self.scales[i];
-            let sz = base + max_boost * mag;
+            let pop = self.press_pops.get(i).copied().unwrap_or(0.0);
+            // Crisp tactile Apple click squish (scales down 11% on press, pops right back!)
+            let press_mul = 1.0 - (pop * std::f32::consts::PI).sin().abs() * 0.11;
+            let sz_slot = base + max_boost * mag;
+            let sz = sz_slot * press_mul;
             let bounce_t = self.bounce_timers[i];
             let bounce_y = if bounce_t > 0.0 {
-                ((bounce_t / 0.65) * std::f32::consts::PI * 2.0).sin().abs()
-                    * 16.0
-                    * (bounce_t / 0.65)
+                ((bounce_t / 0.60) * std::f32::consts::PI * 2.0).sin().abs()
+                    * 15.0
+                    * (bounce_t / 0.60)
             } else {
                 0.0
             };
             let lift = (settings.dock_mag_lift as f32) * mag * mag_factor + bounce_y;
-            let ix = cur_x;
+            let ix = cur_x + (sz_slot - sz) * 0.5;
             let iy = base_bottom_y - sz - lift;
 
             // Tight per-icon hit rect strictly wrapping the visible icon (ZERO invisible top bleed!)
@@ -890,11 +913,13 @@ impl DockState {
                 ));
             }
 
-            cur_x += sz + ICON_GAP;
+            cur_x += sz_slot + ICON_GAP;
         }
 
-        // 3. Floating macOS Dock Label Pill — guaranteed 12px air gap above tallest magnified icon!
-        if let Some((idx, cx, icon_top_y)) = hovered_tip {
+        // 3. Floating macOS Dock Label Pill (respects `settings.show_dock_tooltips` toggle!)
+        if settings.show_dock_tooltips
+            && let Some((idx, cx, icon_top_y)) = hovered_tip
+        {
             let label = &self.items[idx].label;
             let tip_w = (label.len() as f32 * 7.6 + 24.0).clamp(62.0, 200.0);
             let tip_x = (cx - tip_w * 0.5).clamp(8.0, self.width_log - tip_w - 8.0);
@@ -930,7 +955,8 @@ impl DockState {
 fn pinned_matches_running(pin_label: &str, pin_path: &str, run: &RunningAppInfo) -> bool {
     let p_path = pin_path.to_ascii_lowercase();
     let r_exe = run.exe_path.to_ascii_lowercase();
-    if p_path == r_exe {
+    let r_icon = run.icon_key.to_ascii_lowercase();
+    if p_path == r_exe || p_path == r_icon {
         return true;
     }
     let p_lbl = pin_label.to_ascii_lowercase();
@@ -1007,6 +1033,16 @@ fn discover_default_pinned_apps() -> Vec<(String, String)> {
                     .cmp(&rank(&b.0))
                     .then_with(|| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()))
             });
+            // Also append pinned Microsoft Store / UWP apps (WhatsApp, Minecraft, etc.)
+            // directly from Windows 11's `Taskband\Favorites` registry!
+            for (uwp_label, uwp_uri) in zly_win32::Win32Shell::discover_pinned_taskband_uwp_apps() {
+                if !entries
+                    .iter()
+                    .any(|(l, _)| l.eq_ignore_ascii_case(&uwp_label))
+                {
+                    entries.push((uwp_label, uwp_uri));
+                }
+            }
             if !entries.is_empty() {
                 return entries;
             }

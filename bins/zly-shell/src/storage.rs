@@ -204,6 +204,10 @@ pub struct UserSettings {
     pub show_dock_spotlight: bool,
     /// Whether the built-in Settings icon is shown in the Dock (removable!).
     pub show_dock_settings: bool,
+    /// Show floating app name label pill above Dock icons on hover.
+    pub show_dock_tooltips: bool,
+    /// Reserve desktop work-area space above the Dock (macOS style: maximized windows stop above Dock!).
+    pub reserve_dock_work_area: bool,
     /// Lowercase labels/paths of pinned Dock apps hidden/removed by the user.
     pub hidden_pinned_apps: Vec<String>,
     /// Dedicated calm Top Menu Bar glass translucency (`0..=100`, default `25` — zero white glare!).
@@ -245,6 +249,8 @@ impl Default for UserSettings {
             dock_mag_lift: 10,
             show_dock_spotlight: true,
             show_dock_settings: true,
+            show_dock_tooltips: true,
+            reserve_dock_work_area: true,
             hidden_pinned_apps: Vec::new(),
             topbar_glass_percent: 25,
             show_topbar_battery: true,
@@ -366,6 +372,8 @@ pub fn load_settings() -> UserSettings {
                 }
                 "show_dock_spotlight" => s.show_dock_spotlight = b,
                 "show_dock_settings" => s.show_dock_settings = b,
+                "show_dock_tooltips" => s.show_dock_tooltips = b,
+                "reserve_dock_work_area" => s.reserve_dock_work_area = b,
                 "hidden_pinned_apps" => {
                     s.hidden_pinned_apps = v
                         .split('|')
@@ -400,7 +408,7 @@ pub fn save_settings(s: &UserSettings) {
     let _ = fs::create_dir_all(&dir);
     let hidden_joined = s.hidden_pinned_apps.join("|");
     let body = format!(
-        "settings_version=7\nsquircle_icons={}\nglass_mode={}\nliquid_percent={}\ndock_liquid_percent={}\npopover_glass_percent={}\nsurface_theme={}\ndock_theme={}\ndock_capsule_height={}\ndock_icon_size={}\ndock_mag_enabled={}\ndock_magnification={}\ndock_mag_spread={}\ndock_mag_lift={}\nshow_dock_spotlight={}\nshow_dock_settings={}\nhidden_pinned_apps={}\ntopbar_glass_percent={}\nshow_topbar_battery={}\nshow_topbar_date={}\nshow_hidden={}\nshow_topbar={}\nshow_dock={}\nhide_native_taskbar={}\nblock_windows_snap_bar={}\nstyle_external_windows={}\nenable_desktop_context_menu={}\nenable_macos_window_chrome={}\nenable_genie_animation={}\nenable_zly_notifications={}\n",
+        "settings_version=8\nsquircle_icons={}\nglass_mode={}\nliquid_percent={}\ndock_liquid_percent={}\npopover_glass_percent={}\nsurface_theme={}\ndock_theme={}\ndock_capsule_height={}\ndock_icon_size={}\ndock_mag_enabled={}\ndock_magnification={}\ndock_mag_spread={}\ndock_mag_lift={}\nshow_dock_spotlight={}\nshow_dock_settings={}\nshow_dock_tooltips={}\nreserve_dock_work_area={}\nhidden_pinned_apps={}\ntopbar_glass_percent={}\nshow_topbar_battery={}\nshow_topbar_date={}\nshow_hidden={}\nshow_topbar={}\nshow_dock={}\nhide_native_taskbar={}\nblock_windows_snap_bar={}\nstyle_external_windows={}\nenable_desktop_context_menu={}\nenable_macos_window_chrome={}\nenable_genie_animation={}\nenable_zly_notifications={}\n",
         if s.squircle_icons { 1 } else { 0 },
         s.glass_mode.as_u8(),
         s.liquid_percent,
@@ -416,6 +424,8 @@ pub fn save_settings(s: &UserSettings) {
         s.dock_mag_lift,
         if s.show_dock_spotlight { 1 } else { 0 },
         if s.show_dock_settings { 1 } else { 0 },
+        if s.show_dock_tooltips { 1 } else { 0 },
+        if s.reserve_dock_work_area { 1 } else { 0 },
         hidden_joined,
         s.topbar_glass_percent,
         if s.show_topbar_battery { 1 } else { 0 },

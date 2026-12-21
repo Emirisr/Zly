@@ -214,11 +214,12 @@ enum HitAction {
     SetDockMagLiftSlider,
     ToggleDockSpotlightSetting,
     ToggleDockSettingsIconSetting,
+    ToggleDockTooltipsSetting,
+    ToggleReserveDockSpaceSetting,
     RestoreDockAppsSetting,
     SetSurfaceTheme(SurfaceTheme),
     SetDockTheme(SurfaceTheme),
     ToggleTopBarSetting,
-    ToggleDockSetting,
     ToggleHideTaskbarSetting,
     ToggleBlockSnapBarSetting,
     ToggleRecycleBinSetting,
@@ -1028,12 +1029,13 @@ impl AppState {
             HitAction::SetDockMagLiftSlider => 36,
             HitAction::ToggleDockSpotlightSetting => 72,
             HitAction::ToggleDockSettingsIconSetting => 73,
+            HitAction::ToggleDockTooltipsSetting => 79,
+            HitAction::ToggleReserveDockSpaceSetting => 80,
             HitAction::RestoreDockAppsSetting => 74,
             HitAction::SetSurfaceTheme(t) => 40 + t.as_u8() as u32,
             HitAction::SetDockTheme(t) => 50 + t.as_u8() as u32,
             HitAction::ResetPlacesSetting => 21,
             HitAction::ToggleTopBarSetting => 22,
-            HitAction::ToggleDockSetting => 23,
             HitAction::ToggleHideTaskbarSetting => 24,
             HitAction::ToggleBlockSnapBarSetting => 75,
             HitAction::ToggleRecycleBinSetting => 76,
@@ -2694,11 +2696,25 @@ impl AppState {
                         29u32,
                     ),
                     (
-                        "Floating Animated Dock",
-                        "3D curved glass capsule + hit-region",
-                        self.settings.show_dock,
-                        HitAction::ToggleDockSetting,
-                        23u32,
+                        "Show Dock Icon Labels",
+                        "Show floating app name pill on hover",
+                        self.settings.show_dock_tooltips,
+                        HitAction::ToggleDockTooltipsSetting,
+                        79u32,
+                    ),
+                    (
+                        "Keep Windows Above Dock",
+                        "macOS work area (apps stop above Dock)",
+                        self.settings.reserve_dock_work_area,
+                        HitAction::ToggleReserveDockSpaceSetting,
+                        80u32,
+                    ),
+                    (
+                        "Hide Windows Taskbar",
+                        "Full screen work area (safe restore)",
+                        self.settings.hide_native_taskbar,
+                        HitAction::ToggleHideTaskbarSetting,
+                        24u32,
                     ),
                     (
                         "Show Spotlight in Dock",
@@ -2713,20 +2729,6 @@ impl AppState {
                         self.settings.show_dock_settings,
                         HitAction::ToggleDockSettingsIconSetting,
                         73u32,
-                    ),
-                    (
-                        "Hide Windows Taskbar",
-                        "Full screen work area (safe restore)",
-                        self.settings.hide_native_taskbar,
-                        HitAction::ToggleHideTaskbarSetting,
-                        24u32,
-                    ),
-                    (
-                        "Squircle Icon Frames",
-                        "Wrap Dock icons inside glass tiles",
-                        self.settings.squircle_icons,
-                        HitAction::ToggleSquircleSetting,
-                        18u32,
                     ),
                 ];
                 cur_y_log = draw_toggles(self, scene, cur_y_log, &dock_rows) + 4.0;
@@ -3440,12 +3442,52 @@ impl ZlyApp {
 
     fn push_zly_notification(&mut self, notif: CapturedNotification) {
         if self.notif_state.push(notif) {
+            self.topbar_state.unread_notifs = self.notif_state.unread_count;
+            self.topbar_dirty = true;
             self.notif_dirty = true;
             if let Some(nw) = &mut self.notif {
+                let sf = nw.window.scale_factor() as f32;
+                Win32Shell::set_window_hit_region(nw.hwnd_raw, self.notif_state.hit_region_phys(sf));
                 nw.set_shown(true);
                 nw.window.request_redraw();
             }
+        } else {
+            self.topbar_state.unread_notifs = self.notif_state.unread_count;
+            self.topbar_dirty = true;
         }
+    }
+
+    fn toggle_notification_center(&mut self) {
+        if let Some(cc) = &mut self.cc
+            && cc.visible
+        {
+            cc.set_shown(false);
+        }
+        if self.notif_state.drawer_open {
+            self.notif_state.close_drawer();
+            self.notif_dirty = true;
+            if let Some(nw) = &mut self.notif {
+                let sf = nw.window.scale_factor() as f32;
+                Win32Shell::set_window_hit_region(nw.hwnd_raw, self.notif_state.hit_region_phys(sf));
+                if !self.notif_state.should_be_visible() {
+                    nw.set_shown(false);
+                } else {
+                    nw.window.request_redraw();
+                }
+            }
+        } else {
+            self.notif_state.open_drawer();
+            self.topbar_state.unread_notifs = 0;
+            self.topbar_dirty = true;
+            self.notif_dirty = true;
+            if let Some(nw) = &mut self.notif {
+                Win32Shell::set_window_hit_region(nw.hwnd_raw, None);
+                nw.set_shown(true);
+                nw.window.focus_window();
+                nw.window.request_redraw();
+            }
+        }
+        self.sync_backdrop_exclude_rects();
     }
 
     fn execute_desktop_menu_action(&mut self, action: DesktopMenuAction) {
@@ -3681,6 +3723,14 @@ impl ZlyApp {
     }
 
     fn toggle_control_center(&mut self) {
+        if self.notif_state.drawer_open {
+            self.notif_state.close_drawer();
+            if let Some(nw) = &mut self.notif
+                && !self.notif_state.should_be_visible()
+            {
+                nw.set_shown(false);
+            }
+        }
         let was_open = self.cc.as_ref().is_some_and(|w| w.visible);
         if was_open {
             if let Some(cc) = &mut self.cc {
@@ -3764,6 +3814,7 @@ impl ZlyApp {
         Win32Shell::scrub_all_shell_popup_dwm_borders();
         self.guard.restore_taskbar_now();
         self.guard.restore_win_arranging_now();
+        self.guard.restore_windows_toasts_now();
         self.guard.restore_work_area_now();
         event_loop.exit();
     }
@@ -3826,17 +3877,30 @@ impl ZlyApp {
             return;
         }
         let metrics = Win32Shell::primary_monitor_metrics();
+        let sf = self
+            .dock
+            .as_ref()
+            .or(self.topbar.as_ref())
+            .map(|w| w.window.scale_factor() as f32)
+            .unwrap_or(1.5);
         let top_reserve = if self.state.settings.show_topbar {
             self.topbar.as_ref().map(|t| t.size_phys[1] as i32).unwrap_or(0)
         } else {
             0
         };
+        // Optional macOS-style work area: maximized windows stop cleanly ABOVE the Dock capsule!
+        let bottom_reserve =
+            if self.state.settings.reserve_dock_work_area && self.state.settings.show_dock {
+                ((self.state.settings.dock_capsule_height as f32 + 22.0) * sf).round() as i32
+            } else {
+                0
+            };
 
-        if self.state.settings.hide_native_taskbar {
+        if self.state.settings.hide_native_taskbar || bottom_reserve > 0 {
             let want_l = metrics.mon_x;
             let want_t = metrics.mon_y + top_reserve;
             let want_r = metrics.mon_x + metrics.mon_w as i32;
-            let want_b = metrics.mon_y + metrics.mon_h as i32;
+            let want_b = metrics.mon_y + metrics.mon_h as i32 - bottom_reserve;
             let cur_r = metrics.work_x + metrics.work_w as i32;
             let cur_b = metrics.work_y + metrics.work_h as i32;
             if metrics.work_x != want_l
@@ -4335,7 +4399,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         );
         notif_win.set_outer_position(PhysicalPosition::new(nx, ny));
         let notif_hwnd = extract_hwnd(&notif_win);
-        Win32Shell::configure_shell_overlay_window(notif_hwnd, true);
+        Win32Shell::configure_shell_overlay_window(notif_hwnd, false);
         let notif_bundle = create_window_surface(&core, 9, notif_win, notif_hwnd, [nx, ny]);
 
         // 5. Seed initial live behind-monitor backdrop ONCE into the single shared `GlassRenderer`!
@@ -4406,6 +4470,10 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             self.guard.track_win_arranging();
             Win32Shell::set_win_arranging(false);
         }
+        if self.state.settings.enable_zly_notifications {
+            self.guard.track_windows_toasts();
+            Win32Shell::set_windows_toasts_enabled(false);
+        }
 
         if self.state.settings.hide_native_taskbar {
             self.guard.arm();
@@ -4424,17 +4492,23 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             );
             self.guard.track_appbar(tb_hwnd);
         }
-        if self.state.settings.hide_native_taskbar {
+        if self.state.settings.hide_native_taskbar || self.state.settings.reserve_dock_work_area {
             let top_reserve = if self.state.settings.show_topbar {
                 tb_h_phys as i32
             } else {
                 0
             };
+            let bottom_reserve =
+                if self.state.settings.reserve_dock_work_area && self.state.settings.show_dock {
+                    ((self.state.settings.dock_capsule_height as f32 + 22.0) * sf).round() as i32
+                } else {
+                    0
+                };
             Win32Shell::set_work_area(
                 metrics.mon_x,
                 metrics.mon_y + top_reserve,
                 metrics.mon_x + metrics.mon_w as i32,
-                metrics.mon_y + metrics.mon_h as i32,
+                metrics.mon_y + metrics.mon_h as i32 - bottom_reserve,
             );
         }
         if self.state.settings.style_external_windows {
@@ -4546,6 +4620,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             // every single pixel above/beside the pill remains 100% click-through & drag-through!
             let scales_active = self.dock_state.scales.iter().any(|&v| v > 0.01)
                 || self.dock_state.bounce_timers.iter().any(|&v| v > 0.001)
+                || self.dock_state.press_pops.iter().any(|&v| v > 0.001)
                 || self.dock_state.preview_timer > 0.001;
             let desired_rgn: Option<[i32; 4]> = if !self.external_drag_lock
                 && (self.dock_state.hovered || scales_active)
@@ -4755,13 +4830,20 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
 
         let notif_animating = if self.notif.as_ref().is_some_and(|w| w.visible) {
             let changed = self.notif_state.tick(dock_dt);
-            if self.notif_state.is_empty() {
+            if !self.notif_state.should_be_visible() {
                 if let Some(nw) = &mut self.notif {
                     nw.set_shown(false);
                 }
                 false
             } else {
                 if changed {
+                    if let Some(nw) = &self.notif {
+                        let sf = nw.window.scale_factor() as f32;
+                        Win32Shell::set_window_hit_region(
+                            nw.hwnd_raw,
+                            self.notif_state.hit_region_phys(sf),
+                        );
+                    }
                     self.notif_dirty = true;
                 }
                 changed
@@ -4887,9 +4969,9 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         {
             event_loop.set_control_flow(ControlFlow::Poll);
         } else if self.dock.as_ref().is_some_and(|w| w.visible) {
-            // Crisp 16ms OS cursor check so hovering onto the click-through Dock triggers instantly!
+            // Razor-instant 8ms (120Hz) OS cursor check so hovering onto the Dock has ZERO lag!
             event_loop.set_control_flow(ControlFlow::WaitUntil(
-                Instant::now() + Duration::from_millis(16),
+                Instant::now() + Duration::from_millis(8),
             ));
         } else if live_glass_running || uploaded_backdrop {
             event_loop.set_control_flow(ControlFlow::WaitUntil(
@@ -4909,9 +4991,25 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        // Route Zly Liquid Glass macOS Notification Banner events (slot 9)
+        // Route Zly Liquid Glass macOS Notification Banner & Notification Center events (slot 9)
         if self.notif.as_ref().is_some_and(|w| w.window.id() == id) {
             match event {
+                WindowEvent::Focused(false) => {
+                    if self.notif_state.drawer_open {
+                        self.notif_state.close_drawer();
+                        self.notif_dirty = true;
+                        if let Some(nw) = &mut self.notif {
+                            let sf = nw.window.scale_factor() as f32;
+                            Win32Shell::set_window_hit_region(
+                                nw.hwnd_raw,
+                                self.notif_state.hit_region_phys(sf),
+                            );
+                            if !self.notif_state.should_be_visible() {
+                                nw.set_shown(false);
+                            }
+                        }
+                    }
+                }
                 WindowEvent::CursorMoved { position, .. } => {
                     if let Some(nw) = &self.notif {
                         let sf = nw.window.scale_factor() as f32;
@@ -4935,9 +5033,36 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                     ..
                 } => {
                     let [lx, ly] = self.notif_state.cursor_log;
-                    if let Some(bid) = self.notif_state.hit_test(lx, ly) {
-                        self.notif_state.dismiss(bid);
+                    if let Some(act) = self.notif_state.hit_test(lx, ly) {
+                        self.notif_state.handle_action(act);
+                        self.topbar_state.unread_notifs = self.notif_state.unread_count;
+                        self.topbar_dirty = true;
                         self.notif_dirty = true;
+                        if let Some(nw) = &mut self.notif {
+                            let sf = nw.window.scale_factor() as f32;
+                            Win32Shell::set_window_hit_region(
+                                nw.hwnd_raw,
+                                self.notif_state.hit_region_phys(sf),
+                            );
+                            if !self.notif_state.should_be_visible() {
+                                nw.set_shown(false);
+                            } else {
+                                nw.window.request_redraw();
+                            }
+                        }
+                    }
+                }
+                WindowEvent::KeyboardInput {
+                    event:
+                        KeyEvent {
+                            logical_key: Key::Named(NamedKey::Escape),
+                            state: ElementState::Pressed,
+                            ..
+                        },
+                    ..
+                } => {
+                    if self.notif_state.drawer_open {
+                        self.toggle_notification_center();
                     }
                 }
                 WindowEvent::Resized(new_size) => {
@@ -5544,6 +5669,9 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                         match act {
                             TopBarAction::ToggleSpotlight => self.toggle_spotlight(),
                             TopBarAction::ToggleControlCenter => self.toggle_control_center(),
+                            TopBarAction::ToggleNotificationCenter => {
+                                self.toggle_notification_center()
+                            }
                             TopBarAction::ToggleSwitcher => self.toggle_switcher(),
                             TopBarAction::ToggleMute => {
                                 let m = Win32Shell::toggle_master_mute();
@@ -5783,6 +5911,11 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                     if let Some(idx) = self.dock_state.hit_test(lx, ly)
                         && let Some(item) = self.dock_state.items.get(idx).cloned()
                     {
+                        self.dock_state.trigger_click_pop(idx);
+                        self.dock_dirty = true;
+                        if let Some(dk) = &self.dock {
+                            dk.window.request_redraw();
+                        }
                         match item.kind {
                             DockItemKind::Spotlight => self.toggle_spotlight(),
                             DockItemKind::Settings => {
@@ -5975,6 +6108,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                             self.state.settings.dock_capsule_height = (50.0 + f * 58.0).round() as u8;
                             save_settings(&self.state.settings);
                             self.sync_dock_window_bounds();
+                            self.sync_desktop_work_area();
                             self.dock_hit_region = None;
                             self.mark_all_dirty();
                         }
@@ -6197,6 +6331,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                     (50.0 + f * 58.0).round() as u8;
                                 save_settings(&self.state.settings);
                                 self.sync_dock_window_bounds();
+                                self.sync_desktop_work_area();
                                 self.dock_hit_region = None;
                                 self.mark_all_dirty();
                             }
@@ -6239,6 +6374,20 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                             self.sync_dock_window_bounds();
                             self.dock_hit_region = None;
                             self.mark_all_dirty();
+                        }
+                        HitAction::ToggleDockTooltipsSetting => {
+                            self.state.settings.show_dock_tooltips =
+                                !self.state.settings.show_dock_tooltips;
+                            save_settings(&self.state.settings);
+                            self.dock_dirty = true;
+                            self.state.dirty = true;
+                        }
+                        HitAction::ToggleReserveDockSpaceSetting => {
+                            self.state.settings.reserve_dock_work_area =
+                                !self.state.settings.reserve_dock_work_area;
+                            save_settings(&self.state.settings);
+                            self.sync_desktop_work_area();
+                            self.state.dirty = true;
                         }
                         HitAction::RestoreDockAppsSetting => {
                             self.state.settings.show_dock_spotlight = true;
@@ -6349,12 +6498,6 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                             self.sync_shell_visibility();
                             self.state.dirty = true;
                         }
-                        HitAction::ToggleDockSetting => {
-                            self.state.settings.show_dock = !self.state.settings.show_dock;
-                            save_settings(&self.state.settings);
-                            self.sync_shell_visibility();
-                            self.state.dirty = true;
-                        }
                         HitAction::ToggleHideTaskbarSetting => {
                             self.state.settings.hide_native_taskbar =
                                 !self.state.settings.hide_native_taskbar;
@@ -6404,6 +6547,12 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                             self.state.settings.enable_zly_notifications =
                                 !self.state.settings.enable_zly_notifications;
                             save_settings(&self.state.settings);
+                            if self.state.settings.enable_zly_notifications {
+                                self.guard.track_windows_toasts();
+                                Win32Shell::set_windows_toasts_enabled(false);
+                            } else {
+                                Win32Shell::set_windows_toasts_enabled(true);
+                            }
                             self.state.dirty = true;
                         }
                         HitAction::TestNotificationBanner => {
@@ -6706,6 +6855,7 @@ fn main() {
     let mut screenshot_context_menu: Option<PathBuf> = None;
     let mut screenshot_chrome: Option<PathBuf> = None;
     let mut screenshot_notif: Option<PathBuf> = None;
+    let mut screenshot_notif_center: Option<PathBuf> = None;
     let mut initial_query: Option<String> = None;
     let mut browse_folder: Option<PathBuf> = None;
     let mut open_settings = false;
@@ -6748,6 +6898,10 @@ fn main() {
             }
             "--screenshot-notifications" if i + 1 < args.len() => {
                 screenshot_notif = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--screenshot-notif-center" if i + 1 < args.len() => {
+                screenshot_notif_center = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--query" if i + 1 < args.len() => {
@@ -6800,6 +6954,8 @@ fn main() {
     if safe_preview {
         settings.hide_native_taskbar = false;
         settings.block_windows_snap_bar = false;
+        settings.reserve_dock_work_area = false;
+        settings.enable_zly_notifications = false;
     }
     if let Some(g) = glass_override {
         settings.glass_mode = g;
@@ -6994,6 +7150,44 @@ fn main() {
             scene
         })
         .expect("render notifications audit PNG");
+        return;
+    }
+
+    // Offscreen visual audit: Zly Top Bar Liquid Glass Notification Center Drawer
+    if let Some(out_png) = screenshot_notif_center {
+        let scale = 2.0f32;
+        let w = (NOTIF_W_LOGICAL * scale) as u32;
+        let h = (NOTIF_H_LOGICAL * scale) as u32;
+        let mut ns = NotificationState::new();
+        ns.push(CapturedNotification {
+            app_name: "Snipping Tool".to_owned(),
+            title: "Ekran görüntüsü panoya kopyalandı".to_owned(),
+            body: "Ekran görüntüleri klasörüne otomatik olarak kaydedildi.".to_owned(),
+        });
+        ns.push(CapturedNotification {
+            app_name: "WhatsApp".to_owned(),
+            title: "Emir".to_owned(),
+            body: "Bildirim Yöneticisi tertemiz çalışıyor!".to_owned(),
+        });
+        ns.open_drawer();
+        ns.drawer_scale.snap_to(1.0);
+        ns.drawer_opacity.snap_to(1.0);
+        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
+            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
+                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
+            }
+            let mut scene = UiScene::default();
+            ns.build_scene(
+                scale,
+                &settings,
+                [0.72, 0.04, 0.26, 0.44],
+                false,
+                0.0,
+                &mut scene,
+            );
+            scene
+        })
+        .expect("render notification center audit PNG");
         return;
     }
 
