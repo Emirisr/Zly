@@ -2436,24 +2436,42 @@ fn read_all_toast_xmls(path: &Path) -> Vec<String> {
     if f.read_to_end(&mut buf).is_err() {
         return Vec::new();
     }
-    let text = String::from_utf8_lossy(&buf);
+    extract_toast_xmls_from_bytes(&buf)
+}
+
+/// Scans raw binary SQLite DB/WAL bytes for `<toast ...>...</toast>` slices with ZERO
+/// UTF-8 char-boundary slicing panics and ZERO full-file string allocation!
+fn extract_toast_xmls_from_bytes(buf: &[u8]) -> Vec<String> {
+    const OPEN: &[u8] = b"<toast";
+    const CLOSE: &[u8] = b"</toast>";
     let mut out = Vec::new();
     let mut cursor = 0usize;
-    while let Some(rel_start) = text[cursor..].find("<toast") {
+    while cursor + OPEN.len() <= buf.len() {
+        let Some(rel_start) = find_bytes(&buf[cursor..], OPEN) else {
+            break;
+        };
         let start = cursor + rel_start;
-        let search_end = (start + 8192).min(text.len());
-        if let Some(rel_end) = text[start..search_end].find("</toast>") {
-            let end = start + rel_end + 8;
-            let slice = &text[start..end];
+        let search_end = (start + 8192).min(buf.len());
+        if let Some(rel_end) = find_bytes(&buf[start..search_end], CLOSE) {
+            let end = start + rel_end + CLOSE.len();
+            let slice = &buf[start..end];
             if slice.len() > 24 && slice.len() < 8192 {
-                out.push(slice.to_owned());
+                out.push(String::from_utf8_lossy(slice).into_owned());
             }
             cursor = end;
         } else {
-            cursor = start + 6;
+            cursor = start + OPEN.len();
         }
     }
     out
+}
+
+#[inline]
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 fn try_position_desktop_item(
@@ -2709,6 +2727,20 @@ mod tests {
         assert_eq!(parsed.app_name, "Snipping Tool");
         assert_eq!(parsed.title, "Ekran görüntüsü panoya kopyalandı");
         assert!(parsed.body.contains("kaydedildi"));
+    }
+
+    #[test]
+    fn binary_wal_scan_never_panics_on_non_utf8_boundaries() {
+        let mut raw = vec![0xFFu8; 9000];
+        let xml = b"<toast><visual><binding><text>Merhaba G\xC3\xB6rsel</text></binding></visual></toast>";
+        raw[10..10 + xml.len()].copy_from_slice(xml);
+        // Unclosed <toast right before invalid UTF-8 bytes crossing 8192 boundary
+        raw[500..506].copy_from_slice(b"<toast");
+        let found = extract_toast_xmls_from_bytes(&raw);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].contains("Merhaba"));
+        // Also verify real WpnNotificationWatcher::new() initializes cleanly without panicking!
+        let _watcher = WpnNotificationWatcher::new();
     }
 
     #[test]

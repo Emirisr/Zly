@@ -199,9 +199,10 @@ impl TopBarState {
         self.hit_rects.push(brand_r);
         x_log += 36.0;
 
-        // 2. Active Foreground App Name
-        let app_label = if self.active_app.len() > 22 {
-            format!("{}...", &self.active_app[..19])
+        // 2. Active Foreground App Name (100% UTF-8 safe for Turkish/Unicode app titles!)
+        let app_label = if self.active_app.chars().count() > 22 {
+            let trunc: String = self.active_app.chars().take(19).collect();
+            format!("{trunc}...")
         } else {
             self.active_app.clone()
         };
