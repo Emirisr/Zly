@@ -59,6 +59,7 @@ pub enum SettingsWinAction {
     SetUnifiedTheme(SurfaceTheme),
     StartSlider(SettingsSliderKind),
     SetDockStyle(DockStyle),
+    ToggleDockAppHarmony,
     ToggleSquircleIcons,
     ToggleExternalWindowBorders,
     ToggleDockMagEnabled,
@@ -680,6 +681,12 @@ impl SettingsWindowState {
                     scene, s, pal, card_a, bdr, cx, y, half_w, gap,
                     &[
                         (
+                            "Adaptive App Harmony",
+                            "Match active maximized app color seamlessly",
+                            settings.dock_app_harmony,
+                            SettingsWinAction::ToggleDockAppHarmony,
+                        ),
+                        (
                             "Hover Icon Magnification",
                             "Smooth raised-cosine icon zoom",
                             settings.dock_mag_enabled,
@@ -708,12 +715,6 @@ impl SettingsWindowState {
                             "Default search launcher on taskbar",
                             settings.show_dock_spotlight,
                             SettingsWinAction::ToggleDockSpotlight,
-                        ),
-                        (
-                            "Settings Icon in Dock",
-                            "Optional (Top Bar already has Settings)",
-                            settings.show_dock_settings,
-                            SettingsWinAction::ToggleDockSettings,
                         ),
                     ],
                 );

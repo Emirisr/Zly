@@ -306,21 +306,21 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                     alpha = mix(1.0, 0.62, eff_mix);
                     col = col * (1.0 + 0.14 * eff_mix);
                 } else {
-                    let rim_env = mix(env_refract, env_reflect * 1.15, 0.56);
-                    let refl_contrib = rim_env * fresnel * dome_curve * (0.72 + 0.68 * eff_mix);
+                    let rim_env = mix(env_refract, env_reflect * 1.18, 0.58);
+                    let refl_contrib = rim_env * fresnel * dome_curve * (0.88 + 0.78 * eff_mix);
 
-                    let spec_color = mix(vec3<f32>(0.92, 0.95, 1.0), env_reflect * 1.05 + vec3<f32>(0.35), 0.44);
-                    let spec_light = (spec_top * 0.42 + spec_bot * 0.28 + spec_cursor) * (0.25 + 0.75 * eff_mix);
-                    let edge_catch = rim_lip * (0.08 + 0.20 * max(0.0, -n2.y)) * (0.35 + 0.65 * eff_mix);
+                    let spec_color = mix(vec3<f32>(0.94, 0.96, 1.0), env_reflect * 1.08 + vec3<f32>(0.38), 0.45);
+                    let spec_light = (spec_top * 0.52 + spec_bot * 0.34 + spec_cursor) * (0.30 + 0.70 * eff_mix);
+                    let edge_catch = rim_lip * (0.12 + 0.24 * max(0.0, -n2.y)) * (0.40 + 0.60 * eff_mix);
 
-                    // Keep the user's chosen Theme Color visibly present even through crystal Liquid Glass!
-                    col = col * (1.0 + 0.22 * eff_mix) + refl_contrib + spec_color * (spec_light + edge_catch) + vec3<f32>(top_sheen);
-                    col *= (1.0 - tir_band * 0.20 * eff_mix);
+                    // Preserve unified Theme Color / Adaptive App Harmony tint while keeping crystal-clear 3D Liquid Glass depth!
+                    col = col * (1.0 + 0.20 * eff_mix) + refl_contrib + spec_color * (spec_light + edge_catch) + vec3<f32>(top_sheen);
+                    col *= (1.0 - tir_band * 0.22 * eff_mix);
                     col = max(col - vec3<f32>(bot_depth * 0.35), vec3<f32>(0.0));
 
-                    let min_body_a = select(0.36, 0.28, is_capsule);
-                    let body_alpha = mix(1.0, min_body_a, pow(eff_mix, 0.88));
-                    let rim_boost = (fresnel * dome_curve * 0.65 + (spec_light + edge_catch) * 0.70) * eff_mix;
+                    let min_body_a = select(0.28, 0.14, is_capsule);
+                    let body_alpha = mix(1.0, min_body_a, pow(eff_mix, 0.86));
+                    let rim_boost = (fresnel * dome_curve * 0.72 + (spec_light + edge_catch) * 0.76) * eff_mix;
                     alpha = clamp(body_alpha + rim_boost, body_alpha, 0.94);
                 }
             } else if (is_capsule) {

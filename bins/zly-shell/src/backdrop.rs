@@ -17,6 +17,47 @@ pub struct CapturedFrame {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    /// Live sampled RGB of the active maximized app's bottom chrome (just above the Dock)
+    /// for Zly's optional `Adaptive App Harmony` Dock shelf!
+    pub bottom_app_rgb: [u8; 3],
+}
+
+/// Samples a clean horizontal strip across the bottom chrome of the screen just above the Dock
+/// (`~87%` down the monitor height) to match the active maximized app's exact tone!
+fn sample_bottom_app_rgb(rgba: &[u8], cw: u32, ch: u32) -> [u8; 3] {
+    if cw < 16 || ch < 16 {
+        return [0x14, 0x14, 0x18];
+    }
+    let y0 = ((ch as f32 * 0.85).round() as u32).clamp(1, ch - 2);
+    let y1 = ((ch as f32 * 0.89).round() as u32).clamp(y0, ch - 1);
+    let x0 = (cw as f32 * 0.12).round() as u32;
+    let x1 = (cw as f32 * 0.88).round() as u32;
+    let step_x = ((x1 - x0) / 36).max(1);
+    let mut rs = Vec::with_capacity(128);
+    let mut gs = Vec::with_capacity(128);
+    let mut bs = Vec::with_capacity(128);
+    let mut y = y0;
+    while y <= y1 {
+        let mut x = x0;
+        while x < x1 {
+            let i = ((y * cw + x) * 4) as usize;
+            if i + 2 < rgba.len() {
+                rs.push(rgba[i]);
+                gs.push(rgba[i + 1]);
+                bs.push(rgba[i + 2]);
+            }
+            x += step_x;
+        }
+        y += 1;
+    }
+    if rs.is_empty() {
+        return [0x14, 0x14, 0x18];
+    }
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    let mid = rs.len() / 2;
+    [rs[mid], gs[mid], bs[mid]]
 }
 
 struct SharedState {
@@ -184,11 +225,13 @@ impl LiveBackdropWorker {
                             inpaint_excluded_rects(
                                 &mut rgba, cw, ch, x, y, w, h, &rects,
                             );
+                            let bottom_app_rgb = sample_bottom_app_rgb(&rgba, cw, ch);
                             if let Ok(mut slot) = l_bg.lock() {
                                 *slot = Some(CapturedFrame {
                                     width: cw,
                                     height: ch,
                                     rgba,
+                                    bottom_app_rgb,
                                 });
                             }
                         }

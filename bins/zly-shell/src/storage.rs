@@ -275,6 +275,10 @@ pub struct UserSettings {
     pub dock_theme: SurfaceTheme,
     /// 3-mode Dock layout: Floating Pill | Full-Width Glass Retina | Full-Width Flat Bar.
     pub dock_style: DockStyle,
+    /// Optional Adaptive App Harmony: when an app is maximized (e.g. Antigravity IDE / Obsidian),
+    /// blends a seamless app-color-matched Liquid Glass shelf at the bottom so bright wallpaper
+    /// never clashes under dark apps!
+    pub dock_app_harmony: bool,
     /// Bottom air gap between Dock and monitor bottom edge in logical px (`0..=16`, default `2`).
     pub dock_bottom_gap: u8,
     /// Dock bar height in logical px (`42..=84`, default `54` — tight zero-gap proportion!).
@@ -341,6 +345,7 @@ impl Default for UserSettings {
             surface_theme: SurfaceTheme::AegisCarbon,
             dock_theme: SurfaceTheme::AegisCarbon,
             dock_style: DockStyle::FloatingPill,
+            dock_app_harmony: true,
             dock_bottom_gap: 2,
             dock_capsule_height: 54,
             dock_icon_size: 38,
@@ -408,6 +413,7 @@ impl UserSettings {
             || self.dock_liquid_percent > 0
             || self.popover_glass_percent > 0
             || self.topbar_glass_percent > 0
+            || self.dock_app_harmony
     }
 
     #[inline]
@@ -473,6 +479,7 @@ pub fn load_settings() -> UserSettings {
                 "dock_style" => {
                     s.dock_style = DockStyle::from_u8(v.trim().parse().unwrap_or(0))
                 }
+                "dock_app_harmony" => s.dock_app_harmony = b,
                 "dock_full_width" if version < 10 => {
                     if b {
                         s.dock_style = DockStyle::FullWidthFlat;
@@ -544,7 +551,7 @@ pub fn save_settings(s: &UserSettings) {
     let hidden_joined = s.hidden_pinned_apps.join("|");
     let b = |v: bool| if v { 1 } else { 0 };
     let body = format!(
-        "settings_version=10\nsquircle_icons={}\nglass_mode={}\nliquid_percent={}\ndock_liquid_percent={}\npopover_glass_percent={}\nsurface_theme={}\ndock_theme={}\ndock_style={}\ndock_bottom_gap={}\ndock_capsule_height={}\ndock_icon_size={}\ndock_mag_enabled={}\ndock_magnification={}\ndock_mag_spread={}\ndock_mag_lift={}\nshow_dock_spotlight={}\nshow_dock_settings={}\nshow_dock_tooltips={}\nreserve_dock_work_area={}\nhidden_pinned_apps={}\ntopbar_glass_percent={}\nshow_topbar_battery={}\nshow_topbar_date={}\nshow_topbar_health={}\nshow_topbar_net={}\nshow_topbar_media={}\nshow_topbar_mixer_icon={}\nshow_topbar_wifi={}\nshow_topbar_volume={}\nshow_topbar_switcher={}\nshow_topbar_search={}\nshow_topbar_dock_btn={}\nshow_hidden={}\nshow_topbar={}\nshow_dock={}\nhide_native_taskbar={}\nblock_windows_snap_bar={}\nstyle_external_windows={}\nenable_desktop_context_menu={}\nenable_genie_animation={}\nenable_zly_notifications={}\n",
+        "settings_version=10\nsquircle_icons={}\nglass_mode={}\nliquid_percent={}\ndock_liquid_percent={}\npopover_glass_percent={}\nsurface_theme={}\ndock_theme={}\ndock_style={}\ndock_app_harmony={}\ndock_bottom_gap={}\ndock_capsule_height={}\ndock_icon_size={}\ndock_mag_enabled={}\ndock_magnification={}\ndock_mag_spread={}\ndock_mag_lift={}\nshow_dock_spotlight={}\nshow_dock_settings={}\nshow_dock_tooltips={}\nreserve_dock_work_area={}\nhidden_pinned_apps={}\ntopbar_glass_percent={}\nshow_topbar_battery={}\nshow_topbar_date={}\nshow_topbar_health={}\nshow_topbar_net={}\nshow_topbar_media={}\nshow_topbar_mixer_icon={}\nshow_topbar_wifi={}\nshow_topbar_volume={}\nshow_topbar_switcher={}\nshow_topbar_search={}\nshow_topbar_dock_btn={}\nshow_hidden={}\nshow_topbar={}\nshow_dock={}\nhide_native_taskbar={}\nblock_windows_snap_bar={}\nstyle_external_windows={}\nenable_desktop_context_menu={}\nenable_genie_animation={}\nenable_zly_notifications={}\n",
         b(s.squircle_icons),
         s.glass_mode.as_u8(),
         s.liquid_percent,
@@ -553,6 +560,7 @@ pub fn save_settings(s: &UserSettings) {
         s.surface_theme.as_u8(),
         s.surface_theme.as_u8(),
         s.dock_style.as_u8(),
+        b(s.dock_app_harmony),
         s.dock_bottom_gap,
         s.dock_capsule_height,
         s.dock_icon_size,

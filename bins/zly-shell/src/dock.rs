@@ -302,8 +302,14 @@ pub struct DockState {
     pub preview_timer: f32,
     /// Exact visible Dock capsule rect `[x, y, w, h]` in logical window coordinates (for tight hit-testing).
     pub pill_rect_log: [f32; 4],
-    /// Exact visible Dock capsule corner radius in logical px (for exact `CreateRoundRectRgn`!).
+    /// Exact visible Dock capsule corner radius in logical px.
     pub pill_radius_log: f32,
+    /// Adaptive App Harmony: smoothly harmonizes Dock color & optional full-width shelf with the
+    /// active maximized app directly above the Dock (e.g. Antigravity IDE / Obsidian / Chrome).
+    pub app_harmony_active: bool,
+    pub app_harmony_mix: f32,
+    pub app_harmony_rgb: [f32; 3],
+    pub app_harmony_target_rgb: [u8; 3],
     pub items: Vec<DockItem>,
     pub scales: Vec<f32>,
     /// Smooth macOS launch bounce phase (`0.0` = idle, `> 0.0` = decaying sinusoidal bounce).
@@ -329,6 +335,10 @@ impl DockState {
             preview_timer: 0.0,
             pill_rect_log: [0.0, 0.0, width_log, 54.0],
             pill_radius_log: 18.0,
+            app_harmony_active: false,
+            app_harmony_mix: 0.0,
+            app_harmony_rgb: [24.0, 24.0, 28.0],
+            app_harmony_target_rgb: [0x18, 0x18, 0x1C],
             items: Vec::with_capacity(24),
             scales: Vec::with_capacity(24),
             bounce_timers: Vec::with_capacity(24),
@@ -341,22 +351,43 @@ impl DockState {
         st
     }
 
-    /// Returns the EXACT rounded physical-pixel hit/clip region `([left, top, right, bottom], radius)`
-    /// tightly hugging the visible Dock capsule so ZERO rectangular box or dark shadow edge EVER appears!
-    pub fn idle_hit_region_phys(&self, scale: f32) -> ([i32; 4], i32) {
+    pub fn set_app_harmony_color(&mut self, rgb: [u8; 3]) {
+        self.app_harmony_target_rgb = rgb;
+    }
+
+    pub fn set_app_harmony_active(&mut self, active: bool) -> bool {
+        if self.app_harmony_active != active {
+            self.app_harmony_active = active;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns a `+4px` padded rectangular physical-pixel hit/clip region (`radius = 0` -> `CreateRectRgn`)
+    /// so NOT A SINGLE PIXEL of the `n = 3.0` curved Liquid Glass bevel or corner reflection is EVER
+    /// shaved off when idle (and ZERO dark shadow exists outside the pill -> 100% invisible margin!).
+    pub fn idle_hit_region_phys(&self, scale: f32, settings: &UserSettings) -> ([i32; 4], i32) {
         let [px, py, pw, ph] = self.pill_rect_log;
+        let harmony_shelf = settings.dock_app_harmony && self.app_harmony_mix > 0.02;
+        if settings.dock_style.is_full_width() || harmony_shelf {
+            let t = ((py - 4.0) * scale).floor().max(0.0) as i32;
+            let r = (self.width_log * scale).ceil() as i32;
+            let b = (self.height_log * scale).ceil() as i32;
+            return ([0, t, r.max(1), b.max(t + 1)], 0);
+        }
         let mut top = py;
         for r in &self.hit_rects {
             if r.y < top {
                 top = r.y;
             }
         }
-        let l = (px * scale).floor().max(0.0) as i32;
-        let t = (top * scale).floor().max(0.0) as i32;
-        let r = ((px + pw) * scale).ceil() as i32;
-        let b = ((py + ph) * scale).ceil() as i32;
-        let rad = (self.pill_radius_log * scale).round().max(0.0) as i32;
-        ([l, t, r.max(l + 1), b.max(t + 1)], rad)
+        let pad = 4.0;
+        let l = ((px - pad) * scale).floor().max(0.0) as i32;
+        let t = ((top - pad) * scale).floor().max(0.0) as i32;
+        let r = ((px + pw + pad) * scale).ceil() as i32;
+        let b = ((py + ph + pad) * scale).ceil() as i32;
+        ([l, t, r.max(l + 1), b.max(t + 1)], 0)
     }
 
     pub fn trigger_launch_bounce(&mut self, idx: usize) {
@@ -404,7 +435,9 @@ impl DockState {
         max_mon_w_log: f32,
     ) -> (f32, f32) {
         let h = dock_window_height_log(settings);
-        if settings.dock_style.is_full_width() {
+        if settings.dock_style.is_full_width()
+            || (settings.dock_app_harmony && self.app_harmony_active)
+        {
             return (max_mon_w_log.ceil().max(360.0), h);
         }
         let base = (settings.dock_icon_size as f32).clamp(28.0, 64.0);
@@ -560,6 +593,29 @@ impl DockState {
         let dt = dt.clamp(0.0005, 0.05);
         let smooth_alpha = 1.0 - (-28.0 * dt).exp();
         let cursor_alpha = 1.0 - (-48.0 * dt).exp();
+        let harmony_alpha = 1.0 - (-10.0 * dt).exp();
+
+        let mut harmony_animating = false;
+        let target_hmix = if settings.dock_app_harmony && self.app_harmony_active {
+            1.0
+        } else {
+            0.0
+        };
+        if (self.app_harmony_mix - target_hmix).abs() > 0.004 {
+            self.app_harmony_mix += (target_hmix - self.app_harmony_mix) * harmony_alpha;
+            harmony_animating = true;
+        } else {
+            self.app_harmony_mix = target_hmix;
+        }
+        for ch in 0..3 {
+            let tgt = self.app_harmony_target_rgb[ch] as f32;
+            if (self.app_harmony_rgb[ch] - tgt).abs() > 0.35 {
+                self.app_harmony_rgb[ch] += (tgt - self.app_harmony_rgb[ch]) * harmony_alpha;
+                harmony_animating = true;
+            } else {
+                self.app_harmony_rgb[ch] = tgt;
+            }
+        }
 
         let preview_active = if self.preview_timer > 0.0 {
             self.preview_timer = (self.preview_timer - dt).max(0.0);
@@ -600,7 +656,7 @@ impl DockState {
         let spread_norm = (settings.dock_mag_spread as f32 / 100.0).clamp(0.10, 1.0);
         let radius = base * (1.15 + spread_norm * 1.95);
         let mut x = start_x;
-        let mut animating = preview_active;
+        let mut animating = preview_active || harmony_animating;
 
         for i in 0..count {
             if self.items[i].is_separator_before {
@@ -746,6 +802,53 @@ impl DockState {
         };
         self.pill_rect_log = [pill_x, pill_y, pill_w, pill_h];
 
+        // Compute Adaptive App Harmony color blend when active (matches Antigravity / Obsidian / Chrome!)
+        let hmix = if settings.dock_app_harmony {
+            self.app_harmony_mix.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let blend_ch = |base: u8, app: f32, t: f32| -> u8 {
+            ((base as f32) * (1.0 - t) + app * t).round().clamp(0.0, 255.0) as u8
+        };
+        let dock_rgb = [
+            blend_ch(pal.surface[0], self.app_harmony_rgb[0], hmix * 0.92),
+            blend_ch(pal.surface[1], self.app_harmony_rgb[1], hmix * 0.92),
+            blend_ch(pal.surface[2], self.app_harmony_rgb[2], hmix * 0.92),
+        ];
+
+        // 0. Adaptive App Harmony Shelf (in Floating Pill mode when an app is maximized):
+        //    Replaces jarring blue wallpaper corners under Antigravity/Obsidian with a seamless,
+        //    app-color-matched Liquid Glass continuation shelf right across the monitor bottom!
+        if settings.dock_style == DockStyle::FloatingPill && hmix > 0.01 {
+            let shelf_y = pill_y - 2.0;
+            let shelf_h = (self.height_log - shelf_y).max(pill_h + 2.0);
+            let shelf_alpha = (0.84 - dock_mix * 0.22).clamp(0.56, 0.92) * hmix;
+            scene.quads.push(UiQuad::squircle(
+                0.0,
+                shelf_y * s,
+                self.width_log * s,
+                shelf_h * s,
+                0.0,
+                srgb_rgba(dock_rgb[0], dock_rgb[1], dock_rgb[2], shelf_alpha),
+                [0.0; 4],
+                0.0,
+                0.0,
+            ));
+            // Razor-thin 1px subtle top divider blending the maximized app cleanly into the shelf
+            scene.quads.push(UiQuad::squircle(
+                0.0,
+                shelf_y * s,
+                self.width_log * s,
+                1.0 * s,
+                0.0,
+                srgb_rgba(0xFF, 0xFF, 0xFF, 0.08 * hmix),
+                [0.0; 4],
+                0.0,
+                0.0,
+            ));
+        }
+
         // 1. Render Dock surface according to 3-mode DockStyle
         match settings.dock_style {
             DockStyle::FullWidthFlat => {
@@ -756,7 +859,7 @@ impl DockState {
                     self.width_log * s,
                     pill_h * s,
                     0.0,
-                    srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
+                    srgb_rgba(dock_rgb[0], dock_rgb[1], dock_rgb[2], 1.0),
                     [0.0; 4],
                     0.0,
                     if dock_mix > 0.005 { 1.0 } else { 0.0 },
@@ -786,7 +889,7 @@ impl DockState {
                     pill_w * s,
                     pill_h * s,
                     pill_radius * s,
-                    srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
+                    srgb_rgba(dock_rgb[0], dock_rgb[1], dock_rgb[2], 1.0),
                     srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
                     1.0 * s,
                     if dock_mix > 0.005 { 1.0 } else { 0.0 },
@@ -801,7 +904,7 @@ impl DockState {
                     pill_w * s,
                     pill_h * s,
                     pill_radius * s,
-                    srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
+                    srgb_rgba(dock_rgb[0], dock_rgb[1], dock_rgb[2], 1.0),
                     srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
                     1.0 * s,
                     if dock_mix > 0.005 { 1.0 } else { 0.0 },

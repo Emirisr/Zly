@@ -846,6 +846,44 @@ impl Win32Shell {
         }
     }
 
+    /// Returns `true` when an external user app window is currently maximized (or fills the screen
+    /// width down toward the Dock) — drives Zly's optional `Adaptive App Harmony` Dock shelf!
+    pub fn is_external_window_maximized(exclude_hwnds: &[isize]) -> bool {
+        let metrics = Self::primary_monitor_metrics();
+        let fg = unsafe { GetForegroundWindow() };
+        let mut check_list = Vec::with_capacity(8);
+        if !fg.is_invalid() && !exclude_hwnds.contains(&(fg.0 as isize)) {
+            check_list.push(fg);
+        }
+        for app in Self::list_running_apps(exclude_hwnds) {
+            if !app.is_minimized {
+                let h = HWND(app.hwnd as *mut _);
+                if !check_list.contains(&h) {
+                    check_list.push(h);
+                }
+            }
+        }
+        for hwnd in check_list {
+            if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+                continue;
+            }
+            if unsafe { IsZoomed(hwnd).as_bool() } {
+                return true;
+            }
+            let mut r = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut r).is_ok() } {
+                let w = r.right - r.left;
+                let h = r.bottom - r.top;
+                if w >= (metrics.mon_w as i32 * 92) / 100
+                    && h >= (metrics.mon_h as i32 * 82) / 100
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Returns true ONLY when an actual exclusive Direct3D fullscreen game is active
     /// (`SHQueryUserNotificationState == QUNS_RUNNING_D3D_FULL_SCREEN`).
     /// Never false-triggers on Snipping Tool (`Win+Shift+S`), maximized Antigravity IDE, or browsers!

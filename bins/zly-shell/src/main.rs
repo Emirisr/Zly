@@ -4870,7 +4870,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         dock_bundle.render_and_present(&mut core);
         // Immediately lock the Dock's kernel `SetWindowRgn` strictly to the EXACT rounded visible
         // Dock pill (`CreateRoundRectRgn`) so ZERO rectangle or shadow box ever appears!
-        let init_rgn = self.dock_state.idle_hit_region_phys(sf);
+        let init_rgn = self.dock_state.idle_hit_region_phys(sf, &self.state.settings);
         Win32Shell::set_window_round_hit_region(dock_hwnd, Some(init_rgn));
         self.dock_hit_region = Some(Some(init_rgn));
 
@@ -5058,7 +5058,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             {
                 None
             } else {
-                Some(self.dock_state.idle_hit_region_phys(sf))
+                Some(self.dock_state.idle_hit_region_phys(sf, &self.state.settings))
             };
             if self.dock_hit_region != Some(desired_rgn) {
                 Win32Shell::set_window_round_hit_region(dk.hwnd_raw, desired_rgn);
@@ -5192,7 +5192,10 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                     let prev_len = self.dock_state.items.len();
                     self.dock_state
                         .sync_running_apps(&running, &self.state.settings);
-                    if self.dock_state.items.len() != prev_len {
+                    let any_max = self.state.settings.dock_app_harmony
+                        && Win32Shell::is_external_window_maximized(&hwnds);
+                    let harmony_toggled = self.dock_state.set_app_harmony_active(any_max);
+                    if self.dock_state.items.len() != prev_len || harmony_toggled {
                         self.sync_dock_window_bounds();
                         self.dock_hit_region = None;
                     }
@@ -5238,6 +5241,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             if any_glass_visible
                 && let Some(frame) = self.state.backdrop_worker.take_latest()
             {
+                self.dock_state.set_app_harmony_color(frame.bottom_app_rgb);
                 core.renderer.upload_backdrop_and_blur(
                     &core.device,
                     &core.queue,
@@ -5700,6 +5704,17 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                 save_settings(&self.state.settings);
                                 self.sync_dock_window_bounds();
                                 self.sync_desktop_work_area();
+                                self.dock_hit_region = None;
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleDockAppHarmony => {
+                                self.state.settings.dock_app_harmony =
+                                    !self.state.settings.dock_app_harmony;
+                                if !self.state.settings.dock_app_harmony {
+                                    self.dock_state.set_app_harmony_active(false);
+                                }
+                                save_settings(&self.state.settings);
+                                self.sync_dock_window_bounds();
                                 self.dock_hit_region = None;
                                 self.mark_all_dirty();
                             }
@@ -8819,6 +8834,12 @@ fn main() {
         let scale = 2.0f32;
         let init_h = dock_window_height_log(&settings);
         let mut dk = DockState::new(760.0, init_h);
+        if args.iter().any(|a| a == "--harmony-preview") {
+            dk.set_app_harmony_active(true);
+            dk.set_app_harmony_color([0x18, 0x18, 0x1B]);
+            dk.app_harmony_mix = 1.0;
+            dk.app_harmony_rgb = [24.0, 24.0, 27.0];
+        }
         let running = Win32Shell::list_running_apps(&[]);
         dk.sync_running_apps(&running, &settings);
         let (log_w, log_h) = dk.preferred_window_size_log(&settings, 1400.0);
