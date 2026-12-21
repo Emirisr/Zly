@@ -15,6 +15,7 @@ mod context_menu;
 mod control_center;
 mod dock;
 mod icons;
+mod notifications;
 mod preview;
 mod storage;
 mod switcher;
@@ -48,8 +49,8 @@ use zly_index::{
 };
 use zly_pal::FsIndexBackend;
 use zly_win32::{
-    DesktopRightClickHook, GlobalHotkeyHandle, MonitorMetrics, SafeRecoveryGuard, Win32Platform,
-    Win32Shell,
+    CapturedNotification, DesktopRightClickHook, GlobalHotkeyHandle, MonitorMetrics,
+    SafeRecoveryGuard, Win32Platform, Win32Shell,
 };
 
 use crate::backdrop::LiveBackdropWorker;
@@ -63,6 +64,7 @@ use crate::dock::{
     DOCK_MENU_H_LOGICAL, DOCK_MENU_W_LOGICAL, DockItemKind, DockMenuAction, DockMenuState,
     DockState, dock_window_height_log,
 };
+use crate::notifications::{NOTIF_H_LOGICAL, NOTIF_W_LOGICAL, NotificationState};
 use crate::icons::AsyncIconLoader;
 use crate::preview::{QuickLookInfo, format_bytes, inspect_path, prettify_location};
 use crate::storage::{
@@ -222,10 +224,11 @@ enum HitAction {
     ToggleRecycleBinSetting,
     ToggleExternalWindowStyleSetting,
     ToggleStartupSetting,
-    ToggleTopBarDateSetting,
     ToggleDesktopMenuSetting,
     ToggleWindowChromeSetting,
     ToggleGenieAnimSetting,
+    ToggleZlyNotificationsSetting,
+    TestNotificationBanner,
     ResetPlacesSetting,
 }
 
@@ -1036,10 +1039,11 @@ impl AppState {
             HitAction::ToggleRecycleBinSetting => 76,
             HitAction::ToggleExternalWindowStyleSetting => 25,
             HitAction::ToggleStartupSetting => 26,
-            HitAction::ToggleTopBarDateSetting => 27,
             HitAction::ToggleDesktopMenuSetting => 37,
             HitAction::ToggleWindowChromeSetting => 38,
             HitAction::ToggleGenieAnimSetting => 39,
+            HitAction::ToggleZlyNotificationsSetting => 77,
+            HitAction::TestNotificationBanner => 78,
         }
     }
 
@@ -2808,7 +2812,7 @@ impl AppState {
                     ),
                     (
                         "macOS Traffic-Light Controls",
-                        "Pure top-left circles on active app",
+                        "Seamless titlebar-matched Red/Yellow/Green",
                         self.settings.enable_macos_window_chrome,
                         HitAction::ToggleWindowChromeSetting,
                         38u32,
@@ -2821,8 +2825,15 @@ impl AppState {
                         39u32,
                     ),
                     (
+                        "Zly Liquid Glass Notifications",
+                        "Replaces Windows gray toast boxes live",
+                        self.settings.enable_zly_notifications,
+                        HitAction::ToggleZlyNotificationsSetting,
+                        77u32,
+                    ),
+                    (
                         "Hide Desktop Recycle Bin",
-                        "Instant HKCU override (Zero Admin)",
+                        "Instant HKCU override (or RClick icon)",
                         Win32Shell::is_recycle_bin_hidden(),
                         HitAction::ToggleRecycleBinSetting,
                         76u32,
@@ -2842,13 +2853,6 @@ impl AppState {
                         22u32,
                     ),
                     (
-                        "Show Top Bar Date",
-                        "Display day & date next to clock",
-                        self.settings.show_topbar_date,
-                        HitAction::ToggleTopBarDateSetting,
-                        27u32,
-                    ),
-                    (
                         "Launch at Windows Startup",
                         "Instant login boot (Zero Admin)",
                         Win32Shell::is_launch_at_startup_enabled(),
@@ -2858,11 +2862,47 @@ impl AppState {
                 ];
                 cur_y_log = draw_toggles(self, scene, cur_y_log, &sys_rows) + 4.0;
 
-                // Clean Keyboard Shortcuts Reference Card
+                // Preview Notification Button + Compact Shortcuts Reference Card
+                let test_w = 152.0f32;
+                let test_r = RectF {
+                    x: base_x_log,
+                    y: cur_y_log,
+                    w: test_w,
+                    h: 48.0,
+                };
+                let th = test_r.contains(self.cursor_px[0], self.cursor_px[1]);
+                let tt = self.hover_t(78, th);
                 scene.quads.push(UiQuad::squircle(
-                    ox + base_x_log * s,
+                    ox + test_r.x * s,
+                    oy + test_r.y * s,
+                    test_r.w * s,
+                    test_r.h * s,
+                    8.0 * s,
+                    lerp_srgb_rgba(pal.card, pal.elevated, tt, card_a),
+                    card_bdr,
+                    1.0 * s,
+                    0.0,
+                ));
+                scene.texts.push(
+                    UiTextRun::single_line(
+                        "Preview Notification".to_owned(),
+                        ox + test_r.x * s,
+                        oy + (test_r.y + 16.0) * s,
+                        test_r.w * s,
+                        12.0 * s,
+                        16.0 * s,
+                        TEXT_PRIMARY,
+                    )
+                    .centered(),
+                );
+                self.hit_boxes.push((test_r, HitAction::TestNotificationBanner));
+
+                let sc_x = base_x_log + test_w + 10.0;
+                let sc_w = card_w_log - test_w - 10.0;
+                scene.quads.push(UiQuad::squircle(
+                    ox + sc_x * s,
                     oy + cur_y_log * s,
-                    card_w_log * s,
+                    sc_w * s,
                     48.0 * s,
                     8.0 * s,
                     srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a),
@@ -2871,20 +2911,20 @@ impl AppState {
                     0.0,
                 ));
                 scene.texts.push(UiTextRun::single_line(
-                    "Alt+Space Spotlight   Alt+` Switcher   Ctrl+Alt+Q Safe Quit   Shift+RClick Windows Menu".to_owned(),
-                    ox + (base_x_log + 12.0) * s,
+                    "Alt+Space Spotlight · Alt+` Switcher · Ctrl+Alt+Q Safe Quit".to_owned(),
+                    ox + (sc_x + 12.0) * s,
                     oy + (cur_y_log + 9.0) * s,
-                    (card_w_log - 24.0) * s,
-                    11.2 * s,
+                    (sc_w - 24.0) * s,
+                    11.0 * s,
                     14.0 * s,
                     TEXT_PRIMARY,
                 ));
                 scene.texts.push(UiTextRun::single_line(
-                    "Right-click Dock icons to remove Spotlight/Settings/Apps. Click open app in Dock again for Genie minimize.".to_owned(),
-                    ox + (base_x_log + 12.0) * s,
+                    "Shift+RClick opens Windows menu · RClick Recycle Bin to remove it".to_owned(),
+                    ox + (sc_x + 12.0) * s,
                     oy + (cur_y_log + 27.0) * s,
-                    (card_w_log - 24.0) * s,
-                    10.8 * s,
+                    (sc_w - 24.0) * s,
+                    10.6 * s,
                     14.0 * s,
                     TEXT_SECONDARY,
                 ));
@@ -3193,6 +3233,10 @@ struct ZlyApp {
     win_chrome_dirty: bool,
     genie_overlay: Option<WindowSurface>,
     active_genie: Option<ActiveExternalGenie>,
+    notif: Option<WindowSurface>,
+    notif_state: NotificationState,
+    notif_dirty: bool,
+    last_notif_poll: Instant,
     last_indexed_count: usize,
     last_fg_hwnd: isize,
     last_external_fg_hwnd: isize,
@@ -3215,7 +3259,7 @@ impl ZlyApp {
     }
 
     fn all_zly_hwnds(&self) -> Vec<isize> {
-        let mut out = Vec::with_capacity(9);
+        let mut out = Vec::with_capacity(10);
         for opt in [
             &self.spotlight,
             &self.topbar,
@@ -3226,6 +3270,7 @@ impl ZlyApp {
             &self.desktop_menu,
             &self.win_chrome,
             &self.genie_overlay,
+            &self.notif,
         ] {
             if let Some(w) = opt {
                 out.push(w.hwnd_raw);
@@ -3243,6 +3288,7 @@ impl ZlyApp {
         self.switcher_dirty = true;
         self.desktop_menu_dirty = true;
         self.win_chrome_dirty = true;
+        self.notif_dirty = true;
     }
 
     /// Publishes all visible Zly window rectangles to `LiveBackdropWorker` so it cleanly
@@ -3353,8 +3399,12 @@ impl ZlyApp {
         self.sync_backdrop_exclude_rects();
     }
 
-    /// Opens Zly's own Liquid Glass Desktop Right-Click Context Menu right at physical cursor `(px, py)`!
+    /// Opens Zly's Context-Aware Liquid Glass Desktop Right-Click Menu right at `(px, py)`!
+    /// Automatically detects Empty Desktop vs Recycle Bin vs File/Folder via pure Ring-3 UIA!
     fn open_desktop_context_menu(&mut self, px: i32, py: i32) {
+        let target = Win32Shell::inspect_desktop_item_at(px, py);
+        self.desktop_menu_state.set_target(target);
+
         let metrics = Win32Shell::primary_monitor_metrics();
         if let Some(dm) = &mut self.desktop_menu {
             let sf = dm.window.scale_factor() as f32;
@@ -3385,6 +3435,16 @@ impl ZlyApp {
             dm.window.request_redraw();
         }
         self.sync_backdrop_exclude_rects();
+    }
+
+    fn push_zly_notification(&mut self, notif: CapturedNotification) {
+        if self.notif_state.push(notif) {
+            self.notif_dirty = true;
+            if let Some(nw) = &mut self.notif {
+                nw.set_shown(true);
+                nw.window.request_redraw();
+            }
+        }
     }
 
     fn execute_desktop_menu_action(&mut self, action: DesktopMenuAction) {
@@ -3464,12 +3524,6 @@ impl ZlyApp {
                 self.state.sync_backdrop_worker();
                 self.mark_all_dirty();
             }
-            DesktopMenuAction::ToggleRecycleBin => {
-                let next_hidden = !Win32Shell::is_recycle_bin_hidden();
-                Win32Shell::set_recycle_bin_hidden(next_hidden);
-                self.desktop_menu_dirty = true;
-                self.state.dirty = true;
-            }
             DesktopMenuAction::OpenZlySettings => self.show_spotlight(true),
             DesktopMenuAction::OpenPersonalize => {
                 let _ = self
@@ -3479,6 +3533,42 @@ impl ZlyApp {
             }
             DesktopMenuAction::RefreshDesktop => {
                 Win32Shell::refresh_desktop();
+            }
+            DesktopMenuAction::OpenRecycleBin => {
+                Win32Shell::open_recycle_bin();
+            }
+            DesktopMenuAction::EmptyRecycleBin => {
+                Win32Shell::empty_recycle_bin();
+            }
+            DesktopMenuAction::RemoveRecycleBinFromDesktop => {
+                Win32Shell::set_recycle_bin_hidden(true);
+                self.state.dirty = true;
+            }
+            DesktopMenuAction::OpenItem(path) => {
+                let _ = self.state.platform.open_path(&path);
+            }
+            DesktopMenuAction::OpenItemTerminal(path) => {
+                let _ = std::process::Command::new("wt.exe")
+                    .arg("-d")
+                    .arg(&path)
+                    .spawn()
+                    .or_else(|_| {
+                        std::process::Command::new("powershell.exe")
+                            .current_dir(&path)
+                            .spawn()
+                    });
+            }
+            DesktopMenuAction::RevealItem(path) => {
+                let _ = self.state.platform.reveal_in_file_manager(&path);
+            }
+            DesktopMenuAction::CopyItemPath(path) => {
+                let _ = Win32Platform::copy_text_to_clipboard(&path.to_string_lossy());
+            }
+            DesktopMenuAction::DeleteItemToTrash(path) => {
+                Win32Shell::delete_path_to_recycle_bin(&path);
+            }
+            DesktopMenuAction::ItemProperties(path) => {
+                Win32Shell::show_file_properties(&path);
             }
         }
     }
@@ -3568,8 +3658,9 @@ impl ZlyApp {
         }
     }
 
-    /// Synchronizes the pure transparent Apple macOS Top-Left Traffic-Light (`● ● ●`) bar
-    /// onto the active external app (ZERO black band, ZERO white border — identical to Settings!).
+    /// Synchronizes the seamless pixel-matched macOS Window Controls (`● ● ●`) onto the active
+    /// external app's top-right `─ □ ×` strip — erasing Windows' native buttons with the app's
+    /// exact 5-point median titlebar RGB (ZERO black band, ZERO white border, ZERO tab/File overlap!).
     fn sync_window_chrome(&mut self) {
         let enabled = self.state.settings.enable_macos_window_chrome
             && !self.game_yield_active
@@ -3593,14 +3684,14 @@ impl ZlyApp {
             }
             return;
         }
-        let Some([wx, wy, _ww, _wh]) = Win32Shell::window_extended_frame_bounds(fg) else {
+        let Some([wx, wy, ww, _wh]) = Win32Shell::window_extended_frame_bounds(fg) else {
             return;
         };
         if let Some(wc) = &mut self.win_chrome {
+            let cw = wc.size_phys[0] as i32;
             let sf = wc.window.scale_factor() as f32;
-            // Pure macOS TOP-LEFT placement (`wx + 10px, wy + 7px`), matching Zly Settings!
-            let nx = wx + (10.0 * sf).round() as i32;
-            let ny = wy + (7.0 * sf).round() as i32;
+            let nx = wx + ww - cw - (1.0 * sf).round() as i32;
+            let ny = wy + (1.0 * sf).round() as i32;
             let moved = wc.pos_phys[0] != nx || wc.pos_phys[1] != ny;
             if moved {
                 wc.window.set_outer_position(PhysicalPosition::new(nx, ny));
@@ -3608,11 +3699,13 @@ impl ZlyApp {
             }
             let changed_target = self.win_chrome_state.target_hwnd != fg;
             self.win_chrome_state.target_hwnd = fg;
+            if changed_target || moved || !wc.visible {
+                self.win_chrome_state.sampled_bg_rgb =
+                    Win32Shell::sample_window_titlebar_rgb(wx, wy, ww, sf);
+                self.win_chrome_dirty = true;
+            }
             if !wc.visible {
                 wc.set_shown(true);
-                self.win_chrome_dirty = true;
-            } else if moved || changed_target {
-                self.win_chrome_dirty = true;
             }
         }
     }
@@ -3691,6 +3784,9 @@ impl ZlyApp {
             w.set_shown(false);
         }
         if let Some(w) = &mut self.genie_overlay {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.notif {
             w.set_shown(false);
         }
         let hwnds = self.all_zly_hwnds();
@@ -4248,6 +4344,30 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         let go_bundle =
             create_window_surface(&core, 8, go_win, go_hwnd, [metrics.mon_x, metrics.mon_y]);
 
+        // 4g. Create Zly Liquid Glass macOS Notification Banner Overlay (slot 9, top-right under Top Bar!)
+        let nw_phys = (NOTIF_W_LOGICAL * sf).round() as u32;
+        let nh_phys = (NOTIF_H_LOGICAL * sf).round() as u32;
+        let nx = metrics.mon_x + metrics.mon_w as i32 - nw_phys as i32 + (8.0 * sf).round() as i32;
+        let ny = metrics.mon_y + tb_h_phys as i32 + (4.0 * sf).round() as i32;
+        let notif_attrs = Window::default_attributes()
+            .with_title("Zly Notifications")
+            .with_inner_size(PhysicalSize::new(nw_phys, nh_phys))
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_visible(false)
+            .with_resizable(false)
+            .with_skip_taskbar(true)
+            .with_no_redirection_bitmap(true);
+        let notif_win = Arc::new(
+            event_loop
+                .create_window(notif_attrs)
+                .expect("create notifications window"),
+        );
+        notif_win.set_outer_position(PhysicalPosition::new(nx, ny));
+        let notif_hwnd = extract_hwnd(&notif_win);
+        Win32Shell::configure_shell_overlay_window(notif_hwnd, true);
+        let notif_bundle = create_window_surface(&core, 9, notif_win, notif_hwnd, [nx, ny]);
+
         // 5. Seed initial live behind-monitor backdrop ONCE into the single shared `GlassRenderer`!
         let seed_backdrop = zly_win32::LiveBackdropCapturer::new()
             .and_then(|mut cap| {
@@ -4265,6 +4385,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         // Initial running apps + system status + real Windows audio volume sync
         let zly_hwnds = [
             spot_hwnd, tb_hwnd, dock_hwnd, dm_hwnd, cc_hwnd, sw_hwnd, ctx_hwnd, wc_hwnd, go_hwnd,
+            notif_hwnd,
         ];
         self.topbar_state.active_app = Win32Shell::foreground_app_name(&zly_hwnds);
         self.topbar_state.status = Win32Shell::system_status();
@@ -4376,6 +4497,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         self.desktop_menu = Some(ctx_bundle);
         self.win_chrome = Some(wc_bundle);
         self.genie_overlay = Some(go_bundle);
+        self.notif = Some(notif_bundle);
         self.sync_backdrop_exclude_rects();
     }
 
@@ -4448,13 +4570,16 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 self.dock_dirty = true;
             }
 
-            // Compute desired kernel hit-test region (ONLY updates `SetWindowRgn` when it changes!)
+            // Compute desired kernel hit-test region (ONLY updates `SetWindowRgn` when it changes!).
+            // CRITICAL: NEVER set `[0, 0, 0, 0]` during `external_drag_lock` because `SetWindowRgn`
+            // also clips visuals — keeping `idle_hit_region_phys` keeps the Dock 100% visible while
+            // every single pixel above/beside the pill remains 100% click-through & drag-through!
             let scales_active = self.dock_state.scales.iter().any(|&v| v > 0.01)
                 || self.dock_state.bounce_timers.iter().any(|&v| v > 0.001)
                 || self.dock_state.preview_timer > 0.001;
-            let desired_rgn: Option<[i32; 4]> = if self.external_drag_lock {
-                Some([0, 0, 0, 0])
-            } else if self.dock_state.hovered || scales_active {
+            let desired_rgn: Option<[i32; 4]> = if !self.external_drag_lock
+                && (self.dock_state.hovered || scales_active)
+            {
                 None // Full compact Dock window while hovered/animating so magnified icons + tooltip never clip!
             } else {
                 Some(self.dock_state.idle_hit_region_phys(sf))
@@ -4462,6 +4587,18 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             if self.dock_hit_region != Some(desired_rgn) {
                 Win32Shell::set_window_hit_region(dk.hwnd_raw, desired_rgn);
                 self.dock_hit_region = Some(desired_rgn);
+            }
+        }
+
+        // 0e. Real-Time Windows 11 Toast Notification Interceptor (~110ms):
+        //     Captures live Windows notifications, strips & cloaks the ugly Windows gray toast box,
+        //     and slides in Zly's own Liquid Glass macOS Notification Banner!
+        if !self.game_yield_active && self.last_notif_poll.elapsed() >= Duration::from_millis(110) {
+            self.last_notif_poll = Instant::now();
+            if let Some(captured) = Win32Shell::poll_and_intercept_windows_toast(
+                self.state.settings.enable_zly_notifications,
+            ) {
+                self.push_zly_notification(captured);
             }
         }
         // 0d. Synchronize floating macOS Traffic-Light window controls onto the active external app!
@@ -4644,6 +4781,23 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             false
         };
 
+        let notif_animating = if self.notif.as_ref().is_some_and(|w| w.visible) {
+            let changed = self.notif_state.tick(dock_dt);
+            if self.notif_state.is_empty() {
+                if let Some(nw) = &mut self.notif {
+                    nw.set_shown(false);
+                }
+                false
+            } else {
+                if changed {
+                    self.notif_dirty = true;
+                }
+                changed
+            }
+        } else {
+            false
+        };
+
         // 5b. Advance live 12x24 curved macOS Genie minimize funnel for external apps!
         let mut genie_animating = false;
         if let Some(g) = &mut self.active_genie {
@@ -4729,6 +4883,12 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         {
             wc.window.request_redraw();
         }
+        if self.notif_dirty
+            && let Some(nw) = &self.notif
+            && nw.visible
+        {
+            nw.window.request_redraw();
+        }
 
         let live_glass_running = self.state.settings.any_live_glass()
             && (spot_visible
@@ -4737,7 +4897,8 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 || self.dock_menu.as_ref().is_some_and(|w| w.visible)
                 || self.cc.as_ref().is_some_and(|w| w.visible)
                 || self.switcher.as_ref().is_some_and(|w| w.visible)
-                || self.desktop_menu.as_ref().is_some_and(|w| w.visible));
+                || self.desktop_menu.as_ref().is_some_and(|w| w.visible)
+                || self.notif.as_ref().is_some_and(|w| w.visible));
         let is_dragging = self.state.dragging_window_offset.is_some()
             || self.state.dragging_settings_slider.is_some()
             || self.cc_state.dragging_slider.is_some();
@@ -4747,6 +4908,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             || self.dock_state.hovered
             || cc_animating
             || desktop_menu_animating
+            || notif_animating
             || genie_animating
             || uploaded_icons
             || is_dragging
@@ -4775,6 +4937,67 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        // Route Zly Liquid Glass macOS Notification Banner events (slot 9)
+        if self.notif.as_ref().is_some_and(|w| w.window.id() == id) {
+            match event {
+                WindowEvent::CursorMoved { position, .. } => {
+                    if let Some(nw) = &self.notif {
+                        let sf = nw.window.scale_factor() as f32;
+                        self.notif_state.cursor_log =
+                            [position.x as f32 / sf, position.y as f32 / sf];
+                        self.notif_state.hovered = true;
+                        self.notif_dirty = true;
+                        nw.window.request_redraw();
+                    }
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    self.notif_state.hovered = false;
+                    self.notif_dirty = true;
+                    if let Some(nw) = &self.notif {
+                        nw.window.request_redraw();
+                    }
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    let [lx, ly] = self.notif_state.cursor_log;
+                    if let Some(bid) = self.notif_state.hit_test(lx, ly) {
+                        self.notif_state.dismiss(bid);
+                        self.notif_dirty = true;
+                    }
+                }
+                WindowEvent::Resized(new_size) => {
+                    if let (Some(core), Some(nw)) = (&self.gpu_core, &mut self.notif) {
+                        if nw.handle_resize(core, new_size) {
+                            self.notif_dirty = true;
+                        }
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    if let (Some(core), Some(nw)) = (&mut self.gpu_core, &mut self.notif) {
+                        let sf = nw.window.scale_factor() as f32;
+                        let metrics = Win32Shell::primary_monitor_metrics();
+                        let norm = Self::win_rect_norm_for(nw.pos_phys, nw.size_phys, metrics);
+                        let t = self.state.start_time.elapsed().as_secs_f32();
+                        self.notif_state.build_scene(
+                            sf,
+                            &self.state.settings,
+                            norm,
+                            core.dcomp_supported,
+                            t,
+                            &mut nw.scene,
+                        );
+                        nw.render_and_present(core);
+                        self.notif_dirty = false;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
         // Route Fullscreen 12x24 Curved macOS Genie Minimize Overlay events
         if self.genie_overlay.as_ref().is_some_and(|w| w.window.id() == id) {
             match event {
@@ -6184,13 +6407,6 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                             }
                             self.state.dirty = true;
                         }
-                        HitAction::ToggleTopBarDateSetting => {
-                            self.state.settings.show_topbar_date =
-                                !self.state.settings.show_topbar_date;
-                            save_settings(&self.state.settings);
-                            self.topbar_dirty = true;
-                            self.state.dirty = true;
-                        }
                         HitAction::ToggleDesktopMenuSetting => {
                             self.state.settings.enable_desktop_context_menu =
                                 !self.state.settings.enable_desktop_context_menu;
@@ -6211,6 +6427,20 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                 !self.state.settings.enable_genie_animation;
                             save_settings(&self.state.settings);
                             self.state.dirty = true;
+                        }
+                        HitAction::ToggleZlyNotificationsSetting => {
+                            self.state.settings.enable_zly_notifications =
+                                !self.state.settings.enable_zly_notifications;
+                            save_settings(&self.state.settings);
+                            self.state.dirty = true;
+                        }
+                        HitAction::TestNotificationBanner => {
+                            self.push_zly_notification(CapturedNotification {
+                                app_name: "Zly Shell".to_owned(),
+                                title: "Liquid Glass Notifications Active".to_owned(),
+                                body: "Windows toast boxes are replaced seamlessly in real time."
+                                    .to_owned(),
+                            });
                         }
                         HitAction::ToggleStartupSetting => {
                             let next = !Win32Shell::is_launch_at_startup_enabled();
@@ -6503,6 +6733,7 @@ fn main() {
     let mut screenshot_switcher: Option<PathBuf> = None;
     let mut screenshot_context_menu: Option<PathBuf> = None;
     let mut screenshot_chrome: Option<PathBuf> = None;
+    let mut screenshot_notif: Option<PathBuf> = None;
     let mut initial_query: Option<String> = None;
     let mut browse_folder: Option<PathBuf> = None;
     let mut open_settings = false;
@@ -6541,6 +6772,10 @@ fn main() {
             }
             "--screenshot-chrome" if i + 1 < args.len() => {
                 screenshot_chrome = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--screenshot-notifications" if i + 1 < args.len() => {
+                screenshot_notif = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--query" if i + 1 < args.len() => {
@@ -6691,11 +6926,11 @@ fn main() {
             }
             for app in &sw.apps {
                 if let Some(bmp) =
-                    Win32Platform::extract_shell_bitmap(Path::new(&app.exe_path), 256, false)
+                    Win32Platform::extract_shell_bitmap(Path::new(&app.icon_key), 256, false)
                 {
                     renderer.upload_icon(
                         queue,
-                        app.exe_path.clone(),
+                        app.icon_key.clone(),
                         bmp.width,
                         bmp.height,
                         &bmp.rgba,
@@ -6746,6 +6981,47 @@ fn main() {
             scene
         })
         .expect("render desktop context menu audit PNG");
+        return;
+    }
+
+    // Offscreen visual audit: Zly Liquid Glass macOS Notification Banners
+    if let Some(out_png) = screenshot_notif {
+        let scale = 2.0f32;
+        let w = (NOTIF_W_LOGICAL * scale) as u32;
+        let h = (NOTIF_H_LOGICAL * scale) as u32;
+        let mut ns = NotificationState::new();
+        ns.push(CapturedNotification {
+            app_name: "Ekran Alıntısı Aracı".to_owned(),
+            title: "Ekran görüntüsü panoya kopyalandı".to_owned(),
+            body: "Ekran görüntüleri klasörüne otomatik olarak kaydedildi.".to_owned(),
+        });
+        ns.push(CapturedNotification {
+            app_name: "WhatsApp".to_owned(),
+            title: "Emir".to_owned(),
+            body: "Zly Liquid Glass bildirimleri tertemiz çalışıyor!".to_owned(),
+        });
+        for item in &mut ns.items {
+            item.slide_x.snap_to(0.0);
+            item.opacity.snap_to(1.0);
+        }
+        ns.hovered = true;
+        ns.cursor_log = [120.0, 44.0];
+        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
+            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
+                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
+            }
+            let mut scene = UiScene::default();
+            ns.build_scene(
+                scale,
+                &settings,
+                [0.72, 0.04, 0.26, 0.28],
+                false,
+                0.0,
+                &mut scene,
+            );
+            scene
+        })
+        .expect("render notifications audit PNG");
         return;
     }
 
@@ -7000,6 +7276,10 @@ fn main() {
         win_chrome_dirty: true,
         genie_overlay: None,
         active_genie: None,
+        notif: None,
+        notif_state: NotificationState::new(),
+        notif_dirty: false,
+        last_notif_poll: Instant::now(),
         last_indexed_count: 0,
         last_fg_hwnd: 0,
         last_external_fg_hwnd: 0,

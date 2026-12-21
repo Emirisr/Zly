@@ -481,7 +481,7 @@ impl DockState {
                     },
                     running_hwnd: Some(r.hwnd),
                     is_focused: r.is_focused,
-                    icon_key: Some(r.exe_path.clone()),
+                    icon_key: Some(r.icon_key.clone()),
                     glyph_kind: 3,
                     is_separator_before: !added_sep && !next.is_empty(),
                 });

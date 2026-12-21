@@ -207,7 +207,7 @@ impl SwitcherState {
             let icon_sz = 54.0f32;
             let ix = tx + (tile_sz - icon_sz) * 0.5;
             let iy = tile_y + (tile_sz - icon_sz) * 0.5;
-            if let Some(slot) = renderer.get_icon(&app.exe_path) {
+            if let Some(slot) = renderer.get_icon(&app.icon_key) {
                 scene.icon_sprites.push(UiSprite {
                     rect: [ix * s, iy * s, icon_sz * s, icon_sz * s],
                     uv_rect: slot.uv_rect,
@@ -215,7 +215,7 @@ impl SwitcherState {
                     params: [12.0 * s, 1.0, 0.0, 0.0],
                 });
             } else {
-                icon_loader.request_icon(&app.exe_path);
+                icon_loader.request_icon(&app.icon_key);
                 scene.quads.push(UiQuad::squircle(
                     ix * s,
                     iy * s,

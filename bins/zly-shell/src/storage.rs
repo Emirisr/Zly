@@ -223,6 +223,8 @@ pub struct UserSettings {
     pub enable_macos_window_chrome: bool,
     /// Plays real 12x24 curved macOS Genie minimize funnel into the Dock when minimizing windows.
     pub enable_genie_animation: bool,
+    /// Intercepts Windows 11 Toast Notifications and renders Zly's own Liquid Glass macOS Banners.
+    pub enable_zly_notifications: bool,
 }
 
 impl Default for UserSettings {
@@ -256,6 +258,7 @@ impl Default for UserSettings {
             enable_desktop_context_menu: true,
             enable_macos_window_chrome: true,
             enable_genie_animation: true,
+            enable_zly_notifications: true,
         }
     }
 }
@@ -384,6 +387,7 @@ pub fn load_settings() -> UserSettings {
                 "enable_desktop_context_menu" => s.enable_desktop_context_menu = b,
                 "enable_macos_window_chrome" => s.enable_macos_window_chrome = b,
                 "enable_genie_animation" => s.enable_genie_animation = b,
+                "enable_zly_notifications" => s.enable_zly_notifications = b,
                 _ => {}
             }
         }
@@ -396,7 +400,7 @@ pub fn save_settings(s: &UserSettings) {
     let _ = fs::create_dir_all(&dir);
     let hidden_joined = s.hidden_pinned_apps.join("|");
     let body = format!(
-        "settings_version=7\nsquircle_icons={}\nglass_mode={}\nliquid_percent={}\ndock_liquid_percent={}\npopover_glass_percent={}\nsurface_theme={}\ndock_theme={}\ndock_capsule_height={}\ndock_icon_size={}\ndock_mag_enabled={}\ndock_magnification={}\ndock_mag_spread={}\ndock_mag_lift={}\nshow_dock_spotlight={}\nshow_dock_settings={}\nhidden_pinned_apps={}\ntopbar_glass_percent={}\nshow_topbar_battery={}\nshow_topbar_date={}\nshow_hidden={}\nshow_topbar={}\nshow_dock={}\nhide_native_taskbar={}\nblock_windows_snap_bar={}\nstyle_external_windows={}\nenable_desktop_context_menu={}\nenable_macos_window_chrome={}\nenable_genie_animation={}\n",
+        "settings_version=7\nsquircle_icons={}\nglass_mode={}\nliquid_percent={}\ndock_liquid_percent={}\npopover_glass_percent={}\nsurface_theme={}\ndock_theme={}\ndock_capsule_height={}\ndock_icon_size={}\ndock_mag_enabled={}\ndock_magnification={}\ndock_mag_spread={}\ndock_mag_lift={}\nshow_dock_spotlight={}\nshow_dock_settings={}\nhidden_pinned_apps={}\ntopbar_glass_percent={}\nshow_topbar_battery={}\nshow_topbar_date={}\nshow_hidden={}\nshow_topbar={}\nshow_dock={}\nhide_native_taskbar={}\nblock_windows_snap_bar={}\nstyle_external_windows={}\nenable_desktop_context_menu={}\nenable_macos_window_chrome={}\nenable_genie_animation={}\nenable_zly_notifications={}\n",
         if s.squircle_icons { 1 } else { 0 },
         s.glass_mode.as_u8(),
         s.liquid_percent,
@@ -425,6 +429,7 @@ pub fn save_settings(s: &UserSettings) {
         if s.enable_desktop_context_menu { 1 } else { 0 },
         if s.enable_macos_window_chrome { 1 } else { 0 },
         if s.enable_genie_animation { 1 } else { 0 },
+        if s.enable_zly_notifications { 1 } else { 0 },
     );
     let _ = fs::write(dir.join("settings.txt"), body);
 }

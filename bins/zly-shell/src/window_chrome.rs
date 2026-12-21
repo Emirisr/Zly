@@ -1,20 +1,20 @@
-//! Pure Transparent Apple macOS Top-Left Traffic-Light Window Controls (`● ● ●`).
+//! Seamless Pixel-Matched macOS Window Controls Replacement (`● ● ●`).
 //!
-//! Zero black bar, zero white outline capsule — just the 3 authentic Apple macOS circular
-//! Traffic Lights (identical to Zly Settings' top-left) floating directly at the top-left
-//! corner of ANY active Windows 11 application (Explorer, Chrome, YouTube, Antigravity, etc.)
-//! via `DWMWA_EXTENDED_FRAME_BOUNDS` with ZERO DLL injection!
-//! - Red (`×`): Close Window (`WM_CLOSE`)
-//! - Yellow (`−`): True 12x24 Curved macOS Genie Minimize into Dock!
-//! - Green (`+`): Toggle Maximize / Restore
+//! Completely erases Windows 11's native `─ □ ×` caption strip on ANY active app
+//! (Chrome, Antigravity, File Explorer, Discord, WhatsApp, Notepad, Light or Dark) by
+//! live-sampling the app's EXACT 5-point median titlebar RGB right beside the buttons
+//! (ZERO black tape! ZERO white capsule border! ZERO seam! ZERO overlap with Chrome tabs
+//! or Antigravity's `File` menu!) and rendering ONLY the 3 pure Apple macOS Traffic-Light
+//! circles (`● ● ●`: Green Maximize · Yellow 12x24 Genie Minimize · Red Close) directly
+//! on the app's own titlebar surface!
 
 use zly_gpu::{UiQuad, UiScene, srgb_rgba};
 
 use crate::storage::UserSettings;
 
-// Tightly wraps ONLY the 3 macOS dots (12px * 3 + 8px * 2 + small 6px margin) so nothing else is blocked!
-pub const CHROME_W_LOGICAL: f32 = 64.0;
-pub const CHROME_H_LOGICAL: f32 = 22.0;
+// Exactly covers Windows 11's native 138px x 30px `─ □ ×` caption strip seamlessly!
+pub const CHROME_W_LOGICAL: f32 = 138.0;
+pub const CHROME_H_LOGICAL: f32 = 30.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChromeAction {
@@ -40,6 +40,8 @@ impl ChromeHit {
 
 pub struct WindowChromeState {
     pub target_hwnd: isize,
+    /// Exact live-sampled RGB color of the active app's own titlebar!
+    pub sampled_bg_rgb: [u8; 3],
     pub cursor_log: [f32; 2],
     pub hovered: bool,
     pub hits: Vec<ChromeHit>,
@@ -49,6 +51,7 @@ impl WindowChromeState {
     pub fn new() -> Self {
         Self {
             target_hwnd: 0,
+            sampled_bg_rgb: [0x20, 0x20, 0x24],
             cursor_log: [-100.0, -100.0],
             hovered: false,
             hits: Vec::with_capacity(3),
@@ -87,24 +90,40 @@ impl WindowChromeState {
         scene.win_rect_norm = win_rect_norm;
         scene.glass_mode = 0;
         scene.glass_mix = 0.0;
-        // 100% pure transparent DirectComposition canvas — ZERO black bar, ZERO white border!
         scene.clear_color = if dcomp_active {
             [0.0, 0.0, 0.0, 0.0]
         } else {
             [0.03, 0.03, 0.04, 1.0]
         };
 
-        // Authentic Apple macOS Traffic Lights: Red (Close) · Yellow (Genie Minimize) · Green (Maximize)
-        // Exact same 12px diameter & 8px gap as Zly's own Settings window top-left!
+        // 1. 100% seamless live-sampled titlebar match erasing Windows' `─ □ ×` glyphs completely!
+        //    (ZERO black strip, ZERO white outline, ZERO box — blends invisibly into Chrome,
+        //    Antigravity, Explorer, Discord, Notepad, Light or Dark apps!)
+        let bg = self.sampled_bg_rgb;
+        scene.quads.push(UiQuad::squircle(
+            0.0,
+            0.0,
+            CHROME_W_LOGICAL * s,
+            CHROME_H_LOGICAL * s,
+            4.0 * s,
+            srgb_rgba(bg[0], bg[1], bg[2], 1.0),
+            [0.0; 4],
+            0.0,
+            0.0,
+        ));
+
+        // 2. Pure Apple macOS Traffic Lights (`● ● ●`) resting directly on the matched titlebar!
+        //    Order on right edge: Green (Maximize) · Yellow (12x24 Genie Minimize) · Red (Close at outer corner)
         let dots = [
-            (0xFFu8, 0x5Fu8, 0x56u8, 8u32, ChromeAction::Close),
+            (0x27u8, 0xC9u8, 0x3Fu8, 10u32, ChromeAction::MaximizeToggle),
             (0xFF, 0xBD, 0x2E, 9u32, ChromeAction::MinimizeGenie),
-            (0x27, 0xC9, 0x3F, 10u32, ChromeAction::MaximizeToggle),
+            (0xFF, 0x5F, 0x56, 8u32, ChromeAction::Close),
         ];
 
-        let dsz = 12.0f32;
-        let gap = 8.0f32;
-        let start_x = 6.0f32;
+        let dsz = 12.5f32;
+        let gap = 9.0f32;
+        let group_w = dsz * 3.0 + gap * 2.0;
+        let start_x = CHROME_W_LOGICAL - group_w - 14.0;
         let cy = CHROME_H_LOGICAL * 0.5;
 
         for (di, (r, g, b, glyph_kind, act)) in dots.into_iter().enumerate() {
@@ -112,9 +131,9 @@ impl WindowChromeState {
             let dy = cy - dsz * 0.5;
 
             let hit = ChromeHit {
-                x: dx - 3.0,
+                x: dx - 4.0,
                 y: 0.0,
-                w: dsz + 6.0,
+                w: dsz + 8.0,
                 h: CHROME_H_LOGICAL,
                 action: act,
             };
@@ -126,16 +145,16 @@ impl WindowChromeState {
                 dsz * s,
                 dsz * s,
                 (dsz * 0.5) * s,
-                srgb_rgba(r, g, b, if self.hovered { 1.0 } else { 0.94 }),
-                srgb_rgba(0x00, 0x00, 0x00, 0.24),
-                0.65 * s,
+                srgb_rgba(r, g, b, if self.hovered { 1.0 } else { 0.92 }),
+                srgb_rgba(0x00, 0x00, 0x00, 0.22),
+                0.6 * s,
                 0.0,
             ));
 
             if self.hovered {
                 scene.quads.push(UiQuad::glyph(
-                    (dx + 2.5) * s,
-                    (dy + 2.5) * s,
+                    (dx + 2.75) * s,
+                    (dy + 2.75) * s,
                     7.0 * s,
                     glyph_kind,
                     srgb_rgba(0x24, 0x0E, 0x08, if dot_hov { 1.0 } else { 0.78 }),

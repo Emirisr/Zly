@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 
 pub mod shell;
 pub use shell::{
-    DesktopRightClickHook, GlobalHotkeyHandle, MonitorMetrics, RunningAppInfo, SystemStatus,
-    Win32Shell,
+    CapturedNotification, DesktopHitTarget, DesktopRightClickHook, GlobalHotkeyHandle,
+    MonitorMetrics, RunningAppInfo, SystemStatus, Win32Shell,
 };
 
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, POINT, RECT, SIZE};
@@ -202,6 +202,10 @@ impl Win32Platform {
         size_px: u32,
         prefer_thumbnail: bool,
     ) -> Option<NativeBitmap> {
+        let is_shell_app = path
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with("shell:appsfolder\\");
         let wide = to_wide_null(path.as_os_str());
         unsafe {
             let factory: IShellItemImageFactory =
@@ -216,6 +220,18 @@ impl Win32Platform {
                 factory
                     .GetImage(size, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK | SIIGBF_RESIZETOFIT)
                     .or_else(|_| factory.GetImage(size, SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK))
+                    .ok()?
+            } else if is_shell_app {
+                // Packaged MSIX/UWP apps (WhatsApp, Snipping Tool, Photos, Terminal, etc.):
+                // query high-res unplated AppList logo via `shell:AppsFolder\<AUMID>`!
+                factory
+                    .GetImage(size, SIIGBF_BIGGERSIZEOK | SIIGBF_RESIZETOFIT)
+                    .or_else(|_| {
+                        factory.GetImage(
+                            size,
+                            SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK | SIIGBF_RESIZETOFIT,
+                        )
+                    })
                     .ok()?
             } else {
                 factory

@@ -23,7 +23,7 @@ const ATLAS_SIZE: u32 = ICON_CELL * ATLAS_GRID;
 const PREVIEW_TEX_SIZE: u32 = 256;
 const MAX_INSTANCES: usize = 1024;
 const MAX_SPRITES: usize = 256;
-const NUM_WINDOW_SLOTS: usize = 9; // Spotlight, TopBar, Dock, DockMenu, CC, Switcher, DesktopMenu, WinChrome, GenieOverlay
+const NUM_WINDOW_SLOTS: usize = 10; // Spotlight, TopBar, Dock, DockMenu, CC, Switcher, DesktopMenu, WinChrome, GenieOverlay, Notifications
 const GENIE_VERTS: u32 = 12 * 24 * 6; // 12x24 subdivided curved macOS Genie funnel mesh!
 
 // Embedded official Inter v4.1 geometric sans (SIL OFL) — Linear / Vercel / macOS SF Pro lineage.
