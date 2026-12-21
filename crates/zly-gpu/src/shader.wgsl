@@ -573,12 +573,59 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let ring = abs(length(p) - 0.60) - stroke * 0.50;
         let dot_r = length(p) - 0.30;
         d = min(ring, dot_r);
-    } else {
+    } else if (kind == 35) {
         // Kind 35: Terminal Prompt (`>_`)
         let a1 = sd_segment(p, vec2<f32>(-0.56, -0.34), vec2<f32>(-0.10, 0.0)) - stroke * 0.58;
         let a2 = sd_segment(p, vec2<f32>(-0.10, 0.0), vec2<f32>(-0.56, 0.34)) - stroke * 0.58;
         let ul = sd_segment(p, vec2<f32>(0.06, 0.34), vec2<f32>(0.58, 0.34)) - stroke * 0.58;
         d = min(min(a1, a2), ul);
+    } else if (kind == 36) {
+        // Kind 36: FPS Speedometer / Frame Gauge
+        let arc = max(abs(length(p - vec2<f32>(0.0, 0.14)) - 0.58) - stroke * 0.54, p.y - 0.34);
+        let needle = sd_segment(p, vec2<f32>(0.0, 0.16), vec2<f32>(0.34, -0.22)) - stroke * 0.54;
+        let hub = length(p - vec2<f32>(0.0, 0.16)) - 0.11;
+        d = min(arc, min(needle, hub));
+    } else if (kind == 37) {
+        // Kind 37: Clipboard History Manager
+        let board = abs(sd_box(p - vec2<f32>(0.0, 0.08), vec2<f32>(0.48, 0.56), 0.12)) - stroke * 0.48;
+        let clip = abs(sd_box(p - vec2<f32>(0.0, -0.52), vec2<f32>(0.24, 0.12), 0.06)) - stroke * 0.48;
+        let l1 = sd_segment(p, vec2<f32>(-0.24, 0.02), vec2<f32>(0.24, 0.02)) - stroke * 0.46;
+        let l2 = sd_segment(p, vec2<f32>(-0.24, 0.28), vec2<f32>(0.16, 0.28)) - stroke * 0.46;
+        d = min(min(board, clip), min(l1, l2));
+    } else if (kind == 38) {
+        // Kind 38: Eyedropper / Pixel Color Picker
+        let shaft = sd_segment(p, vec2<f32>(-0.46, 0.46), vec2<f32>(0.20, -0.20)) - stroke * 0.85;
+        let collar = sd_segment(p, vec2<f32>(0.02, -0.34), vec2<f32>(0.34, -0.02)) - stroke * 0.58;
+        let bulb = length(p - vec2<f32>(0.36, -0.36)) - 0.22;
+        let tip = sd_segment(p, vec2<f32>(-0.62, 0.62), vec2<f32>(-0.44, 0.44)) - stroke * 0.45;
+        d = min(min(shaft, collar), min(bulb, tip));
+    } else if (kind == 39) {
+        // Kind 39: Focus / Pomodoro Timer Stopwatch
+        let ring = abs(length(p - vec2<f32>(0.0, 0.08)) - 0.52) - stroke * 0.50;
+        let top_btn = sd_segment(p, vec2<f32>(-0.18, -0.58), vec2<f32>(0.18, -0.58)) - stroke * 0.52;
+        let h1 = sd_segment(p, vec2<f32>(0.0, 0.08), vec2<f32>(0.0, -0.22)) - stroke * 0.50;
+        let h2 = sd_segment(p, vec2<f32>(0.0, 0.08), vec2<f32>(0.24, 0.20)) - stroke * 0.50;
+        d = min(min(ring, top_btn), min(h1, h2));
+    } else if (kind == 40) {
+        // Kind 40: Media Seek Back (`<<`)
+        let a1 = sd_segment(p, vec2<f32>(-0.08, -0.36), vec2<f32>(-0.56, 0.0)) - stroke * 0.54;
+        let a2 = sd_segment(p, vec2<f32>(-0.56, 0.0), vec2<f32>(-0.08, 0.36)) - stroke * 0.54;
+        let b1 = sd_segment(p, vec2<f32>(0.54, -0.36), vec2<f32>(0.06, 0.0)) - stroke * 0.54;
+        let b2 = sd_segment(p, vec2<f32>(0.06, 0.0), vec2<f32>(0.54, 0.36)) - stroke * 0.54;
+        d = min(min(a1, a2), min(b1, b2));
+    } else if (kind == 41) {
+        // Kind 41: Media Seek Forward (`>>`)
+        let a1 = sd_segment(p, vec2<f32>(-0.54, -0.36), vec2<f32>(-0.06, 0.0)) - stroke * 0.54;
+        let a2 = sd_segment(p, vec2<f32>(-0.06, 0.0), vec2<f32>(-0.54, 0.36)) - stroke * 0.54;
+        let b1 = sd_segment(p, vec2<f32>(0.08, -0.36), vec2<f32>(0.56, 0.0)) - stroke * 0.54;
+        let b2 = sd_segment(p, vec2<f32>(0.56, 0.0), vec2<f32>(0.08, 0.36)) - stroke * 0.54;
+        d = min(min(a1, a2), min(b1, b2));
+    } else {
+        // Kind 42: Quick App Launch Bolt / Shortcut Star
+        let s1 = sd_segment(p, vec2<f32>(0.12, -0.62), vec2<f32>(-0.34, 0.04)) - stroke * 0.58;
+        let s2 = sd_segment(p, vec2<f32>(-0.34, 0.04), vec2<f32>(0.26, 0.04)) - stroke * 0.58;
+        let s3 = sd_segment(p, vec2<f32>(0.26, 0.04), vec2<f32>(-0.14, 0.62)) - stroke * 0.58;
+        d = min(s1, min(s2, s3));
     }
 
     // Exact 1px analytical antialiasing (eliminates the old 2.4px blurry fringe!)

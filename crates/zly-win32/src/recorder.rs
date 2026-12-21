@@ -49,18 +49,24 @@ impl ScreenRecorder {
         self.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0)
     }
 
-    /// Toggles recording: returns `(now_recording, status_message)`.
-    pub fn toggle(&mut self) -> (bool, String) {
+    /// Toggles recording with user FPS (`30`/`60`), preset (`0=ultrafast,1=veryfast,2=medium`), and cursor capture!
+    pub fn toggle_with_config(&mut self, fps: u8, preset_idx: u8, capture_cursor: bool) -> (bool, String) {
         if self.is_recording() {
             let msg = self.stop();
             (false, msg)
         } else {
-            let msg = self.start();
+            let msg = self.start_with_config(fps, preset_idx, capture_cursor);
             (self.is_recording(), msg)
         }
     }
 
-    pub fn start(&mut self) -> String {
+    pub fn open_recordings_folder() {
+        let dir = recordings_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = Command::new("explorer.exe").arg(&dir).spawn();
+    }
+
+    pub fn start_with_config(&mut self, fps: u8, preset_idx: u8, capture_cursor: bool) -> String {
         if self.is_recording() {
             return "Recording already active".to_owned();
         }
@@ -69,6 +75,13 @@ impl ScreenRecorder {
             let _ = std::fs::create_dir_all(&out_dir);
             let ts = timestamp_tag();
             let out_file = out_dir.join(format!("Zly_Recording_{ts}.mp4"));
+            let fps_str = if fps >= 60 { "60" } else { "30" };
+            let preset = match preset_idx {
+                1 => "veryfast",
+                2 => "medium",
+                _ => "ultrafast",
+            };
+            let cursor_flag = if capture_cursor { "1" } else { "0" };
 
             let spawn_res = Command::new(&ffmpeg)
                 .args([
@@ -76,13 +89,15 @@ impl ScreenRecorder {
                     "-f",
                     "gdigrab",
                     "-framerate",
-                    "30",
+                    fps_str,
+                    "-draw_mouse",
+                    cursor_flag,
                     "-i",
                     "desktop",
                     "-c:v",
                     "libx264",
                     "-preset",
-                    "ultrafast",
+                    preset,
                     "-pix_fmt",
                     "yuv420p",
                     "-movflags",
@@ -100,11 +115,10 @@ impl ScreenRecorder {
                 self.native_gamebar_active = false;
                 self.started_at = Some(Instant::now());
                 self.output_path = Some(out_file.clone());
-                return format!("Recording started -> {}", out_file.file_name().unwrap_or_default().to_string_lossy());
+                return format!("Recording ({fps_str}fps) -> {}", out_file.file_name().unwrap_or_default().to_string_lossy());
             }
         }
 
-        // Clean built-in Windows 11 fallback (`Win + Alt + R` Game Bar Capture)
         send_win_alt_r();
         self.native_gamebar_active = true;
         self.started_at = Some(Instant::now());

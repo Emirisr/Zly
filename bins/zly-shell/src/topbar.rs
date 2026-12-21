@@ -8,9 +8,9 @@
 //! - 100% Unified Global Theme Color (`pal.surface` + `pal.border` + `pal.accent`).
 
 use zly_gpu::{UiQuad, UiScene, UiTextRun, srgb_rgba};
-use zly_win32::{GpuTelemetry, PingTelemetry, SystemHealthMetrics, SystemStatus};
+use zly_win32::{FpsTelemetry, GpuTelemetry, PingTelemetry, SystemHealthMetrics, SystemStatus};
 
-use crate::storage::UserSettings;
+use crate::storage::{CustomAppSlot, UserSettings};
 
 pub const TOPBAR_H_LOGICAL: f32 = 32.0;
 
@@ -42,14 +42,21 @@ pub enum TopBarAction {
     ToggleNetworkPopover,
     ToggleAudioPopover,
     ToggleHealthPopover,
+    ToggleFpsPopover,
+    ToggleClipboardPopover,
+    PickScreenColor,
+    ToggleFocusTimer,
     ToggleSwitcher,
     TakeScreenshot,
     ToggleScreenRecord,
     ToggleKeepAwake,
     OpenTerminal,
     MediaPrev,
+    MediaSeekBack,
     MediaPlayPause,
+    MediaSeekForward,
     MediaNext,
+    LaunchAppSlot(usize),
     ToggleDock,
     QuitShell,
 }
@@ -62,9 +69,13 @@ pub struct TopBarState {
     pub status: SystemStatus,
     pub health: SystemHealthMetrics,
     pub gpu: GpuTelemetry,
+    pub fps: FpsTelemetry,
     pub ping: PingTelemetry,
     pub recording_active: bool,
     pub recording_secs: u64,
+    pub focus_running: bool,
+    pub focus_remaining_secs: u64,
+    pub app_slots: Vec<CustomAppSlot>,
     pub volume_pct: u8,
     pub volume_muted: bool,
     pub unread_notifs: usize,
@@ -81,13 +92,17 @@ impl TopBarState {
             status: zly_win32::Win32Shell::system_status(),
             health: SystemHealthMetrics::default(),
             gpu: GpuTelemetry::default(),
+            fps: FpsTelemetry::default(),
             ping: PingTelemetry::default(),
             recording_active: false,
             recording_secs: 0,
+            focus_running: false,
+            focus_remaining_secs: 25 * 60,
+            app_slots: Vec::new(),
             volume_pct: 50,
             volume_muted: false,
             unread_notifs: 0,
-            hit_rects: Vec::with_capacity(28),
+            hit_rects: Vec::with_capacity(36),
         }
     }
 
@@ -324,14 +339,15 @@ impl TopBarState {
         self.hit_rects.push(quit_r);
         rx -= 5.0;
 
-        // 2. Date & Clock -> Notification Center
+        // 2. Date & Clock -> Notification Center (supports 24h/12h + optional seconds + date!)
+        let time_str = format_clock_time(&self.status.time_str, settings.clock_24h, settings.clock_show_seconds);
         let clock_text = if settings.show_topbar_date {
-            format!("{}  {}", self.status.date_str, self.status.time_str)
+            format!("{}  {}", self.status.date_str, time_str)
         } else {
-            self.status.time_str.clone()
+            time_str
         };
         let extra_dot_w = if self.unread_notifs > 0 { 12.0 } else { 0.0 };
-        let clock_w = if settings.show_topbar_date { 136.0 } else { 54.0 } + extra_dot_w;
+        let clock_w = (clock_text.len() as f32 * 7.2 + 16.0).clamp(52.0, 178.0) + extra_dot_w;
         rx -= clock_w;
         let clock_r = TopBarHitRect {
             x: rx,
@@ -481,11 +497,29 @@ impl TopBarState {
             ) - 2.0;
         }
 
-        // 7. Wi-Fi & Ping Module (shows optional live ping ms right beside Wi-Fi when enabled!)
+        // 7. Wi-Fi, Ping, Jitter & Live Bandwidth Module (falls back cleanly to Wi-Fi icon if all text toggles are OFF!)
         if settings.show_topbar_wifi {
-            if settings.show_topbar_net && self.ping.ping_ms.is_some() {
-                let txt = format!("{}ms", self.ping.ping_ms.unwrap_or(0));
-                let nw = 66.0f32;
+            let mut net_parts: Vec<String> = Vec::new();
+            if settings.show_topbar_net
+                && let Some(ms) = self.ping.ping_ms
+            {
+                net_parts.push(format!("{ms}ms"));
+            }
+            if settings.show_topbar_net_jitter
+                && let Some(j) = self.ping.jitter_ms
+            {
+                net_parts.push(format!("±{j}ms"));
+            }
+            if settings.show_topbar_net_speed {
+                net_parts.push(format!(
+                    "↓{} ↑{}",
+                    fmt_short_rate(self.health.net_down_kbps),
+                    fmt_short_rate(self.health.net_up_kbps)
+                ));
+            }
+            if !net_parts.is_empty() && rx > x_log + 220.0 {
+                let txt = net_parts.join(" ");
+                let nw = (txt.len() as f32 * 6.5 + 32.0).clamp(62.0, 210.0);
                 rx -= nw;
                 let r = TopBarHitRect {
                     x: rx,
@@ -507,7 +541,7 @@ impl TopBarState {
                     srgb_rgba(0xE4, 0xE4, 0xEC, 0.95),
                 ));
                 scene.texts.push(UiTextRun::single_line(
-                    txt, (r.x + 24.0) * s, 7.8 * s, 38.0 * s, 11.4 * s, 15.0 * s, TEXT_SECONDARY,
+                    txt, (r.x + 24.0) * s, 7.8 * s, (nw - 28.0) * s, 11.4 * s, 15.0 * s, TEXT_SECONDARY,
                 ));
                 self.hit_rects.push(r);
                 rx -= 3.0;
@@ -569,8 +603,71 @@ impl TopBarState {
             ) - 2.0;
         }
 
-        // 10. Independent Keep Screen Awake Module (serious icon + active highlight!)
-        if settings.show_topbar_keep_awake && rx > x_log + 180.0 {
+        // 9b. Independent Clipboard History Module (Developer & Analyst essential!)
+        if settings.show_topbar_clipboard && rx > x_log + 185.0 {
+            rx = self.push_icon_btn(
+                scene, s, pal, glass_mix, hov_fill_a, hov_bdr, rx, 26.0, 37, false,
+                TopBarAction::ToggleClipboardPopover,
+            ) - 2.0;
+        }
+
+        // 9c. Independent Pixel Eyedropper Color Picker Module (HEX + RGB copy!)
+        if settings.show_topbar_color_picker && rx > x_log + 170.0 {
+            rx = self.push_icon_btn(
+                scene, s, pal, glass_mix, hov_fill_a, hov_bdr, rx, 26.0, 38, false,
+                TopBarAction::PickScreenColor,
+            ) - 2.0;
+        }
+
+        // 9d. Independent Focus / Pomodoro Timer Module
+        if settings.show_topbar_focus_timer && rx > x_log + 200.0 {
+            let mins = self.focus_remaining_secs / 60;
+            let secs = self.focus_remaining_secs % 60;
+            let ftxt = format!("{:02}:{:02}", mins, secs);
+            let fw = 68.0f32;
+            rx -= fw;
+            let fr = TopBarHitRect {
+                x: rx,
+                y: 3.0,
+                w: fw,
+                h: 26.0,
+                action: TopBarAction::ToggleFocusTimer,
+            };
+            let fhov = self.hovered && fr.contains(self.cursor_log[0], self.cursor_log[1]);
+            scene.quads.push(UiQuad::squircle(
+                fr.x * s, fr.y * s, fr.w * s, fr.h * s, 6.0 * s,
+                if self.focus_running {
+                    srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.24)
+                } else if fhov {
+                    srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], hov_fill_a)
+                } else {
+                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], if glass_mix > 0.15 { 0.44 } else { 0.92 })
+                },
+                if self.focus_running {
+                    srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.72)
+                } else {
+                    hov_bdr
+                },
+                1.0 * s, 0.0,
+            ));
+            scene.quads.push(UiQuad::glyph(
+                (fr.x + 7.0) * s, (fr.y + 6.0) * s, 14.0 * s, 39,
+                if self.focus_running {
+                    srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 1.0)
+                } else {
+                    srgb_rgba(0xDC, 0xDC, 0xE4, 0.92)
+                },
+            ));
+            scene.texts.push(UiTextRun::single_line(
+                ftxt, (fr.x + 25.0) * s, 7.6 * s, 39.0 * s, 11.4 * s, 15.0 * s,
+                if self.focus_running || fhov { TEXT_PRIMARY } else { TEXT_SECONDARY },
+            ));
+            self.hit_rects.push(fr);
+            rx -= 3.0;
+        }
+
+        // 10. Independent Keep Screen Awake Module
+        if settings.show_topbar_keep_awake && rx > x_log + 160.0 {
             rx = self.push_icon_btn(
                 scene, s, pal, glass_mix, hov_fill_a, hov_bdr, rx, 26.0, 32,
                 settings.keep_awake_enabled, TopBarAction::ToggleKeepAwake,
@@ -578,88 +675,230 @@ impl TopBarState {
         }
 
         // 11. Independent Terminal Module (`>_`)
-        if settings.show_topbar_terminal && rx > x_log + 160.0 {
+        if settings.show_topbar_terminal && rx > x_log + 150.0 {
             rx = self.push_icon_btn(
                 scene, s, pal, glass_mix, hov_fill_a, hov_bdr, rx, 26.0, 35, false,
                 TopBarAction::OpenTerminal,
             ) - 2.0;
         }
 
-        // 12. Independent Media Transport Module (`|<` `Play/Pause` `>|`)
-        if settings.show_topbar_media && rx > x_log + 240.0 {
-            rx -= 3.0;
-            for (glyph, act) in [
-                (30u32, TopBarAction::MediaNext),
-                (28u32, TopBarAction::MediaPlayPause),
-                (29u32, TopBarAction::MediaPrev),
-            ] {
-                rx = self.push_icon_btn(
-                    scene, s, pal, glass_mix, hov_fill_a, hov_bdr, rx, 21.0, glyph, false, act,
-                ) - 1.0;
+        // 11b. User-Configured Custom App Shortcut Modules (Quick-Launch Pills!)
+        for (slot_idx, slot) in self.app_slots.iter().enumerate().rev() {
+            if !slot.show_in_topbar || slot.label.is_empty() {
+                continue;
             }
-            rx -= 5.0;
-        }
-
-        // 13. Independent Hardware Monitor Pill (CPU · GPU · RAM — strictly hardware!)
-        if settings.show_topbar_health && rx > x_log + 170.0 {
-            let health_txt = if settings.show_topbar_gpu && self.gpu.available {
-                format!(
-                    "CPU {}% · GPU {}% · RAM {}%",
-                    self.health.cpu_percent, self.gpu.util_percent, self.health.ram_percent
-                )
-            } else {
-                format!(
-                    "CPU {}% · RAM {}%",
-                    self.health.cpu_percent, self.health.ram_percent
-                )
-            };
-            let pill_w = (health_txt.len() as f32 * 6.5 + 30.0).clamp(122.0, 224.0);
-            rx -= pill_w;
-            let hr = TopBarHitRect {
+            let sw = (slot.label.chars().count() as f32 * 6.8 + 28.0).clamp(54.0, 118.0);
+            if rx - sw <= x_log + 120.0 {
+                break;
+            }
+            rx -= sw;
+            let sr = TopBarHitRect {
                 x: rx,
                 y: 3.0,
-                w: pill_w,
+                w: sw,
                 h: 26.0,
-                action: TopBarAction::ToggleHealthPopover,
+                action: TopBarAction::LaunchAppSlot(slot_idx),
             };
-            let h_hov = self.hovered && hr.contains(self.cursor_log[0], self.cursor_log[1]);
+            let shov = self.hovered && sr.contains(self.cursor_log[0], self.cursor_log[1]);
             scene.quads.push(UiQuad::squircle(
-                hr.x * s,
-                hr.y * s,
-                hr.w * s,
-                hr.h * s,
-                6.0 * s,
-                if h_hov {
+                sr.x * s, sr.y * s, sr.w * s, sr.h * s, 6.0 * s,
+                if shov {
                     srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], hov_fill_a)
                 } else {
-                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], if glass_mix > 0.15 { 0.44 } else { 0.92 })
+                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], if glass_mix > 0.15 { 0.40 } else { 0.88 })
                 },
-                if h_hov {
-                    hov_bdr
-                } else {
-                    srgb_rgba(pal.border[0], pal.border[1], pal.border[2], if glass_mix > 0.15 { 0.45 } else { 1.0 })
-                },
-                1.0 * s,
-                0.0,
+                if shov { hov_bdr } else { srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 0.45) },
+                1.0 * s, 0.0,
             ));
             scene.quads.push(UiQuad::glyph(
-                (hr.x + 8.0) * s,
-                (hr.y + 6.5) * s,
-                13.0 * s,
-                25,
-                srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.98),
+                (sr.x + 6.0) * s, (sr.y + 6.5) * s, 13.0 * s, 42,
+                srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.95),
             ));
             scene.texts.push(UiTextRun::single_line(
-                health_txt,
-                (hr.x + 25.0) * s,
-                7.8 * s,
-                (hr.w - 30.0) * s,
-                11.4 * s,
-                15.0 * s,
-                if h_hov { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                slot.label.clone(), (sr.x + 22.0) * s, 7.6 * s, (sw - 26.0) * s, 11.4 * s, 15.0 * s,
+                if shov { TEXT_PRIMARY } else { TEXT_SECONDARY },
             ));
-            self.hit_rects.push(hr);
-            rx -= 5.0;
+            self.hit_rects.push(sr);
+            rx -= 3.0;
+        }
+
+        // 12. Granular Media Transport Module (`|<` `<<` `>||` `>>` `>|`)
+        if settings.show_topbar_media && rx > x_log + 220.0 {
+            rx -= 2.0;
+            if settings.show_media_prev_next {
+                rx = self.push_icon_btn(
+                    scene, s, pal, glass_mix, hov_fill_a, hov_bdr, rx, 21.0, 30, false,
+                    TopBarAction::MediaNext,
+                ) - 1.0;
+            }
+            if settings.show_media_seek_btns {
+                rx = self.push_icon_btn(
+                    scene, s, pal, glass_mix, hov_fill_a, hov_bdr, rx, 21.0, 41, false,
+                    TopBarAction::MediaSeekForward,
+                ) - 1.0;
+            }
+            if settings.show_media_play_pause {
+                rx = self.push_icon_btn(
+                    scene, s, pal, glass_mix, hov_fill_a, hov_bdr, rx, 21.0, 28, false,
+                    TopBarAction::MediaPlayPause,
+                ) - 1.0;
+            }
+            if settings.show_media_seek_btns {
+                rx = self.push_icon_btn(
+                    scene, s, pal, glass_mix, hov_fill_a, hov_bdr, rx, 21.0, 40, false,
+                    TopBarAction::MediaSeekBack,
+                ) - 1.0;
+            }
+            if settings.show_media_prev_next {
+                rx = self.push_icon_btn(
+                    scene, s, pal, glass_mix, hov_fill_a, hov_bdr, rx, 21.0, 29, false,
+                    TopBarAction::MediaPrev,
+                ) - 1.0;
+            }
+            rx -= 4.0;
+        }
+
+        // 12b. Granular FPS & Frame-Time Telemetry Pill (icon-only if all text readouts are OFF!)
+        if settings.show_topbar_fps && rx > x_log + 140.0 {
+            let mut fparts: Vec<String> = Vec::new();
+            if settings.show_topbar_fps_value {
+                if self.fps.fps_avg > 0.5 {
+                    fparts.push(format!("{:.0} FPS", self.fps.fps_avg));
+                } else {
+                    fparts.push("-- FPS".to_owned());
+                }
+            }
+            if settings.show_topbar_fps_1low && self.fps.fps_1_low > 0.5 {
+                fparts.push(format!("1% {:.0}", self.fps.fps_1_low));
+            }
+            if settings.show_topbar_fps_frametime && self.fps.frame_time_ms > 0.1 {
+                fparts.push(format!("{:.1}ms", self.fps.frame_time_ms));
+            }
+            if fparts.is_empty() {
+                rx = self.push_icon_btn(
+                    scene, s, pal, glass_mix, hov_fill_a, hov_bdr, rx, 26.0, 36, false,
+                    TopBarAction::ToggleFpsPopover,
+                ) - 3.0;
+            } else {
+                let ftxt = fparts.join(" · ");
+                let fw = (ftxt.len() as f32 * 6.5 + 30.0).clamp(72.0, 210.0);
+                if rx - fw > x_log + 100.0 {
+                    rx -= fw;
+                    let fr = TopBarHitRect {
+                        x: rx,
+                        y: 3.0,
+                        w: fw,
+                        h: 26.0,
+                        action: TopBarAction::ToggleFpsPopover,
+                    };
+                    let fhov = self.hovered && fr.contains(self.cursor_log[0], self.cursor_log[1]);
+                    scene.quads.push(UiQuad::squircle(
+                        fr.x * s, fr.y * s, fr.w * s, fr.h * s, 6.0 * s,
+                        if fhov {
+                            srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], hov_fill_a)
+                        } else {
+                            srgb_rgba(pal.card[0], pal.card[1], pal.card[2], if glass_mix > 0.15 { 0.44 } else { 0.92 })
+                        },
+                        if fhov { hov_bdr } else { srgb_rgba(pal.border[0], pal.border[1], pal.border[2], if glass_mix > 0.15 { 0.45 } else { 1.0 }) },
+                        1.0 * s, 0.0,
+                    ));
+                    scene.quads.push(UiQuad::glyph(
+                        (fr.x + 8.0) * s, (fr.y + 6.5) * s, 13.0 * s, 36,
+                        srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.98),
+                    ));
+                    scene.texts.push(UiTextRun::single_line(
+                        ftxt, (fr.x + 25.0) * s, 7.8 * s, (fr.w - 30.0) * s, 11.4 * s, 15.0 * s,
+                        if fhov { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                    ));
+                    self.hit_rects.push(fr);
+                    rx -= 4.0;
+                }
+            }
+        }
+
+        // 13. Granular Hardware Monitor Pill (CPU · GPU · RAM · VRAM · Temp · Power — icon-only if all text OFF!)
+        if settings.show_topbar_health && rx > x_log + 120.0 {
+            let mut hparts: Vec<String> = Vec::new();
+            if settings.show_topbar_cpu {
+                hparts.push(format!("CPU {}%", self.health.cpu_percent));
+            }
+            if settings.show_topbar_gpu && self.gpu.available {
+                hparts.push(format!("GPU {}%", self.gpu.util_percent));
+            }
+            if settings.show_topbar_ram {
+                hparts.push(format!("RAM {}%", self.health.ram_percent));
+            }
+            if settings.show_topbar_vram && self.gpu.available {
+                hparts.push(format!("VRAM {}%", self.gpu.vram_percent));
+            }
+            if settings.show_topbar_gpu_temp
+                && let Some(t) = self.gpu.temp_c
+            {
+                hparts.push(format!("{t}°C"));
+            }
+            if settings.show_topbar_gpu_power
+                && let Some(pw) = self.gpu.power_watts
+            {
+                hparts.push(format!("{pw:.0}W"));
+            }
+
+            if hparts.is_empty() {
+                rx = self.push_icon_btn(
+                    scene, s, pal, glass_mix, hov_fill_a, hov_bdr, rx, 26.0, 25, false,
+                    TopBarAction::ToggleHealthPopover,
+                ) - 4.0;
+            } else {
+                let health_txt = hparts.join(" · ");
+                let pill_w = (health_txt.len() as f32 * 6.4 + 30.0).clamp(80.0, 340.0);
+                if rx - pill_w > x_log + 90.0 {
+                    rx -= pill_w;
+                    let hr = TopBarHitRect {
+                        x: rx,
+                        y: 3.0,
+                        w: pill_w,
+                        h: 26.0,
+                        action: TopBarAction::ToggleHealthPopover,
+                    };
+                    let h_hov = self.hovered && hr.contains(self.cursor_log[0], self.cursor_log[1]);
+                    scene.quads.push(UiQuad::squircle(
+                        hr.x * s,
+                        hr.y * s,
+                        hr.w * s,
+                        hr.h * s,
+                        6.0 * s,
+                        if h_hov {
+                            srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], hov_fill_a)
+                        } else {
+                            srgb_rgba(pal.card[0], pal.card[1], pal.card[2], if glass_mix > 0.15 { 0.44 } else { 0.92 })
+                        },
+                        if h_hov {
+                            hov_bdr
+                        } else {
+                            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], if glass_mix > 0.15 { 0.45 } else { 1.0 })
+                        },
+                        1.0 * s,
+                        0.0,
+                    ));
+                    scene.quads.push(UiQuad::glyph(
+                        (hr.x + 8.0) * s,
+                        (hr.y + 6.5) * s,
+                        13.0 * s,
+                        25,
+                        srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.98),
+                    ));
+                    scene.texts.push(UiTextRun::single_line(
+                        health_txt,
+                        (hr.x + 25.0) * s,
+                        7.8 * s,
+                        (hr.w - 30.0) * s,
+                        11.4 * s,
+                        15.0 * s,
+                        if h_hov { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                    ));
+                    self.hit_rects.push(hr);
+                    rx -= 5.0;
+                }
+            }
         }
 
         // 14. Optional Search Icon (OFF by default — Dock owns Search!)
@@ -734,5 +973,44 @@ impl TopBarState {
         ));
         self.hit_rects.push(r);
         nx
+    }
+}
+
+fn fmt_short_rate(kbps: f32) -> String {
+    if kbps >= 1024.0 {
+        format!("{:.1}M", kbps / 1024.0)
+    } else if kbps >= 1.0 {
+        format!("{:.0}K", kbps)
+    } else {
+        "0K".to_owned()
+    }
+}
+
+fn format_clock_time(hhmm: &str, use_24h: bool, show_secs: bool) -> String {
+    let mut parts = hhmm.split(':');
+    let h: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let m: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let sec = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+        % 60) as u32;
+    if use_24h {
+        if show_secs {
+            format!("{h:02}:{m:02}:{sec:02}")
+        } else {
+            format!("{h:02}:{m:02}")
+        }
+    } else {
+        let suffix = if h >= 12 { "PM" } else { "AM" };
+        let h12 = match h % 12 {
+            0 => 12,
+            v => v,
+        };
+        if show_secs {
+            format!("{h12}:{m:02}:{sec:02} {suffix}")
+        } else {
+            format!("{h12}:{m:02} {suffix}")
+        }
     }
 }

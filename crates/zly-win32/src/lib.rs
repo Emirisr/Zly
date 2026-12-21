@@ -27,7 +27,11 @@ pub use shell::{
     GlobalMinimizeHook, MonitorMetrics, RunningAppInfo, SystemStatus, Win32Shell, WindowSnapMode,
     WpnNotificationWatcher,
 };
-pub use telemetry::{GpuTelemetry, NvmlSampler, PingMonitor, PingTelemetry};
+pub use telemetry::{
+    ClipboardEntry, ClipboardHistory, DiskSpaceInfo, FpsMonitor, FpsTelemetry, GpuTelemetry,
+    NvmlSampler, PickedColor, PingMonitor, PingTelemetry, local_ipv4_address,
+    pick_color_under_cursor, sample_system_disk,
+};
 
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::DirectComposition::{

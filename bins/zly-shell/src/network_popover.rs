@@ -11,7 +11,7 @@ use crate::health_popover::fmt_rate;
 use crate::storage::UserSettings;
 
 pub const NET_W_LOGICAL: f32 = 364.0;
-pub const NET_H_LOGICAL: f32 = 496.0;
+pub const NET_H_LOGICAL: f32 = 548.0;
 
 const TEXT_PRIMARY: [u8; 4] = [0xF4, 0xF4, 0xF5, 0xFF];
 const TEXT_SECONDARY: [u8; 4] = [0x84, 0x84, 0x8E, 0xFF];
@@ -21,6 +21,8 @@ pub enum NetworkAction {
     ScanWifi,
     ConnectWifi(usize),
     DisconnectWifi,
+    CopyLocalIp,
+    CyclePingTarget,
     OpenWindowsWifi,
     OpenWindowsBluetooth,
 }
@@ -43,6 +45,7 @@ impl NetHit {
 pub struct NetworkPopoverState {
     pub snapshot: NetworkSnapshot,
     pub ping: PingTelemetry,
+    pub local_ip: String,
     pub net_down_kbps: f32,
     pub net_up_kbps: f32,
     pub cursor_log: [f32; 2],
@@ -55,16 +58,18 @@ impl NetworkPopoverState {
         Self {
             snapshot: NetworkSnapshot::default(),
             ping: PingTelemetry::default(),
+            local_ip: zly_win32::local_ipv4_address(),
             net_down_kbps: 0.0,
             net_up_kbps: 0.0,
             cursor_log: [-100.0, -100.0],
             hovered: false,
-            hits: Vec::with_capacity(20),
+            hits: Vec::with_capacity(24),
         }
     }
 
     pub fn refresh(&mut self) {
         self.snapshot = zly_win32::Win32Extras::snapshot_network_and_bluetooth();
+        self.local_ip = zly_win32::local_ipv4_address();
     }
 
     pub fn hit_test(&self, lx: f32, ly: f32) -> Option<NetworkAction> {
@@ -284,6 +289,120 @@ impl NetworkPopoverState {
                     )
                     .bold(),
                 );
+            }
+            y += row_h + 10.0;
+        }
+
+        // Modular Analyst Row: Ping Stutter/Packet Loss + Local IPv4 Copy + Target Switcher
+        if settings.show_net_stutters || settings.show_net_ip {
+            let row_h = 44.0f32;
+            let both = settings.show_net_stutters && settings.show_net_ip;
+            let gap = 8.0f32;
+            let half = if both { (inner_w - gap) * 0.5 } else { inner_w };
+            let mut bx = pad;
+
+            if settings.show_net_stutters {
+                let tgt_hit = NetHit {
+                    x: bx,
+                    y,
+                    w: half,
+                    h: row_h,
+                    action: NetworkAction::CyclePingTarget,
+                };
+                let hov = self.hovered && tgt_hit.contains(self.cursor_log[0], self.cursor_log[1]);
+                scene.quads.push(UiQuad::squircle(
+                    bx * s,
+                    y * s,
+                    half * s,
+                    row_h * s,
+                    8.0 * s,
+                    if hov {
+                        srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], 0.90)
+                    } else {
+                        srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a)
+                    },
+                    bdr,
+                    1.0 * s,
+                    0.0,
+                ));
+                let target_lbl = if self.ping.target_label.is_empty() {
+                    "1.1.1.1"
+                } else {
+                    &self.ping.target_label
+                };
+                scene.texts.push(UiTextRun::single_line(
+                    format!("Stability · {target_lbl}"),
+                    (bx + 10.0) * s,
+                    (y + 6.0) * s,
+                    (half - 18.0) * s,
+                    10.0 * s,
+                    13.0 * s,
+                    TEXT_SECONDARY,
+                ));
+                scene.texts.push(
+                    UiTextRun::single_line(
+                        format!(
+                            "Loss {:.1}% · {} spikes",
+                            self.ping.packet_loss_pct, self.ping.stutter_spikes
+                        ),
+                        (bx + 10.0) * s,
+                        (y + 21.5) * s,
+                        (half - 16.0) * s,
+                        11.2 * s,
+                        15.0 * s,
+                        TEXT_PRIMARY,
+                    )
+                    .bold(),
+                );
+                self.hits.push(tgt_hit);
+                bx += half + gap;
+            }
+            if settings.show_net_ip {
+                let ip_hit = NetHit {
+                    x: bx,
+                    y,
+                    w: half,
+                    h: row_h,
+                    action: NetworkAction::CopyLocalIp,
+                };
+                let hov = self.hovered && ip_hit.contains(self.cursor_log[0], self.cursor_log[1]);
+                scene.quads.push(UiQuad::squircle(
+                    bx * s,
+                    y * s,
+                    half * s,
+                    row_h * s,
+                    8.0 * s,
+                    if hov {
+                        srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], 0.90)
+                    } else {
+                        srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a)
+                    },
+                    bdr,
+                    1.0 * s,
+                    0.0,
+                ));
+                scene.texts.push(UiTextRun::single_line(
+                    "Local IPv4 (Click Copy)".to_owned(),
+                    (bx + 10.0) * s,
+                    (y + 6.0) * s,
+                    (half - 18.0) * s,
+                    10.0 * s,
+                    13.0 * s,
+                    TEXT_SECONDARY,
+                ));
+                scene.texts.push(
+                    UiTextRun::single_line(
+                        self.local_ip.clone(),
+                        (bx + 10.0) * s,
+                        (y + 21.5) * s,
+                        (half - 16.0) * s,
+                        11.5 * s,
+                        15.0 * s,
+                        TEXT_PRIMARY,
+                    )
+                    .bold(),
+                );
+                self.hits.push(ip_hit);
             }
             y += row_h + 10.0;
         }

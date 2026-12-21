@@ -10,12 +10,12 @@
 //! - Live GPU Temperature (°C), Fan Speed (% / RPM / Auto) & Power Draw (W) + System Uptime
 
 use zly_gpu::{UiQuad, UiScene, UiTextRun, srgb_rgba};
-use zly_win32::{GpuTelemetry, SystemHealthMetrics};
+use zly_win32::{DiskSpaceInfo, GpuTelemetry, SystemHealthMetrics};
 
 use crate::storage::UserSettings;
 
 pub const HEALTH_W_LOGICAL: f32 = 356.0;
-pub const HEALTH_H_LOGICAL: f32 = 418.0;
+pub const HEALTH_H_LOGICAL: f32 = 474.0;
 
 const TEXT_PRIMARY: [u8; 4] = [0xF4, 0xF4, 0xF5, 0xFF];
 const TEXT_SECONDARY: [u8; 4] = [0x84, 0x84, 0x8E, 0xFF];
@@ -44,6 +44,7 @@ impl HealthHit {
 pub struct HealthPopoverState {
     pub metrics: SystemHealthMetrics,
     pub gpu: GpuTelemetry,
+    pub disk: DiskSpaceInfo,
     pub cursor_log: [f32; 2],
     pub hovered: bool,
     pub hits: Vec<HealthHit>,
@@ -54,6 +55,7 @@ impl HealthPopoverState {
         Self {
             metrics: SystemHealthMetrics::default(),
             gpu: GpuTelemetry::default(),
+            disk: DiskSpaceInfo::default(),
             cursor_log: [-100.0, -100.0],
             hovered: false,
             hits: Vec::with_capacity(4),
@@ -320,6 +322,27 @@ impl HealthPopoverState {
                     .centered(),
                 );
             }
+            y += card_h + 10.0;
+        }
+
+        // 6. System Disk Storage Card (C:\ Used / Total GB)
+        if settings.show_mon_disk && self.disk.total_gb > 0.1 {
+            draw_metric_bar(
+                scene,
+                s,
+                pal,
+                card_a,
+                bdr,
+                pad,
+                y,
+                inner_w,
+                &format!(
+                    "Disk {} · {:.0} / {:.0} GB ({:.0} GB free)",
+                    self.disk.drive, self.disk.used_gb, self.disk.total_gb, self.disk.free_gb
+                ),
+                &format!("{}%", self.disk.used_percent),
+                self.disk.used_percent as f32 / 100.0,
+            );
         }
 
         // Bottom 2-column action footer: Task Manager + Customize Monitor

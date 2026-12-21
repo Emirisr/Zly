@@ -1,46 +1,168 @@
-//! Standalone Dedicated Zly UI Settings Window (`812 x 600` logical px).
+//! Standalone Dedicated Zly Settings Window (`856 x 636` logical px) with Hierarchical Navigation!
 //!
-//! 6 Clean, Non-Duplicated Sections:
-//! 1. Appearance — Unified 8-palette Theme Color + 4 Liquid Glass sliders
-//! 2. Dock & Taskbar — Floating Pill | Full-Width Glass | Full-Width Flat + Adaptive App Harmony + Bottom Gap
-//! 3. Top Bar Modules — Individually add/remove every independent Top Bar module
-//! 4. Module UI — Modular sub-UI toggles INSIDE Hardware Monitor & Network/Ping popovers!
-//! 5. Shortcuts — Interactive Arbitrary Multi-Key Chord Recorder with Live Conflict Detection!
-//! 6. System & Alerts — Global Quartz Genie, Desktop Menu, Notifications, Startup & Safe Quit!
+//! Architecture:
+//! - True `< Back` and `> Forward` navigation history stack (`Alt+Left/Right` + header buttons) + Breadcrumb trail!
+//! - 5 Clean Sidebar Roots: Appearance | Dock & Taskbar | Modules Hub | Shortcuts | System & Alerts
+//! - Modules Hub drills cleanly into 8 Dedicated Deep Module Sub-Pages (Hardware, FPS Telemetry,
+//!   Network & Ping, Media & Audio, Capture Studio, Dev & Analyst Tools, Custom App Shortcuts, Clock & Bar)
+//!   — each with granular Top Bar readouts (icon-only when all text readouts are off!), Popover UI cards,
+//!   deep behavior controls (Seek seconds, FPS/Quality, Ping Target, Poll Rate, Focus duration, App slots),
+//!   AND module-specific shortcuts right inline!
+//! - Global Shortcuts page organizes all 40 bindable actions across 5 filter pills with live key-hold
+//!   preview (`Recording: LCtrl + LAlt — release keys to save`) and instant conflict detection!
 
 use zly_gpu::{UiQuad, UiScene, UiTextRun, srgb_rgba};
-use zly_win32::{HotkeyActionId, HotkeyBinding, Win32Shell};
+use zly_win32::{HotkeyActionId, HotkeyBinding, KeyChord, PingMonitor, Win32Shell};
 
-use crate::storage::{DockStyle, SurfaceTheme, ThemePalette, UserSettings};
+use crate::storage::{CustomAppSlot, DockStyle, SurfaceTheme, ThemePalette, UserSettings};
 
-pub const SETTINGS_W_LOGICAL: f32 = 816.0;
-pub const SETTINGS_H_LOGICAL: f32 = 604.0;
-const SIDEBAR_W: f32 = 186.0;
-const HEADER_H: f32 = 44.0;
+pub const SETTINGS_W_LOGICAL: f32 = 856.0;
+pub const SETTINGS_H_LOGICAL: f32 = 636.0;
+const SIDEBAR_W: f32 = 184.0;
+const HEADER_H: f32 = 46.0;
 
 const TEXT_PRIMARY: [u8; 4] = [0xF4, 0xF4, 0xF5, 0xFF];
 const TEXT_SECONDARY: [u8; 4] = [0x84, 0x84, 0x8E, 0xFF];
 const TEXT_WARN: [u8; 4] = [0xF8, 0x71, 0x71, 0xFF];
+const TEXT_LIVE: [u8; 4] = [0x60, 0xA5, 0xFA, 0xFF];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleSubPage {
+    Hardware,
+    FpsTelemetry,
+    NetworkPing,
+    MediaAudio,
+    CaptureStudio,
+    DevAnalyst,
+    AppShortcuts,
+    ClockBar,
+}
+
+impl ModuleSubPage {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Hardware => "Hardware Monitor",
+            Self::FpsTelemetry => "FPS & Frame Telemetry",
+            Self::NetworkPing => "Network & Ping",
+            Self::MediaAudio => "Media & Audio",
+            Self::CaptureStudio => "Capture Studio",
+            Self::DevAnalyst => "Dev & Analyst Tools",
+            Self::AppShortcuts => "App Shortcut Modules",
+            Self::ClockBar => "Clock, Bar & Power",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutCategory {
+    Core = 0,
+    HardwareFps = 1,
+    MediaAudio = 2,
+    CaptureDev = 3,
+    WindowsApps = 4,
+}
+
+impl ShortcutCategory {
+    pub const ALL: [(ShortcutCategory, &'static str); 5] = [
+        (Self::Core, "Core & Shell"),
+        (Self::HardwareFps, "Hardware & FPS"),
+        (Self::MediaAudio, "Media & Audio"),
+        (Self::CaptureDev, "Capture & Dev"),
+        (Self::WindowsApps, "Windows & Apps"),
+    ];
+
+    pub fn actions(self) -> &'static [HotkeyActionId] {
+        match self {
+            Self::Core => &[
+                HotkeyActionId::ToggleSpotlight,
+                HotkeyActionId::OpenSettings,
+                HotkeyActionId::ToggleSwitcher,
+                HotkeyActionId::ToggleDoNotDisturb,
+                HotkeyActionId::ToggleKeepAwake,
+                HotkeyActionId::EmergencyQuit,
+            ],
+            Self::HardwareFps => &[
+                HotkeyActionId::ToggleSystemMonitor,
+                HotkeyActionId::OpenTaskManager,
+                HotkeyActionId::ToggleFpsPopover,
+                HotkeyActionId::ToggleFpsHud,
+                HotkeyActionId::ResetFpsStats,
+                HotkeyActionId::ToggleNetworkPopover,
+                HotkeyActionId::CopyLocalIp,
+            ],
+            Self::MediaAudio => &[
+                HotkeyActionId::ToggleAudioPopover,
+                HotkeyActionId::MediaPlayPause,
+                HotkeyActionId::MediaNextTrack,
+                HotkeyActionId::MediaPrevTrack,
+                HotkeyActionId::MediaSeekBack,
+                HotkeyActionId::MediaSeekForward,
+                HotkeyActionId::VolumeUp,
+                HotkeyActionId::VolumeDown,
+                HotkeyActionId::VolumeMute,
+            ],
+            Self::CaptureDev => &[
+                HotkeyActionId::TakeScreenshot,
+                HotkeyActionId::ToggleScreenRecord,
+                HotkeyActionId::OpenRecordingsFolder,
+                HotkeyActionId::ToggleClipboardHistory,
+                HotkeyActionId::PickScreenColor,
+                HotkeyActionId::ToggleFocusTimer,
+            ],
+            Self::WindowsApps => &[
+                HotkeyActionId::CloseActiveTab,
+                HotkeyActionId::CloseActiveWindow,
+                HotkeyActionId::MinimizeAllWindows,
+                HotkeyActionId::SnapWindowLeft,
+                HotkeyActionId::SnapWindowRight,
+                HotkeyActionId::SnapWindowMax,
+                HotkeyActionId::LaunchAppSlot1,
+                HotkeyActionId::LaunchAppSlot2,
+                HotkeyActionId::LaunchAppSlot3,
+                HotkeyActionId::LaunchAppSlot4,
+                HotkeyActionId::LaunchAppSlot5,
+                HotkeyActionId::LaunchAppSlot6,
+            ],
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
     Appearance,
     Dock,
-    TopBar,
-    ModuleUi,
+    ModulesHub,
+    ModuleDetail(ModuleSubPage),
     Shortcuts,
     System,
 }
 
 impl SettingsSection {
-    pub const ALL: [(SettingsSection, &'static str, u32); 6] = [
+    pub const SIDEBAR: [(SettingsSection, &'static str, u32); 5] = [
         (Self::Appearance, "Appearance", 20),
         (Self::Dock, "Dock & Taskbar", 3),
-        (Self::TopBar, "Top Bar Modules", 25),
-        (Self::ModuleUi, "Module UI", 24),
+        (Self::ModulesHub, "Modules", 25),
         (Self::Shortcuts, "Shortcuts", 35),
         (Self::System, "System & Alerts", 11),
     ];
+
+    pub fn sidebar_matches(self, item: SettingsSection) -> bool {
+        match (self, item) {
+            (Self::ModuleDetail(_), Self::ModulesHub) => true,
+            (a, b) => a == b,
+        }
+    }
+
+    pub fn breadcrumb(self) -> String {
+        match self {
+            Self::Appearance => "Appearance & Theme".to_owned(),
+            Self::Dock => "Dock & Taskbar".to_owned(),
+            Self::ModulesHub => "Modules Hub".to_owned(),
+            Self::ModuleDetail(sub) => format!("Modules  ›  {}", sub.title()),
+            Self::Shortcuts => "Global Multi-Key Shortcuts".to_owned(),
+            Self::System => "System, Animations & Alerts".to_owned(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,13 +176,17 @@ pub enum SettingsSliderKind {
     DockBottomGap,
     DockMagStrength,
     DockMagSpread,
+    #[allow(dead_code)]
     DockMagLift,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsWinAction {
     CloseWindow,
+    NavBack,
+    NavForward,
     SelectSection(SettingsSection),
+    SelectShortcutCategory(ShortcutCategory),
     SetUnifiedTheme(SurfaceTheme),
     StartSlider(SettingsSliderKind),
     SetDockStyle(DockStyle),
@@ -73,34 +199,79 @@ pub enum SettingsWinAction {
     ToggleHideNativeTaskbar,
     ToggleDockSpotlight,
     RestoreDockItems,
-    // Top Bar Independent Modules
+    // Master & Hardware Module
     ToggleShowTopBar,
     ToggleTopBarHealth,
+    ToggleTopBarCpu,
     ToggleTopBarGpu,
-    ToggleTopBarNet,
-    ToggleTopBarMedia,
-    ToggleTopBarScreenshot,
-    ToggleTopBarRecorder,
-    ToggleTopBarKeepAwake,
-    ToggleTopBarTerminal,
-    ToggleTopBarMixerIcon,
-    ToggleTopBarWifi,
-    ToggleTopBarVolume,
-    ToggleTopBarSwitcher,
-    ToggleTopBarBattery,
-    ToggleTopBarDate,
-    ToggleTopBarSearch,
-    // Modular Sub-UI Inside Hardware Monitor & Network Popovers
+    ToggleTopBarRam,
+    ToggleTopBarVram,
+    ToggleTopBarGpuTemp,
+    ToggleTopBarGpuPower,
     ToggleMonCpu,
     ToggleMonGpu,
     ToggleMonVram,
     ToggleMonRam,
     ToggleMonTempsFan,
+    ToggleMonDisk,
+    CycleTelemetryPollRate,
+    // FPS Telemetry Module
+    ToggleTopBarFps,
+    ToggleTopBarFpsValue,
+    ToggleTopBarFps1Low,
+    ToggleTopBarFpsFrameTime,
+    ToggleFpsGraph,
+    ToggleFpsLows,
+    ToggleFpsStutters,
+    ToggleFpsUsageStrip,
+    ResetFpsStats,
+    // Network & Ping Module
+    ToggleTopBarWifi,
+    ToggleTopBarNet,
+    ToggleTopBarNetJitter,
+    ToggleTopBarNetSpeed,
+    CyclePingTarget,
     ToggleNetSpeed,
     ToggleNetPing,
+    ToggleNetStutters,
+    ToggleNetIp,
     ToggleNetWifiList,
     ToggleNetBluetooth,
-    // Universal Arbitrary Multi-Key Shortcuts
+    // Media & Audio Module
+    ToggleTopBarMedia,
+    ToggleMediaPrevNext,
+    ToggleMediaPlayPause,
+    ToggleMediaSeekBtns,
+    CycleMediaSeekSeconds,
+    ToggleTopBarVolume,
+    ToggleTopBarMixerIcon,
+    CycleAudioVolumeStep,
+    // Capture Studio Module
+    ToggleTopBarScreenshot,
+    ToggleTopBarRecorder,
+    ToggleRecorderFps,
+    CycleRecorderQuality,
+    ToggleRecorderCursor,
+    OpenRecordingsFolder,
+    // Dev & Analyst Tools Module
+    ToggleTopBarClipboard,
+    ToggleTopBarColorPicker,
+    ToggleTopBarFocusTimer,
+    CycleFocusDuration,
+    ToggleTopBarTerminal,
+    ToggleTopBarKeepAwake,
+    // Custom App Shortcut Modules (0..6)
+    ToggleAppSlotTopBar(usize),
+    CycleAppSlotPreset(usize),
+    LaunchAppSlotNow(usize),
+    // Clock, Switcher & Bar
+    ToggleTopBarSwitcher,
+    ToggleTopBarBattery,
+    ToggleTopBarDate,
+    ToggleClock24h,
+    ToggleClockSeconds,
+    ToggleTopBarSearch,
+    // Shortcuts
     StartRecordHotkey(HotkeyActionId),
     ClearHotkey(HotkeyActionId),
     ResetDefaultHotkeys,
@@ -135,11 +306,15 @@ impl SettingsHit {
 
 pub struct SettingsWindowState {
     pub section: SettingsSection,
+    pub nav_back: Vec<SettingsSection>,
+    pub nav_fwd: Vec<SettingsSection>,
+    pub shortcut_cat: ShortcutCategory,
     pub cursor_log: [f32; 2],
     pub hovered: bool,
     pub dragging_slider: Option<SettingsSliderKind>,
     pub dragging_window_offset: Option<(i32, i32)>,
     pub recording_hotkey: Option<HotkeyActionId>,
+    pub recording_preview: Option<KeyChord>,
     pub hotkey_warning: Option<String>,
     pub slider_tracks: Vec<(SettingsSliderKind, [f32; 4])>,
     pub hits: Vec<SettingsHit>,
@@ -149,19 +324,54 @@ impl SettingsWindowState {
     pub fn new() -> Self {
         Self {
             section: SettingsSection::Appearance,
+            nav_back: Vec::with_capacity(16),
+            nav_fwd: Vec::with_capacity(16),
+            shortcut_cat: ShortcutCategory::Core,
             cursor_log: [-100.0, -100.0],
             hovered: false,
             dragging_slider: None,
             dragging_window_offset: None,
             recording_hotkey: None,
+            recording_preview: None,
             hotkey_warning: None,
             slider_tracks: Vec::with_capacity(10),
-            hits: Vec::with_capacity(64),
+            hits: Vec::with_capacity(96),
+        }
+    }
+
+    pub fn navigate_to(&mut self, target: SettingsSection) {
+        if self.section != target {
+            self.nav_back.push(self.section);
+            if self.nav_back.len() > 24 {
+                self.nav_back.remove(0);
+            }
+            self.nav_fwd.clear();
+            self.section = target;
+        }
+    }
+
+    pub fn go_back(&mut self) -> bool {
+        if let Some(prev) = self.nav_back.pop() {
+            self.nav_fwd.push(self.section);
+            self.section = prev;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn go_forward(&mut self) -> bool {
+        if let Some(next) = self.nav_fwd.pop() {
+            self.nav_back.push(self.section);
+            self.section = next;
+            true
+        } else {
+            false
         }
     }
 
     pub fn is_in_drag_header(&self, lx: f32, ly: f32) -> bool {
-        ly >= 0.0 && ly <= HEADER_H && lx > 44.0 && lx < SETTINGS_W_LOGICAL - 148.0
+        ly >= 0.0 && ly <= HEADER_H && lx > SIDEBAR_W + 76.0 && lx < SETTINGS_W_LOGICAL - 24.0
     }
 
     pub fn hit_test(&self, lx: f32, ly: f32) -> Option<SettingsWinAction> {
@@ -191,6 +401,7 @@ impl SettingsWindowState {
         scale: f32,
         settings: &UserSettings,
         hotkeys: &[HotkeyBinding],
+        app_slots: &[CustomAppSlot],
         dnd_active: bool,
         win_rect_norm: [f32; 4],
         dcomp_active: bool,
@@ -237,7 +448,7 @@ impl SettingsWindowState {
             scene.quads.push(UiQuad::backdrop_preview(w, h));
         }
 
-        // Main Liquid Glass Window Frame
+        // 1. Main Window Frame
         scene.quads.push(UiQuad::squircle(
             0.0,
             0.0,
@@ -250,14 +461,14 @@ impl SettingsWindowState {
             if glass_mix > 0.005 { 1.0 } else { 0.0 },
         ));
 
-        // Left Sidebar Background + Hairline Divider
+        // 2. Left Sidebar
         scene.quads.push(UiQuad::squircle(
             1.0 * s,
             1.0 * s,
             (SIDEBAR_W - 1.0) * s,
             h - 2.0 * s,
             13.0 * s,
-            srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], (card_a + 0.12).min(0.95)),
+            srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 1.0 - glass_mix * 0.72),
             [0.0; 4],
             0.0,
             0.0,
@@ -273,116 +484,118 @@ impl SettingsWindowState {
             0.0,
             0.0,
         ));
-        scene.quads.push(UiQuad::squircle(
-            SIDEBAR_W * s,
-            HEADER_H * s,
-            (SETTINGS_W_LOGICAL - SIDEBAR_W) * s,
-            1.0 * s,
-            0.0,
-            bdr,
-            [0.0; 4],
-            0.0,
-            0.0,
-        ));
 
-        // Close Traffic Light Circle
+        // Close Traffic Light Dot + Window Title
         let close_hit = SettingsHit {
-            x: 16.0,
-            y: 15.0,
-            w: 14.0,
-            h: 14.0,
+            x: 14.0,
+            y: 14.0,
+            w: 18.0,
+            h: 18.0,
             action: SettingsWinAction::CloseWindow,
         };
         let close_hov = self.hovered && close_hit.contains(self.cursor_log[0], self.cursor_log[1]);
         scene.quads.push(UiQuad::squircle(
-            close_hit.x * s,
-            close_hit.y * s,
+            16.0 * s,
+            16.0 * s,
             13.0 * s,
             13.0 * s,
             6.5 * s,
             srgb_rgba(0xFF, 0x5F, 0x56, if close_hov { 1.0 } else { 0.88 }),
-            [0.0; 4],
-            0.0,
+            srgb_rgba(0x00, 0x00, 0x00, 0.25),
+            0.6 * s,
             0.0,
         ));
+        if close_hov {
+            scene.quads.push(UiQuad::glyph(
+                19.0 * s,
+                19.0 * s,
+                7.0 * s,
+                8,
+                srgb_rgba(0x28, 0x0E, 0x0A, 0.92),
+            ));
+        }
         self.hits.push(close_hit);
 
         scene.texts.push(
             UiTextRun::single_line(
                 "Zly Settings".to_owned(),
                 38.0 * s,
-                13.5 * s,
-                136.0 * s,
-                13.0 * s,
-                17.0 * s,
+                14.5 * s,
+                132.0 * s,
+                14.0 * s,
+                18.0 * s,
                 TEXT_PRIMARY,
             )
             .bold(),
         );
 
-        // Sidebar Navigation Items
-        let mut sy = HEADER_H + 10.0;
-        for (sec, label, glyph) in SettingsSection::ALL {
-            let hit = SettingsHit {
+        // Sidebar Items
+        let mut sy = 62.0f32;
+        for (sec, label, glyph) in SettingsSection::SIDEBAR {
+            let active = self.section.sidebar_matches(sec);
+            let hr = SettingsHit {
                 x: 10.0,
                 y: sy,
                 w: SIDEBAR_W - 20.0,
-                h: 32.0,
+                h: 34.0,
                 action: SettingsWinAction::SelectSection(sec),
             };
-            let active = self.section == sec;
-            let hov = self.hovered && hit.contains(self.cursor_log[0], self.cursor_log[1]);
-            if active || hov {
+            let hov = self.hovered && hr.contains(self.cursor_log[0], self.cursor_log[1]);
+            if active {
                 scene.quads.push(UiQuad::squircle(
-                    hit.x * s,
-                    hit.y * s,
-                    hit.w * s,
-                    hit.h * s,
+                    hr.x * s,
+                    hr.y * s,
+                    hr.w * s,
+                    hr.h * s,
                     6.0 * s,
-                    if active {
-                        srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], (card_a + 0.22).min(1.0))
-                    } else {
-                        srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a * 0.8)
-                    },
-                    if active {
-                        srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.55)
-                    } else {
-                        [0.0; 4]
-                    },
-                    if active { 1.0 * s } else { 0.0 },
+                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a),
+                    srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.55),
+                    1.0 * s,
+                    0.0,
+                ));
+            } else if hov {
+                scene.quads.push(UiQuad::squircle(
+                    hr.x * s,
+                    hr.y * s,
+                    hr.w * s,
+                    hr.h * s,
+                    6.0 * s,
+                    srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], 0.60),
+                    [0.0; 4],
+                    0.0,
                     0.0,
                 ));
             }
             scene.quads.push(UiQuad::glyph(
-                (hit.x + 10.0) * s,
-                (hit.y + 9.0) * s,
+                (hr.x + 11.0) * s,
+                (hr.y + 9.5) * s,
                 14.0 * s,
                 glyph,
                 if active {
-                    srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 1.0)
+                    srgb_rgba(0xF4, 0xF4, 0xF5, 1.0)
                 } else {
-                    srgb_rgba(0xA1, 0xA1, 0xAA, 0.90)
+                    srgb_rgba(0x84, 0x84, 0x8E, 0.92)
                 },
             ));
             scene.texts.push(UiTextRun::single_line(
                 label.to_owned(),
-                (hit.x + 31.0) * s,
-                (hit.y + 8.0) * s,
-                (hit.w - 38.0) * s,
-                12.0 * s,
-                16.0 * s,
-                if active || hov { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                (hr.x + 32.0) * s,
+                (hr.y + 8.5) * s,
+                (hr.w - 40.0) * s,
+                12.5 * s,
+                17.0 * s,
+                if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
             ));
-            self.hits.push(hit);
-            sy += 36.0;
+            self.hits.push(hr);
+            sy += 38.0;
         }
 
-        // Bottom Sidebar Native Windows Settings Button
+        // Bottom Windows Settings button in sidebar
         let ws_hit = SettingsHit {
             x: 10.0,
             y: SETTINGS_H_LOGICAL - 44.0,
             w: SIDEBAR_W - 20.0,
-            h: 30.0,
+            h: 32.0,
             action: SettingsWinAction::OpenWindowsSettings,
         };
         let ws_hov = self.hovered && ws_hit.contains(self.cursor_log[0], self.cursor_log[1]);
@@ -393,7 +606,7 @@ impl SettingsWindowState {
             ws_hit.h * s,
             6.0 * s,
             if ws_hov {
-                srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], (card_a + 0.16).min(1.0))
+                srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], 0.92)
             } else {
                 srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a)
             },
@@ -405,9 +618,9 @@ impl SettingsWindowState {
             UiTextRun::single_line(
                 "Windows Settings".to_owned(),
                 ws_hit.x * s,
-                (ws_hit.y + 7.0) * s,
+                (ws_hit.y + 8.0) * s,
                 ws_hit.w * s,
-                11.6 * s,
+                11.8 * s,
                 16.0 * s,
                 TEXT_PRIMARY,
             )
@@ -415,415 +628,1046 @@ impl SettingsWindowState {
         );
         self.hits.push(ws_hit);
 
-        // Right Content Area Header
+        // 3. Content Header with `<` Back, `>` Forward Navigation Buttons + Breadcrumb!
         let cx = SIDEBAR_W + 22.0;
         let cw = SETTINGS_W_LOGICAL - SIDEBAR_W - 44.0;
-        let sec_title = match self.section {
-            SettingsSection::Appearance => "Appearance & Global Theme",
-            SettingsSection::Dock => "Dock & Taskbar Layout",
-            SettingsSection::TopBar => "Independent Top Bar Modules",
-            SettingsSection::ModuleUi => "Modular Popover Sub-UI",
-            SettingsSection::Shortcuts => "Global Multi-Key Shortcuts",
-            SettingsSection::System => "System, Animations & Alerts",
-        };
+        scene.quads.push(UiQuad::squircle(
+            (SIDEBAR_W + 1.0) * s,
+            HEADER_H * s,
+            (SETTINGS_W_LOGICAL - SIDEBAR_W - 2.0) * s,
+            1.0 * s,
+            0.0,
+            bdr,
+            [0.0; 4],
+            0.0,
+            0.0,
+        ));
+
+        let can_back = !self.nav_back.is_empty();
+        let can_fwd = !self.nav_fwd.is_empty();
+        for (i, (label, enabled, action)) in [
+            ("<", can_back, SettingsWinAction::NavBack),
+            (">", can_fwd, SettingsWinAction::NavForward),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bx = cx + i as f32 * 30.0;
+            let nr = SettingsHit {
+                x: bx,
+                y: 10.0,
+                w: 26.0,
+                h: 26.0,
+                action,
+            };
+            let hov = enabled && self.hovered && nr.contains(self.cursor_log[0], self.cursor_log[1]);
+            scene.quads.push(UiQuad::squircle(
+                nr.x * s,
+                nr.y * s,
+                nr.w * s,
+                nr.h * s,
+                6.0 * s,
+                if hov {
+                    srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], 0.92)
+                } else {
+                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], if enabled { card_a } else { 0.32 })
+                },
+                bdr,
+                1.0 * s,
+                0.0,
+            ));
+            scene.texts.push(
+                UiTextRun::single_line(
+                    label.to_owned(),
+                    nr.x * s,
+                    (nr.y + 4.5) * s,
+                    nr.w * s,
+                    13.0 * s,
+                    17.0 * s,
+                    if enabled { TEXT_PRIMARY } else { [0x52, 0x52, 0x5B, 0xFF] },
+                )
+                .bold()
+                .centered(),
+            );
+            if enabled {
+                self.hits.push(nr);
+            }
+        }
+
         scene.texts.push(
             UiTextRun::single_line(
-                sec_title.to_owned(),
-                cx * s,
-                13.0 * s,
-                cw * s,
+                self.section.breadcrumb(),
+                (cx + 68.0) * s,
                 14.0 * s,
-                18.0 * s,
+                (cw - 76.0) * s,
+                14.8 * s,
+                20.0 * s,
                 TEXT_PRIMARY,
             )
             .bold(),
         );
 
-        let mut y = HEADER_H + 14.0;
-        let gap = 10.0f32;
-        let half_w = (cw - gap) * 0.5;
+        let y0 = HEADER_H + 16.0;
+        let col_gap = 12.0;
+        let half = (cw - col_gap) * 0.5;
 
         match self.section {
             SettingsSection::Appearance => {
-                let th_h = 74.0f32;
-                scene.quads.push(UiQuad::squircle(
-                    cx * s, y * s, cw * s, th_h * s, 8.0 * s,
-                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a), bdr, 1.0 * s, 0.0,
-                ));
-                scene.texts.push(
-                    UiTextRun::single_line(
-                        "Unified Global Theme Color".to_owned(),
-                        (cx + 12.0) * s, (y + 8.0) * s, 240.0 * s, 12.2 * s, 16.0 * s, TEXT_PRIMARY,
-                    )
-                    .bold(),
-                );
-                scene.texts.push(
-                    UiTextRun::single_line(
-                        format!("{} · Applies to ALL Zly UI & Windows", settings.surface_theme.label()),
-                        (cx + cw - 270.0) * s, (y + 8.5) * s, 258.0 * s, 11.0 * s, 15.0 * s, TEXT_SECONDARY,
-                    )
-                    .right(),
-                );
-                let sw_gap = 8.0f32;
-                let sw_w = (cw - 24.0 - sw_gap * 7.0) / 8.0;
-                let sw_y = y + 32.0;
-                for (i, theme) in SurfaceTheme::ALL.into_iter().enumerate() {
-                    let sx = cx + 12.0 + i as f32 * (sw_w + sw_gap);
-                    let active = settings.surface_theme == theme;
-                    let tpal = theme.palette();
-                    let hit = SettingsHit {
-                        x: sx, y: sw_y, w: sw_w, h: 30.0,
-                        action: SettingsWinAction::SetUnifiedTheme(theme),
-                    };
-                    let hov = self.hovered && hit.contains(self.cursor_log[0], self.cursor_log[1]);
-                    scene.quads.push(UiQuad::squircle(
-                        sx * s, sw_y * s, sw_w * s, 30.0 * s, 6.0 * s,
-                        srgb_rgba(tpal.elevated[0], tpal.elevated[1], tpal.elevated[2], 1.0),
-                        if active {
-                            srgb_rgba(tpal.accent[0], tpal.accent[1], tpal.accent[2], 1.0)
-                        } else if hov {
-                            srgb_rgba(0xFF, 0xFF, 0xFF, 0.45)
-                        } else {
-                            srgb_rgba(tpal.border[0], tpal.border[1], tpal.border[2], 1.0)
-                        },
-                        if active { 2.0 * s } else { 1.0 * s }, 0.0,
-                    ));
-                    scene.quads.push(UiQuad::squircle(
-                        (sx + sw_w * 0.5 - 6.0) * s, (sw_y + 21.0) * s, 12.0 * s, 3.5 * s, 1.75 * s,
-                        srgb_rgba(tpal.accent[0], tpal.accent[1], tpal.accent[2], 0.95), [0.0; 4], 0.0, 0.0,
-                    ));
-                    self.hits.push(hit);
-                }
-                y += th_h + 12.0;
-
-                self.draw_slider(
-                    scene, s, pal, card_a, bdr, cx, y, half_w,
-                    "Global Windows Glass",
-                    if settings.liquid_percent == 0 { "Matte".into() } else { format!("{}%", settings.liquid_percent) },
+                let mut y = y0;
+                self.draw_theme_swatches(scene, s, pal, card_a, bdr, settings, cx, y, cw);
+                y += 84.0;
+                self.draw_slider_card(
+                    scene, s, pal, card_a, bdr, cx, y, half,
+                    "Global Liquid Glass",
+                    &if settings.liquid_percent == 0 { "Matte".into() } else { format!("{}%", settings.liquid_percent) },
                     settings.liquid_percent as f32 / 100.0,
                     SettingsSliderKind::GlobalLiquid,
                 );
-                self.draw_slider(
-                    scene, s, pal, card_a, bdr, cx + half_w + gap, y, half_w,
-                    "Dock / Taskbar Glass",
-                    if settings.dock_liquid_percent == 0 { "Matte".into() } else { format!("{}%", settings.dock_liquid_percent) },
+                self.draw_slider_card(
+                    scene, s, pal, card_a, bdr, cx + half + col_gap, y, half,
+                    "Dock Liquid Glass",
+                    &if settings.dock_liquid_percent == 0 { "Matte".into() } else { format!("{}%", settings.dock_liquid_percent) },
                     settings.dock_liquid_percent as f32 / 100.0,
                     SettingsSliderKind::DockLiquid,
                 );
-                y += 64.0;
-
-                self.draw_slider(
-                    scene, s, pal, card_a, bdr, cx, y, half_w,
+                y += 66.0;
+                self.draw_slider_card(
+                    scene, s, pal, card_a, bdr, cx, y, half,
                     "Popovers & Menus Glass",
-                    if settings.popover_glass_percent == 0 { "Matte".into() } else { format!("{}%", settings.popover_glass_percent) },
+                    &if settings.popover_glass_percent == 0 { "Matte".into() } else { format!("{}%", settings.popover_glass_percent) },
                     settings.popover_glass_percent as f32 / 100.0,
                     SettingsSliderKind::PopoverGlass,
                 );
-                self.draw_slider(
-                    scene, s, pal, card_a, bdr, cx + half_w + gap, y, half_w,
-                    "Top Menu Bar Glass",
-                    if settings.topbar_glass_percent == 0 { "Solid".into() } else { format!("{}%", settings.topbar_glass_percent) },
+                self.draw_slider_card(
+                    scene, s, pal, card_a, bdr, cx + half + col_gap, y, half,
+                    "Top Bar Glass",
+                    &if settings.topbar_glass_percent == 0 { "Matte".into() } else { format!("{}%", settings.topbar_glass_percent) },
                     settings.topbar_glass_percent as f32 / 100.0,
                     SettingsSliderKind::TopBarGlass,
                 );
-                y += 66.0;
-
-                self.draw_toggle_grid(
-                    scene, s, pal, card_a, bdr, cx, y, half_w, gap,
-                    &[
-                        ("Theme External App Windows", "Apply unified color to captioned app frames", settings.style_external_windows, SettingsWinAction::ToggleExternalWindowBorders),
-                        ("Squircle Icon Frames", "Wrap Dock & Spotlight icons in tiles", settings.squircle_icons, SettingsWinAction::ToggleSquircleIcons),
-                    ],
+                y += 72.0;
+                self.draw_toggle_card(
+                    scene, s, pal, card_a, bdr, cx, y, half,
+                    "Theme External App Frames",
+                    "Applies unified Zly theme to app borders",
+                    settings.style_external_windows,
+                    SettingsWinAction::ToggleExternalWindowBorders,
+                );
+                self.draw_toggle_card(
+                    scene, s, pal, card_a, bdr, cx + half + col_gap, y, half,
+                    "macOS Squircle Icon Plates",
+                    "Soft rounded tiles behind app icons",
+                    settings.squircle_icons,
+                    SettingsWinAction::ToggleSquircleIcons,
                 );
             }
             SettingsSection::Dock => {
-                let seg_h = 44.0f32;
-                let third_w = (cw - gap * 2.0) / 3.0;
-                for (i, (label, sub, style)) in [
-                    ("Floating Pill", "Compact centered glass", DockStyle::FloatingPill),
-                    ("Full-Width Glass", "Edge-to-edge 3D glass", DockStyle::FullWidthGlass),
-                    ("Full-Width Flat", "Flush edge-to-edge bar", DockStyle::FullWidthFlat),
+                let mut y = y0;
+                // 3-Mode Dock Style Segmented Picker
+                let seg_h = 56.0;
+                scene.quads.push(UiQuad::squircle(
+                    cx * s, y * s, cw * s, seg_h * s, 9.0 * s,
+                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a), bdr, 1.0 * s, 0.0,
+                ));
+                scene.texts.push(UiTextRun::single_line(
+                    "Dock Bar Style".to_owned(), (cx + 12.0) * s, (y + 7.0) * s, 200.0 * s,
+                    11.5 * s, 15.0 * s, TEXT_SECONDARY,
+                ));
+                let opt_w = (cw - 24.0 - 16.0) / 3.0;
+                for (i, st) in [
+                    DockStyle::FloatingPill,
+                    DockStyle::FullWidthGlass,
+                    DockStyle::FullWidthFlat,
                 ]
                 .into_iter()
                 .enumerate()
                 {
-                    let bx = cx + i as f32 * (third_w + gap);
-                    let active = settings.dock_style == style;
-                    let hit = SettingsHit {
-                        x: bx, y, w: third_w, h: seg_h,
-                        action: SettingsWinAction::SetDockStyle(style),
+                    let ox = cx + 12.0 + i as f32 * (opt_w + 8.0);
+                    let oy = y + 25.0;
+                    let active = settings.dock_style == st;
+                    let hr = SettingsHit {
+                        x: ox, y: oy, w: opt_w, h: 24.0,
+                        action: SettingsWinAction::SetDockStyle(st),
                     };
-                    let hov = self.hovered && hit.contains(self.cursor_log[0], self.cursor_log[1]);
+                    let hov = self.hovered && hr.contains(self.cursor_log[0], self.cursor_log[1]);
                     scene.quads.push(UiQuad::squircle(
-                        bx * s, y * s, third_w * s, seg_h * s, 8.0 * s,
+                        ox * s, oy * s, opt_w * s, 24.0 * s, 6.0 * s,
                         if active {
-                            srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], (card_a + 0.22).min(1.0))
+                            srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], 0.96)
                         } else if hov {
-                            srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], card_a)
+                            srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], 0.85)
                         } else {
-                            srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a)
+                            srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 0.72)
                         },
-                        if active { srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.85) } else { bdr },
-                        if active { 1.3 * s } else { 1.0 * s }, 0.0,
+                        if active {
+                            srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.85)
+                        } else {
+                            bdr
+                        },
+                        1.0 * s, 0.0,
                     ));
                     scene.texts.push(
-                        UiTextRun::single_line(label.to_owned(), (bx + 10.0) * s, (y + 6.5) * s, (third_w - 20.0) * s, 11.8 * s, 15.0 * s, TEXT_PRIMARY).bold(),
+                        UiTextRun::single_line(
+                            st.label().to_owned(), ox * s, (oy + 4.5) * s, opt_w * s,
+                            11.5 * s, 15.0 * s, if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                        )
+                        .centered(),
                     );
-                    scene.texts.push(UiTextRun::single_line(sub.to_owned(), (bx + 10.0) * s, (y + 23.0) * s, (third_w - 20.0) * s, 10.0 * s, 14.0 * s, TEXT_SECONDARY));
-                    self.hits.push(hit);
+                    self.hits.push(hr);
                 }
-                y += seg_h + 12.0;
+                y += seg_h + 10.0;
 
-                self.draw_slider(
-                    scene, s, pal, card_a, bdr, cx, y, half_w,
-                    "Dock Bar Height", format!("{} px", settings.dock_capsule_height),
-                    ((settings.dock_capsule_height as f32 - 42.0) / 42.0).clamp(0.0, 1.0),
+                self.draw_toggle_card(
+                    scene, s, pal, card_a, bdr, cx, y, half,
+                    "Adaptive App Harmony",
+                    "Matches maximized app tone (transparent on desktop!)",
+                    settings.dock_app_harmony,
+                    SettingsWinAction::ToggleDockAppHarmony,
+                );
+                self.draw_slider_card(
+                    scene, s, pal, card_a, bdr, cx + half + col_gap, y, half,
+                    "Bottom Screen Gap",
+                    &format!("{} px", settings.dock_bottom_gap),
+                    settings.dock_bottom_gap as f32 / 16.0,
+                    SettingsSliderKind::DockBottomGap,
+                );
+                y += 62.0;
+
+                self.draw_slider_card(
+                    scene, s, pal, card_a, bdr, cx, y, half,
+                    "Dock Bar Height",
+                    &format!("{} px", settings.dock_capsule_height),
+                    (settings.dock_capsule_height as f32 - 42.0) / 42.0,
                     SettingsSliderKind::DockCapsuleHeight,
                 );
-                self.draw_slider(
-                    scene, s, pal, card_a, bdr, cx + half_w + gap, y, half_w,
-                    "Dock Icon Size", format!("{} px", settings.dock_icon_size),
-                    ((settings.dock_icon_size as f32 - 28.0) / 36.0).clamp(0.0, 1.0),
+                self.draw_slider_card(
+                    scene, s, pal, card_a, bdr, cx + half + col_gap, y, half,
+                    "Dock Icon Size",
+                    &format!("{} px", settings.dock_icon_size),
+                    (settings.dock_icon_size as f32 - 28.0) / 36.0,
                     SettingsSliderKind::DockIconSize,
                 );
                 y += 62.0;
 
-                self.draw_slider(
-                    scene, s, pal, card_a, bdr, cx, y, half_w,
-                    "Magnification Strength",
-                    if !settings.dock_mag_enabled || settings.dock_magnification == 0 { "Off".into() } else { format!("{}%", settings.dock_magnification) },
+                self.draw_slider_card(
+                    scene, s, pal, card_a, bdr, cx, y, half,
+                    "Hover Magnification",
+                    &format!("{}%", settings.dock_magnification),
                     settings.dock_magnification as f32 / 100.0,
                     SettingsSliderKind::DockMagStrength,
                 );
-                self.draw_slider(
-                    scene, s, pal, card_a, bdr, cx + half_w + gap, y, half_w,
-                    "Hover Wave Spread", format!("{}%", settings.dock_mag_spread),
-                    ((settings.dock_mag_spread as f32 - 10.0) / 90.0).clamp(0.0, 1.0),
+                self.draw_slider_card(
+                    scene, s, pal, card_a, bdr, cx + half + col_gap, y, half,
+                    "Wave Spread & Lift",
+                    &format!("{}% · {}px", settings.dock_mag_spread, settings.dock_mag_lift),
+                    (settings.dock_mag_spread as f32 - 10.0) / 90.0,
                     SettingsSliderKind::DockMagSpread,
-                );
-                y += 62.0;
-
-                self.draw_slider(
-                    scene, s, pal, card_a, bdr, cx, y, half_w,
-                    "Bottom Screen Gap", format!("{} px", settings.dock_bottom_gap),
-                    (settings.dock_bottom_gap as f32 / 16.0).clamp(0.0, 1.0),
-                    SettingsSliderKind::DockBottomGap,
-                );
-                self.draw_slider(
-                    scene, s, pal, card_a, bdr, cx + half_w + gap, y, half_w,
-                    "Hover Icon Lift", format!("{} px", settings.dock_mag_lift),
-                    (settings.dock_mag_lift as f32 / 20.0).clamp(0.0, 1.0),
-                    SettingsSliderKind::DockMagLift,
                 );
                 y += 64.0;
 
-                self.draw_toggle_grid(
-                    scene, s, pal, card_a, bdr, cx, y, half_w, gap,
-                    &[
-                        ("Adaptive App Harmony", "Match active maximized app color seamlessly", settings.dock_app_harmony, SettingsWinAction::ToggleDockAppHarmony),
-                        ("Hover Icon Magnification", "Smooth raised-cosine icon zoom", settings.dock_mag_enabled, SettingsWinAction::ToggleDockMagEnabled),
-                        ("Show Icon Labels", "Floating app name pill on hover", settings.show_dock_tooltips, SettingsWinAction::ToggleDockTooltips),
-                        ("Reserve Space in Floating", "Off lets Desktop lasso reach screen bottom", settings.reserve_dock_work_area, SettingsWinAction::ToggleReserveDockWorkArea),
-                        ("Hide Windows Taskbar", "Replace native taskbar (safe restore)", settings.hide_native_taskbar, SettingsWinAction::ToggleHideNativeTaskbar),
-                        ("Spotlight Search in Dock", "Default search launcher on taskbar", settings.show_dock_spotlight, SettingsWinAction::ToggleDockSpotlight),
-                    ],
-                );
+                let dock_toggles = [
+                    ("Enable Hover Magnification", "Smooth macOS parabolic icon wave", settings.dock_mag_enabled, SettingsWinAction::ToggleDockMagEnabled),
+                    ("Dock Hover Tooltips", "Floating app title pill above icons", settings.show_dock_tooltips, SettingsWinAction::ToggleDockTooltips),
+                    ("Hide Native Windows Taskbar", "Safe auto-restored Zly replacement", settings.hide_native_taskbar, SettingsWinAction::ToggleHideNativeTaskbar),
+                    ("Reserve Floating Pill Space", "Stops apps above pill (off = full lasso)", settings.reserve_dock_work_area, SettingsWinAction::ToggleReserveDockWorkArea),
+                    ("Spotlight Icon on Dock", "Quick search button in Dock", settings.show_dock_spotlight, SettingsWinAction::ToggleDockSpotlight),
+                ];
+                for (i, (t, sub, on, act)) in dock_toggles.into_iter().enumerate() {
+                    let col = i % 2;
+                    let row = i / 2;
+                    let tx = cx + col as f32 * (half + col_gap);
+                    let ty = y + row as f32 * 56.0;
+                    self.draw_toggle_card(scene, s, pal, card_a, bdr, tx, ty, half, t, sub, on, act);
+                }
             }
-            SettingsSection::TopBar => {
-                self.draw_toggle_grid(
-                    scene, s, pal, card_a, bdr, cx, y, half_w, gap,
-                    &[
-                        ("Enable Top Menu Bar", "32px Retina full-width top bar", settings.show_topbar, SettingsWinAction::ToggleShowTopBar),
-                        ("Hardware Monitor Pill", "Live CPU / GPU / RAM hardware telemetry", settings.show_topbar_health, SettingsWinAction::ToggleTopBarHealth),
-                        ("Show GPU % in Top Bar", "Display live NVIDIA GPU usage in pill", settings.show_topbar_gpu, SettingsWinAction::ToggleTopBarGpu),
-                        ("Show Ping ms Beside Wi-Fi", "Display live network latency in Top Bar", settings.show_topbar_net, SettingsWinAction::ToggleTopBarNet),
-                        ("Screenshot Module", "Dedicated 1-click capture icon in Top Bar", settings.show_topbar_screenshot, SettingsWinAction::ToggleTopBarScreenshot),
-                        ("Screen Recorder Module", "1st click records MP4, 2nd click saves", settings.show_topbar_recorder, SettingsWinAction::ToggleTopBarRecorder),
-                        ("Keep Screen Awake Module", "Dedicated stay-awake toggle in Top Bar", settings.show_topbar_keep_awake, SettingsWinAction::ToggleTopBarKeepAwake),
-                        ("Terminal Module", "Dedicated 1-click Terminal icon in Top Bar", settings.show_topbar_terminal, SettingsWinAction::ToggleTopBarTerminal),
-                        ("Media Transport Controls", "Compact Prev / Play / Next buttons", settings.show_topbar_media, SettingsWinAction::ToggleTopBarMedia),
-                        ("Standalone Volume Mixer", "Dedicated per-app audio mixer icon", settings.show_topbar_mixer_icon, SettingsWinAction::ToggleTopBarMixerIcon),
-                        ("Wi-Fi & Bluetooth Module", "Dedicated network & ping popover", settings.show_topbar_wifi, SettingsWinAction::ToggleTopBarWifi),
-                        ("Audio Volume Module", "Sound & mixer (Right-click mutes)", settings.show_topbar_volume, SettingsWinAction::ToggleTopBarVolume),
-                        ("Window Switcher Module", "Mission Control & BSP tiling hub", settings.show_topbar_switcher, SettingsWinAction::ToggleTopBarSwitcher),
-                        ("Battery Percentage", "Numeric % beside live battery gauge", settings.show_topbar_battery, SettingsWinAction::ToggleTopBarBattery),
-                        ("Day & Date Readout", "Display date next to Top Bar clock", settings.show_topbar_date, SettingsWinAction::ToggleTopBarDate),
-                        ("Spotlight Icon in Top Bar", "Optional (Dock already has Search)", settings.show_topbar_search, SettingsWinAction::ToggleTopBarSearch),
-                    ],
+            SettingsSection::ModulesHub => {
+                let mut y = y0;
+                self.draw_toggle_card(
+                    scene, s, pal, card_a, bdr, cx, y, cw,
+                    "Enable Top Menu Bar",
+                    "Click any module category below to configure granular Top Bar readouts, Popover UI & Shortcuts",
+                    settings.show_topbar,
+                    SettingsWinAction::ToggleShowTopBar,
                 );
-            }
-            SettingsSection::ModuleUi => {
-                scene.texts.push(UiTextRun::single_line(
-                    "HARDWARE MONITOR POPOVER UI".to_owned(),
-                    (cx + 2.0) * s, y * s, 260.0 * s, 10.4 * s, 14.0 * s, TEXT_SECONDARY,
-                ));
-                y += 18.0;
-                y = self.draw_toggle_grid(
-                    scene, s, pal, card_a, bdr, cx, y, half_w, gap,
-                    &[
-                        ("CPU Utilization & Threads", "Show live processor load bar", settings.show_mon_cpu, SettingsWinAction::ToggleMonCpu),
-                        ("GPU Utilization (NVML)", "Show live GPU load (zero process spawn)", settings.show_mon_gpu, SettingsWinAction::ToggleMonGpu),
-                        ("GPU VRAM Allocation", "Show used / total video memory bar", settings.show_mon_vram, SettingsWinAction::ToggleMonVram),
-                        ("System Memory (RAM)", "Show used / total RAM bar", settings.show_mon_ram, SettingsWinAction::ToggleMonRam),
-                        ("GPU Temp, Fan & Power", "Show live °C, Fan RPM/Auto & Wattage", settings.show_mon_temps_fan, SettingsWinAction::ToggleMonTempsFan),
-                    ],
-                ) + 14.0;
+                y += 60.0;
 
-                scene.texts.push(UiTextRun::single_line(
-                    "NETWORK & PING POPOVER UI".to_owned(),
-                    (cx + 2.0) * s, y * s, 260.0 * s, 10.4 * s, 14.0 * s, TEXT_SECONDARY,
-                ));
-                y += 18.0;
-                self.draw_toggle_grid(
-                    scene, s, pal, card_a, bdr, cx, y, half_w, gap,
-                    &[
-                        ("Live Throughput (↓ / ↑)", "Show real-time download & upload rates", settings.show_net_speed, SettingsWinAction::ToggleNetSpeed),
-                        ("Live Latency Ping & Jitter", "Show live ping ms & stability jitter", settings.show_net_ping, SettingsWinAction::ToggleNetPing),
-                        ("Nearby Wi-Fi Networks", "Show scannable available Wi-Fi list", settings.show_net_wifi_list, SettingsWinAction::ToggleNetWifiList),
-                        ("Bluetooth Devices Section", "Show paired & connected Bluetooth gear", settings.show_net_bluetooth, SettingsWinAction::ToggleNetBluetooth),
-                    ],
+                let hw_status = if settings.show_topbar_health { "Active · CPU/GPU/RAM/VRAM/Disk" } else { "Hidden in Top Bar" };
+                let fps_status = if settings.show_topbar_fps { "Active · FPS · 1% · 0.1% · Graph" } else { "Hidden in Top Bar" };
+                let net_status = if settings.show_topbar_wifi { "Active · Ping · Jitter · ↑/↓ · IP" } else { "Hidden in Top Bar" };
+                let med_status = if settings.show_topbar_media {
+                    "Active · Transport · Seek · Mixer"
+                } else {
+                    "Media hidden · Audio active"
+                };
+                let cap_status = format!(
+                    "Screenshot · {}fps MP4 Recorder",
+                    settings.recorder_fps
                 );
+                let dev_status = "Clipboard · Color Picker · Focus Timer";
+                let app_cnt = app_slots.iter().filter(|a| a.show_in_topbar).count();
+                let app_status = format!("{app_cnt}/6 custom quick-launch slots on bar");
+                let clk_status = if settings.clock_24h { "24h Clock · Date · Battery · Switcher" } else { "12h Clock · Date · Battery · Switcher" };
+
+                let cards: [(ModuleSubPage, u32, &str, &str); 8] = [
+                    (ModuleSubPage::Hardware, 25, "Hardware Monitor", hw_status),
+                    (ModuleSubPage::FpsTelemetry, 36, "FPS & Frame Telemetry", fps_status),
+                    (ModuleSubPage::NetworkPing, 16, "Network & Ping", net_status),
+                    (ModuleSubPage::MediaAudio, 28, "Media & Audio", med_status),
+                    (ModuleSubPage::CaptureStudio, 34, "Capture Studio", &cap_status),
+                    (ModuleSubPage::DevAnalyst, 38, "Dev & Analyst Tools", dev_status),
+                    (ModuleSubPage::AppShortcuts, 42, "App Shortcut Modules", &app_status),
+                    (ModuleSubPage::ClockBar, 20, "Clock, Bar & Power", clk_status),
+                ];
+
+                for (i, (sub, glyph, title, desc)) in cards.into_iter().enumerate() {
+                    let col = i % 2;
+                    let row = i / 2;
+                    let bx = cx + col as f32 * (half + col_gap);
+                    let by = y + row as f32 * 82.0;
+                    self.draw_module_hub_card(scene, s, pal, card_a, bdr, bx, by, half, 72.0, glyph, title, desc, sub);
+                }
+            }
+            SettingsSection::ModuleDetail(sub) => {
+                self.build_module_detail(scene, s, pal, card_a, bdr, settings, hotkeys, app_slots, sub, cx, y0, cw, half, col_gap);
             }
             SettingsSection::Shortcuts => {
-                // Header instruction / Live Conflict Warning banner
-                let banner_h = 34.0f32;
-                let (b_text, b_col, b_bdr) = if let Some(ref warn) = self.hotkey_warning {
-                    (warn.clone(), TEXT_WARN, srgb_rgba(0xF8, 0x71, 0x71, 0.75))
-                } else if let Some(rec) = self.recording_hotkey {
-                    (
-                        format!(
-                            "Recording '{}': Hold ANY keys (e.g. Alt+LShift+RShift+Enter), release to save · Esc cancels",
-                            rec.label()
-                        ),
-                        TEXT_PRIMARY,
-                        srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.85),
-                    )
-                } else {
-                    (
-                        "Click any shortcut badge to record ANY arbitrary multi-key combo (1–8 keys, L/R modifiers supported)".to_owned(),
-                        TEXT_SECONDARY,
-                        bdr,
-                    )
-                };
-                scene.quads.push(UiQuad::squircle(
-                    cx * s, y * s, cw * s, banner_h * s, 7.0 * s,
-                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a),
-                    b_bdr, 1.0 * s, 0.0,
-                ));
-                scene.texts.push(UiTextRun::single_line(
-                    b_text, (cx + 10.0) * s, (y + 9.0) * s, (cw - 20.0) * s, 10.8 * s, 15.0 * s, b_col,
-                ));
-                y += banner_h + 10.0;
-
-                // 2-column compact grid of all 15 global bindable module/window actions
-                let row_h = 34.0f32;
-                let row_step = 39.0f32;
-                for (idx, binding) in hotkeys.iter().enumerate() {
-                    let col = (idx % 2) as f32;
-                    let row = (idx / 2) as f32;
-                    let rx = cx + col * (half_w + gap);
-                    let ry = y + row * row_step;
-                    let is_rec = self.recording_hotkey == Some(binding.action);
-
-                    scene.quads.push(UiQuad::squircle(
-                        rx * s, ry * s, half_w * s, row_h * s, 7.0 * s,
-                        srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a),
-                        if is_rec { srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.90) } else { bdr },
-                        1.0 * s, 0.0,
-                    ));
-                    scene.texts.push(UiTextRun::single_line(
-                        binding.action.label().to_owned(),
-                        (rx + 10.0) * s, (ry + 9.0) * s, (half_w - 134.0) * s, 11.2 * s, 15.0 * s, TEXT_PRIMARY,
-                    ));
-
-                    // Clear button (`×`) when assigned
-                    let has_chord = !binding.chord.is_empty();
-                    let badge_w = if has_chord { 96.0 } else { 114.0 };
-                    let badge_x = rx + half_w - (if has_chord { 120.0 } else { 120.0 });
-                    let rec_hit = SettingsHit {
-                        x: badge_x, y: ry + 5.0, w: badge_w, h: 24.0,
-                        action: SettingsWinAction::StartRecordHotkey(binding.action),
-                    };
-                    let rhov = self.hovered && rec_hit.contains(self.cursor_log[0], self.cursor_log[1]);
-                    scene.quads.push(UiQuad::squircle(
-                        rec_hit.x * s, rec_hit.y * s, rec_hit.w * s, rec_hit.h * s, 5.0 * s,
-                        if is_rec {
-                            srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.35)
-                        } else if rhov {
-                            srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], 0.95)
-                        } else {
-                            srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 0.92)
-                        },
-                        if is_rec { srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.90) } else { bdr },
-                        1.0 * s, 0.0,
-                    ));
-                    let badge_lbl = if is_rec {
-                        "Press keys...".to_owned()
-                    } else {
-                        binding.chord.format_human()
-                    };
-                    scene.texts.push(
-                        UiTextRun::single_line(
-                            badge_lbl, rec_hit.x * s, (rec_hit.y + 5.0) * s, rec_hit.w * s, 10.2 * s, 14.0 * s,
-                            if is_rec || has_chord { TEXT_PRIMARY } else { TEXT_SECONDARY },
-                        )
-                        .centered(),
-                    );
-                    self.hits.push(rec_hit);
-
-                    if has_chord {
-                        let clr_hit = SettingsHit {
-                            x: badge_x + badge_w + 4.0, y: ry + 5.0, w: 18.0, h: 24.0,
-                            action: SettingsWinAction::ClearHotkey(binding.action),
-                        };
-                        scene.quads.push(UiQuad::glyph(
-                            (clr_hit.x + 4.0) * s, (clr_hit.y + 7.0) * s, 10.0 * s, 8,
-                            srgb_rgba(0xA1, 0xA1, 0xAA, 0.85),
-                        ));
-                        self.hits.push(clr_hit);
-                    }
-                }
-
-                // Bottom Reset Defaults button
-                self.draw_action_btn(
-                    scene, s, pal, card_a, bdr, cx, SETTINGS_H_LOGICAL - 44.0, 176.0, 30.0,
-                    "Reset Default Shortcuts", SettingsWinAction::ResetDefaultHotkeys,
-                );
+                self.build_shortcuts_page(scene, s, pal, card_a, bdr, hotkeys, cx, y0, cw, half, col_gap);
             }
             SettingsSection::System => {
-                y = self.draw_toggle_grid(
-                    scene, s, pal, card_a, bdr, cx, y, half_w, gap,
-                    &[
-                        ("Global macOS Genie Minimize", "20x40 Quartz funnel on EVERY app", settings.enable_genie_animation, SettingsWinAction::ToggleGenieAnim),
-                        ("Liquid Glass Desktop Menu", "Creates folders/files right at cursor", settings.enable_desktop_context_menu, SettingsWinAction::ToggleDesktopMenu),
-                        ("Zly Liquid Glass Notifications", "Deduplicated live WAL toast banners", settings.enable_zly_notifications, SettingsWinAction::ToggleZlyNotifications),
-                        ("Do Not Disturb", "Silence popups (still logs to drawer)", dnd_active, SettingsWinAction::ToggleDoNotDisturb),
-                        ("Keep Screen Awake", "Prevent display and system sleep", settings.keep_awake_enabled, SettingsWinAction::ToggleKeepAwakeState),
-                        ("Block Windows Top Snap Bar", "Prevents snap bar hitting Top Bar", settings.block_windows_snap_bar, SettingsWinAction::ToggleBlockSnapBar),
-                        ("Hide Desktop Recycle Bin", "Instant HKCU override (reversible)", Win32Shell::is_recycle_bin_hidden(), SettingsWinAction::ToggleHideRecycleBin),
-                        ("Launch at Windows Startup", "Zero-Admin automatic logon start", Win32Shell::is_launch_at_startup_enabled(), SettingsWinAction::ToggleStartup),
-                    ],
-                ) + 12.0;
-
-                self.draw_action_btn(
-                    scene, s, pal, card_a, bdr, cx, y, half_w, 34.0,
-                    "Preview Liquid Glass Notification", SettingsWinAction::PreviewNotification,
-                );
-                self.draw_action_btn(
-                    scene, s, pal, card_a, bdr, cx + half_w + gap, y, half_w, 34.0,
-                    "Restore Removed Dock Apps", SettingsWinAction::RestoreDockItems,
-                );
+                let mut y = y0;
+                let items = [
+                    ("Global macOS Genie Minimize", "20x40 Quartz funnel on EVERY app", settings.enable_genie_animation, SettingsWinAction::ToggleGenieAnim),
+                    ("Liquid Glass Desktop Menu", "Creates folders/files right at cursor", settings.enable_desktop_context_menu, SettingsWinAction::ToggleDesktopMenu),
+                    ("Zly Liquid Glass Notifications", "Deduplicated live WAL toast banners", settings.enable_zly_notifications, SettingsWinAction::ToggleZlyNotifications),
+                    ("Do Not Disturb", "Silence popups (still logs to drawer)", dnd_active, SettingsWinAction::ToggleDoNotDisturb),
+                    ("Keep Screen Awake", "Prevent display and system sleep", settings.keep_awake_enabled, SettingsWinAction::ToggleKeepAwakeState),
+                    ("Block Windows Top Snap Bar", "Prevents snap bar hitting Top Bar", settings.block_windows_snap_bar, SettingsWinAction::ToggleBlockSnapBar),
+                    ("Hide Desktop Recycle Bin", "Instant HKCU override (reversible)", Win32Shell::is_recycle_bin_hidden(), SettingsWinAction::ToggleHideRecycleBin),
+                    ("Launch at Windows Startup", "Zero-Admin automatic logon start", Win32Shell::is_launch_at_startup_enabled(), SettingsWinAction::ToggleStartup),
+                ];
+                for (i, (t, sub, on, act)) in items.into_iter().enumerate() {
+                    let col = i % 2;
+                    let row = i / 2;
+                    let tx = cx + col as f32 * (half + col_gap);
+                    let ty = y + row as f32 * 56.0;
+                    self.draw_toggle_card(scene, s, pal, card_a, bdr, tx, ty, half, t, sub, on, act);
+                }
+                y += 4.0 * 56.0 + 16.0;
+                self.draw_action_btn(scene, s, pal, card_a, bdr, cx, y, half, 34.0, "Preview Liquid Glass Notification", SettingsWinAction::PreviewNotification);
+                self.draw_action_btn(scene, s, pal, card_a, bdr, cx + half + col_gap, y, half, 34.0, "Restore Removed Dock Apps", SettingsWinAction::RestoreDockItems);
                 y += 44.0;
-                self.draw_action_btn(
-                    scene, s, pal, card_a, bdr, cx, y, cw, 34.0,
-                    "Quit Zly & Restore Windows Taskbar", SettingsWinAction::QuitShell,
-                );
+                self.draw_action_btn(scene, s, pal, card_a, bdr, cx, y, cw, 34.0, "Quit Zly & Restore Windows Taskbar", SettingsWinAction::QuitShell);
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_slider(
+    fn build_module_detail(
+        &mut self,
+        scene: &mut UiScene,
+        s: f32,
+        pal: ThemePalette,
+        card_a: f32,
+        bdr: [f32; 4],
+        settings: &UserSettings,
+        hotkeys: &[HotkeyBinding],
+        app_slots: &[CustomAppSlot],
+        sub: ModuleSubPage,
+        cx: f32,
+        y0: f32,
+        cw: f32,
+        half: f32,
+        col_gap: f32,
+    ) {
+        let mut y = y0;
+        match sub {
+            ModuleSubPage::Hardware => {
+                self.draw_section_lbl(scene, s, cx, y, "TOP BAR READOUTS (ALL OFF = COMPACT ICON ONLY)");
+                y += 18.0;
+                let tb_items = [
+                    ("Show Hardware Module", "Master pill / icon in Top Bar", settings.show_topbar_health, SettingsWinAction::ToggleTopBarHealth),
+                    ("Show CPU %", "Display live processor load %", settings.show_topbar_cpu, SettingsWinAction::ToggleTopBarCpu),
+                    ("Show GPU % (NVML)", "Display live NVIDIA GPU usage", settings.show_topbar_gpu, SettingsWinAction::ToggleTopBarGpu),
+                    ("Show RAM %", "Display system memory load %", settings.show_topbar_ram, SettingsWinAction::ToggleTopBarRam),
+                    ("Show VRAM %", "Display GPU video memory %", settings.show_topbar_vram, SettingsWinAction::ToggleTopBarVram),
+                    ("Show GPU Temp (°C)", "Display live GPU temperature", settings.show_topbar_gpu_temp, SettingsWinAction::ToggleTopBarGpuTemp),
+                    ("Show GPU Power (W)", "Display live board power draw", settings.show_topbar_gpu_power, SettingsWinAction::ToggleTopBarGpuPower),
+                ];
+                for (i, (t, sub, on, act)) in tb_items.into_iter().enumerate() {
+                    let tx = cx + (i % 2) as f32 * (half + col_gap);
+                    let ty = y + (i / 2) as f32 * 52.0;
+                    self.draw_toggle_card(scene, s, pal, card_a, bdr, tx, ty, half, t, sub, on, act);
+                }
+                // Put Polling Rate selector in the 8th slot
+                let poll_lbl = format!("Poll Rate: {:.1}s (Click)", settings.telemetry_poll_ms as f32 / 1000.0);
+                self.draw_action_btn(scene, s, pal, card_a, bdr, cx + half + col_gap, y + 3.0 * 52.0 + 7.0, half, 36.0, &poll_lbl, SettingsWinAction::CycleTelemetryPollRate);
+                y += 4.0 * 52.0 + 12.0;
+
+                self.draw_section_lbl(scene, s, cx, y, "POPOVER UI CARDS");
+                y += 18.0;
+                let pop_items = [
+                    ("CPU & Threads Card", "Live core/thread usage bar", settings.show_mon_cpu, SettingsWinAction::ToggleMonCpu),
+                    ("GPU Load Card", "Live NVIDIA NVML utilization", settings.show_mon_gpu, SettingsWinAction::ToggleMonGpu),
+                    ("GPU VRAM Card", "Used / Total GB video memory", settings.show_mon_vram, SettingsWinAction::ToggleMonVram),
+                    ("System RAM Card", "Used / Total GB memory bar", settings.show_mon_ram, SettingsWinAction::ToggleMonRam),
+                    ("Temp, Fan & Power Trio", "°C · Fan RPM/Auto · Wattage", settings.show_mon_temps_fan, SettingsWinAction::ToggleMonTempsFan),
+                    ("Disk Storage Card (C:)", "Used / Total & Free GB", settings.show_mon_disk, SettingsWinAction::ToggleMonDisk),
+                ];
+                for (i, (t, sub, on, act)) in pop_items.into_iter().enumerate() {
+                    let tx = cx + (i % 2) as f32 * (half + col_gap);
+                    let ty = y + (i / 2) as f32 * 52.0;
+                    self.draw_toggle_card(scene, s, pal, card_a, bdr, tx, ty, half, t, sub, on, act);
+                }
+                y += 3.0 * 52.0 + 10.0;
+                self.draw_inline_shortcuts(scene, s, pal, card_a, bdr, hotkeys, &[HotkeyActionId::ToggleSystemMonitor, HotkeyActionId::OpenTaskManager], cx, y, half, col_gap);
+            }
+            ModuleSubPage::FpsTelemetry => {
+                self.draw_section_lbl(scene, s, cx, y, "TOP BAR READOUTS (ALL OFF = SPEEDOMETER ICON ONLY)");
+                y += 18.0;
+                let tb_items = [
+                    ("Enable FPS Telemetry Module", "Real Ring-3 DWM compositor FPS", settings.show_topbar_fps, SettingsWinAction::ToggleTopBarFps),
+                    ("Show AVG FPS in Top Bar", "Live smoothed FPS numeral", settings.show_topbar_fps_value, SettingsWinAction::ToggleTopBarFpsValue),
+                    ("Show 1% Low in Top Bar", "99th percentile low FPS readout", settings.show_topbar_fps_1low, SettingsWinAction::ToggleTopBarFps1Low),
+                    ("Show Frame Time (ms)", "Sub-millisecond pacing readout", settings.show_topbar_fps_frametime, SettingsWinAction::ToggleTopBarFpsFrameTime),
+                ];
+                for (i, (t, sub, on, act)) in tb_items.into_iter().enumerate() {
+                    let tx = cx + (i % 2) as f32 * (half + col_gap);
+                    let ty = y + (i / 2) as f32 * 54.0;
+                    self.draw_toggle_card(scene, s, pal, card_a, bdr, tx, ty, half, t, sub, on, act);
+                }
+                y += 2.0 * 54.0 + 14.0;
+
+                self.draw_section_lbl(scene, s, cx, y, "FPS POPOVER TELEMETRY SECTIONS");
+                y += 18.0;
+                let pop_items = [
+                    ("1% Low & 0.1% Low Cards", "Highlight frame-time drops clearly", settings.show_fps_lows, SettingsWinAction::ToggleFpsLows),
+                    ("Live Frame-Time Sparkline", "48-sample real-time pacing graph", settings.show_fps_graph, SettingsWinAction::ToggleFpsGraph),
+                    ("Stutters & Ping Spikes Card", "Frame hitches + network stutters", settings.show_fps_stutters, SettingsWinAction::ToggleFpsStutters),
+                    ("Hardware & Net Strip", "CPU · GPU · RAM · Ping · ↑/↓ speed", settings.show_fps_usage_strip, SettingsWinAction::ToggleFpsUsageStrip),
+                ];
+                for (i, (t, sub, on, act)) in pop_items.into_iter().enumerate() {
+                    let tx = cx + (i % 2) as f32 * (half + col_gap);
+                    let ty = y + (i / 2) as f32 * 54.0;
+                    self.draw_toggle_card(scene, s, pal, card_a, bdr, tx, ty, half, t, sub, on, act);
+                }
+                y += 2.0 * 54.0 + 14.0;
+                self.draw_action_btn(scene, s, pal, card_a, bdr, cx, y, half, 34.0, "Reset 1% / 0.1% / Stutter Counters", SettingsWinAction::ResetFpsStats);
+                y += 46.0;
+                self.draw_section_lbl(scene, s, cx, y, "MODULE SHORTCUTS");
+                y += 18.0;
+                self.draw_inline_shortcuts(scene, s, pal, card_a, bdr, hotkeys, &[HotkeyActionId::ToggleFpsPopover, HotkeyActionId::ResetFpsStats], cx, y, half, col_gap);
+            }
+            ModuleSubPage::NetworkPing => {
+                self.draw_section_lbl(scene, s, cx, y, "TOP BAR READOUTS (ALL OFF = WI-FI ICON ONLY)");
+                y += 18.0;
+                let tb_items = [
+                    ("Enable Network Module", "Wi-Fi, Ping & Bluetooth module", settings.show_topbar_wifi, SettingsWinAction::ToggleTopBarWifi),
+                    ("Show Ping (ms) in Top Bar", "Live latency beside Wi-Fi icon", settings.show_topbar_net, SettingsWinAction::ToggleTopBarNet),
+                    ("Show Jitter (±ms) in Top Bar", "Latency variance indicator", settings.show_topbar_net_jitter, SettingsWinAction::ToggleTopBarNetJitter),
+                    ("Show ↓/↑ Speed in Top Bar", "Live download & upload rate", settings.show_topbar_net_speed, SettingsWinAction::ToggleTopBarNetSpeed),
+                ];
+                for (i, (t, sub, on, act)) in tb_items.into_iter().enumerate() {
+                    let tx = cx + (i % 2) as f32 * (half + col_gap);
+                    let ty = y + (i / 2) as f32 * 54.0;
+                    self.draw_toggle_card(scene, s, pal, card_a, bdr, tx, ty, half, t, sub, on, act);
+                }
+                y += 2.0 * 54.0 + 12.0;
+
+                self.draw_section_lbl(scene, s, cx, y, "POPOVER UI SECTIONS & PROBE TARGET");
+                y += 18.0;
+                let pop_items = [
+                    ("Live Throughput (↓ / ↑)", "Download & upload transfer rates", settings.show_net_speed, SettingsWinAction::ToggleNetSpeed),
+                    ("Latency Ping & Jitter", "Live ms & stability jitter card", settings.show_net_ping, SettingsWinAction::ToggleNetPing),
+                    ("Packet Loss & Ping Spikes", "Stutter & loss analyst readout", settings.show_net_stutters, SettingsWinAction::ToggleNetStutters),
+                    ("Local IPv4 Copy Card", "1-click LAN IP copy for devs", settings.show_net_ip, SettingsWinAction::ToggleNetIp),
+                    ("Nearby Wi-Fi List", "Scannable connect/disconnect list", settings.show_net_wifi_list, SettingsWinAction::ToggleNetWifiList),
+                    ("Bluetooth Devices", "Paired & connected BT gear", settings.show_net_bluetooth, SettingsWinAction::ToggleNetBluetooth),
+                ];
+                for (i, (t, sub, on, act)) in pop_items.into_iter().enumerate() {
+                    let tx = cx + (i % 2) as f32 * (half + col_gap);
+                    let ty = y + (i / 2) as f32 * 52.0;
+                    self.draw_toggle_card(scene, s, pal, card_a, bdr, tx, ty, half, t, sub, on, act);
+                }
+                y += 3.0 * 52.0 + 12.0;
+                let tgt = format!("Ping Target: {} (Click to Cycle)", PingMonitor::target_name(settings.ping_target_idx));
+                self.draw_action_btn(scene, s, pal, card_a, bdr, cx, y, cw, 34.0, &tgt, SettingsWinAction::CyclePingTarget);
+                y += 44.0;
+                self.draw_inline_shortcuts(scene, s, pal, card_a, bdr, hotkeys, &[HotkeyActionId::ToggleNetworkPopover, HotkeyActionId::CopyLocalIp], cx, y, half, col_gap);
+            }
+            ModuleSubPage::MediaAudio => {
+                self.draw_section_lbl(scene, s, cx, y, "MEDIA TRANSPORT & CONFIGURABLE SEEKING");
+                y += 18.0;
+                let m_items = [
+                    ("Enable Media Controls", "Compact playback cluster in Top Bar", settings.show_topbar_media, SettingsWinAction::ToggleTopBarMedia),
+                    ("Prev / Next Track Buttons", "Show |< and >| track skip buttons", settings.show_media_prev_next, SettingsWinAction::ToggleMediaPrevNext),
+                    ("Play / Pause Button", "Show central playback toggle", settings.show_media_play_pause, SettingsWinAction::ToggleMediaPlayPause),
+                    ("Rewind / Forward Seek Buttons", "Show << and >> seek step buttons", settings.show_media_seek_btns, SettingsWinAction::ToggleMediaSeekBtns),
+                ];
+                for (i, (t, sub, on, act)) in m_items.into_iter().enumerate() {
+                    let tx = cx + (i % 2) as f32 * (half + col_gap);
+                    let ty = y + (i / 2) as f32 * 54.0;
+                    self.draw_toggle_card(scene, s, pal, card_a, bdr, tx, ty, half, t, sub, on, act);
+                }
+                y += 2.0 * 54.0 + 10.0;
+                let seek_lbl = format!("Seek Step: {} Seconds (5s / 10s / 15s / 30s)", settings.media_seek_seconds);
+                let vol_lbl = format!("Volume Hotkey Step: {}% (2% / 5% / 10%)", settings.audio_volume_step);
+                self.draw_action_btn(scene, s, pal, card_a, bdr, cx, y, half, 34.0, &seek_lbl, SettingsWinAction::CycleMediaSeekSeconds);
+                self.draw_action_btn(scene, s, pal, card_a, bdr, cx + half + col_gap, y, half, 34.0, &vol_lbl, SettingsWinAction::CycleAudioVolumeStep);
+                y += 46.0;
+
+                self.draw_section_lbl(scene, s, cx, y, "AUDIO & MIXER ICONS");
+                y += 18.0;
+                self.draw_toggle_card(scene, s, pal, card_a, bdr, cx, y, half, "Audio Volume Icon", "Right-click mutes · left-click mixer", settings.show_topbar_volume, SettingsWinAction::ToggleTopBarVolume);
+                self.draw_toggle_card(scene, s, pal, card_a, bdr, cx + half + col_gap, y, half, "Standalone Volume Mixer", "Dedicated per-app faders button", settings.show_topbar_mixer_icon, SettingsWinAction::ToggleTopBarMixerIcon);
+                y += 62.0;
+
+                self.draw_section_lbl(scene, s, cx, y, "MEDIA & SEEK SHORTCUTS");
+                y += 18.0;
+                self.draw_inline_shortcuts(
+                    scene, s, pal, card_a, bdr, hotkeys,
+                    &[
+                        HotkeyActionId::MediaPlayPause,
+                        HotkeyActionId::MediaNextTrack,
+                        HotkeyActionId::MediaSeekBack,
+                        HotkeyActionId::MediaSeekForward,
+                        HotkeyActionId::VolumeUp,
+                        HotkeyActionId::VolumeDown,
+                    ],
+                    cx, y, half, col_gap,
+                );
+            }
+            ModuleSubPage::CaptureStudio => {
+                self.draw_section_lbl(scene, s, cx, y, "SCREENSHOT & MP4 SCREEN RECORDER");
+                y += 18.0;
+                self.draw_toggle_card(scene, s, pal, card_a, bdr, cx, y, half, "Screenshot Module", "1-click capture icon in Top Bar", settings.show_topbar_screenshot, SettingsWinAction::ToggleTopBarScreenshot);
+                self.draw_toggle_card(scene, s, pal, card_a, bdr, cx + half + col_gap, y, half, "Screen Recorder Module", "1st click records · 2nd click saves MP4", settings.show_topbar_recorder, SettingsWinAction::ToggleTopBarRecorder);
+                y += 58.0;
+                self.draw_toggle_card(scene, s, pal, card_a, bdr, cx, y, half, "Capture Mouse Cursor", "Show live cursor inside recordings", settings.recorder_cursor, SettingsWinAction::ToggleRecorderCursor);
+                let fps_lbl = format!("Recording Framerate: {} FPS (30 / 60)", settings.recorder_fps);
+                self.draw_action_btn(scene, s, pal, card_a, bdr, cx + half + col_gap, y + 7.0, half, 36.0, &fps_lbl, SettingsWinAction::ToggleRecorderFps);
+                y += 62.0;
+                let qual = match settings.recorder_quality {
+                    1 => "Balanced (Veryfast)",
+                    2 => "Crisp (Medium)",
+                    _ => "Low-CPU (Ultrafast)",
+                };
+                self.draw_action_btn(scene, s, pal, card_a, bdr, cx, y, half, 34.0, &format!("Encoder Preset: {qual}"), SettingsWinAction::CycleRecorderQuality);
+                self.draw_action_btn(scene, s, pal, card_a, bdr, cx + half + col_gap, y, half, 34.0, "Open Recordings Folder", SettingsWinAction::OpenRecordingsFolder);
+                y += 52.0;
+                self.draw_section_lbl(scene, s, cx, y, "CAPTURE SHORTCUTS");
+                y += 18.0;
+                self.draw_inline_shortcuts(
+                    scene, s, pal, card_a, bdr, hotkeys,
+                    &[HotkeyActionId::TakeScreenshot, HotkeyActionId::ToggleScreenRecord, HotkeyActionId::OpenRecordingsFolder],
+                    cx, y, half, col_gap,
+                );
+            }
+            ModuleSubPage::DevAnalyst => {
+                self.draw_section_lbl(scene, s, cx, y, "DEVELOPER & ANALYST POWER MODULES");
+                y += 18.0;
+                let d_items = [
+                    ("Clipboard History Module", "Last 25 snippets + pinning in Top Bar", settings.show_topbar_clipboard, SettingsWinAction::ToggleTopBarClipboard),
+                    ("Pixel Color Picker Module", "1-click HEX & RGB under cursor", settings.show_topbar_color_picker, SettingsWinAction::ToggleTopBarColorPicker),
+                    ("Focus / Pomodoro Timer", "Countdown timer pill in Top Bar", settings.show_topbar_focus_timer, SettingsWinAction::ToggleTopBarFocusTimer),
+                    ("Terminal Quick Module", "1-click Windows Terminal / PowerShell", settings.show_topbar_terminal, SettingsWinAction::ToggleTopBarTerminal),
+                    ("Keep Screen Awake Module", "Dedicated stay-awake toggle on Bar", settings.show_topbar_keep_awake, SettingsWinAction::ToggleTopBarKeepAwake),
+                ];
+                for (i, (t, sub, on, act)) in d_items.into_iter().enumerate() {
+                    let tx = cx + (i % 2) as f32 * (half + col_gap);
+                    let ty = y + (i / 2) as f32 * 56.0;
+                    self.draw_toggle_card(scene, s, pal, card_a, bdr, tx, ty, half, t, sub, on, act);
+                }
+                let focus_lbl = format!("Focus Duration: {} min (15/25/45/60)", settings.focus_timer_minutes);
+                self.draw_action_btn(scene, s, pal, card_a, bdr, cx + half + col_gap, y + 2.0 * 56.0 + 7.0, half, 36.0, &focus_lbl, SettingsWinAction::CycleFocusDuration);
+                y += 3.0 * 56.0 + 18.0;
+                self.draw_section_lbl(scene, s, cx, y, "DEV & ANALYST SHORTCUTS");
+                y += 18.0;
+                self.draw_inline_shortcuts(
+                    scene, s, pal, card_a, bdr, hotkeys,
+                    &[
+                        HotkeyActionId::ToggleClipboardHistory,
+                        HotkeyActionId::PickScreenColor,
+                        HotkeyActionId::ToggleFocusTimer,
+                        HotkeyActionId::ToggleKeepAwake,
+                    ],
+                    cx, y, half, col_gap,
+                );
+            }
+            ModuleSubPage::AppShortcuts => {
+                self.draw_section_lbl(scene, s, cx, y, "6 CUSTOMIZABLE QUICK-LAUNCH TOP BAR MODULES + GLOBAL SHORTCUTS");
+                y += 18.0;
+                let slot_actions = [
+                    HotkeyActionId::LaunchAppSlot1,
+                    HotkeyActionId::LaunchAppSlot2,
+                    HotkeyActionId::LaunchAppSlot3,
+                    HotkeyActionId::LaunchAppSlot4,
+                    HotkeyActionId::LaunchAppSlot5,
+                    HotkeyActionId::LaunchAppSlot6,
+                ];
+                for idx in 0..app_slots.len().min(6) {
+                    let sl = &app_slots[idx];
+                    let rh = 68.0;
+                    scene.quads.push(UiQuad::squircle(
+                        cx * s, y * s, cw * s, rh * s, 8.0 * s,
+                        srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a), bdr, 1.0 * s, 0.0,
+                    ));
+                    scene.texts.push(
+                        UiTextRun::single_line(
+                            format!("Slot {} · {}", idx + 1, sl.label),
+                            (cx + 12.0) * s, (y + 8.0) * s, 190.0 * s, 12.5 * s, 17.0 * s, TEXT_PRIMARY,
+                        )
+                        .bold(),
+                    );
+                    scene.texts.push(UiTextRun::single_line(
+                        format!("Command: {}", sl.command),
+                        (cx + 12.0) * s, (y + 29.0) * s, 210.0 * s, 10.8 * s, 14.0 * s, TEXT_SECONDARY,
+                    ));
+
+                    // Top Bar Toggle pill
+                    let tb_lbl = if sl.show_in_topbar { "On Top Bar" } else { "Top Bar: Off" };
+                    self.draw_small_pill(scene, s, pal, bdr, cx + 228.0, y + 19.0, 92.0, 28.0, tb_lbl, sl.show_in_topbar, SettingsWinAction::ToggleAppSlotTopBar(idx));
+
+                    // Cycle App Preset button
+                    self.draw_small_pill(scene, s, pal, bdr, cx + 328.0, y + 19.0, 96.0, 28.0, "Change App", false, SettingsWinAction::CycleAppSlotPreset(idx));
+
+                    // Launch test button
+                    self.draw_small_pill(scene, s, pal, bdr, cx + 432.0, y + 19.0, 56.0, 28.0, "Run", false, SettingsWinAction::LaunchAppSlotNow(idx));
+
+                    // Inline Hotkey Recorder Badge
+                    let act = slot_actions[idx];
+                    let is_rec = self.recording_hotkey == Some(act);
+                    let cur_txt = if is_rec {
+                        self.recording_preview
+                            .as_ref()
+                            .filter(|c| !c.is_empty())
+                            .map(|c| c.format_human())
+                            .unwrap_or_else(|| "Press keys...".into())
+                    } else {
+                        hotkeys
+                            .iter()
+                            .find(|b| b.action == act)
+                            .map(|b| b.chord.format_human())
+                            .unwrap_or_else(|| "Unassigned".into())
+                    };
+                    self.draw_small_pill(scene, s, pal, bdr, cx + 496.0, y + 19.0, cw - 506.0, 28.0, &cur_txt, is_rec, SettingsWinAction::StartRecordHotkey(act));
+                    y += rh + 8.0;
+                }
+            }
+            ModuleSubPage::ClockBar => {
+                self.draw_section_lbl(scene, s, cx, y, "CLOCK, CALENDAR & BAR UTILITIES");
+                y += 18.0;
+                let items = [
+                    ("24-Hour Clock Format", "Off switches to 12-hour AM/PM", settings.clock_24h, SettingsWinAction::ToggleClock24h),
+                    ("Show Live Seconds", "Display HH:MM:SS on Top Bar", settings.clock_show_seconds, SettingsWinAction::ToggleClockSeconds),
+                    ("Show Day & Date", "Display weekday & date by clock", settings.show_topbar_date, SettingsWinAction::ToggleTopBarDate),
+                    ("Battery Percentage", "Numeric % beside battery gauge", settings.show_topbar_battery, SettingsWinAction::ToggleTopBarBattery),
+                    ("Window Switcher Button", "Mission Control & BSP tiling hub", settings.show_topbar_switcher, SettingsWinAction::ToggleTopBarSwitcher),
+                    ("Spotlight Icon on Top Bar", "Optional (Dock already has Search)", settings.show_topbar_search, SettingsWinAction::ToggleTopBarSearch),
+                ];
+                for (i, (t, sub, on, act)) in items.into_iter().enumerate() {
+                    let tx = cx + (i % 2) as f32 * (half + col_gap);
+                    let ty = y + (i / 2) as f32 * 56.0;
+                    self.draw_toggle_card(scene, s, pal, card_a, bdr, tx, ty, half, t, sub, on, act);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_shortcuts_page(
+        &mut self,
+        scene: &mut UiScene,
+        s: f32,
+        pal: ThemePalette,
+        card_a: f32,
+        bdr: [f32; 4],
+        hotkeys: &[HotkeyBinding],
+        cx: f32,
+        y0: f32,
+        cw: f32,
+        half: f32,
+        col_gap: f32,
+    ) {
+        let mut y = y0;
+
+        // Live Recording / Conflict Status Banner
+        let (banner_txt, banner_col, banner_bdr) = if let Some(rec_act) = self.recording_hotkey {
+            let live = self
+                .recording_preview
+                .as_ref()
+                .filter(|c| !c.is_empty())
+                .map(|c| format!("Holding: {}  —  Release keys to save (Esc cancels)", c.format_human()))
+                .unwrap_or_else(|| format!("Recording [{}] — Hold 1–8 keys (e.g. LCtrl + LAlt), then release to save!", rec_act.label()));
+            (live, TEXT_LIVE, srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.85))
+        } else if let Some(ref w) = self.hotkey_warning {
+            (w.clone(), TEXT_WARN, srgb_rgba(0xF8, 0x71, 0x71, 0.72))
+        } else {
+            (
+                "Click any badge, press ANY 1–8 keys (including modifier-only like LCtrl + LAlt), then release to lock!".to_owned(),
+                TEXT_SECONDARY,
+                bdr,
+            )
+        };
+        scene.quads.push(UiQuad::squircle(
+            cx * s, y * s, cw * s, 32.0 * s, 6.0 * s,
+            srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a), banner_bdr, 1.0 * s, 0.0,
+        ));
+        scene.texts.push(UiTextRun::single_line(
+            banner_txt, (cx + 12.0) * s, (y + 8.0) * s, (cw - 24.0) * s, 11.4 * s, 15.0 * s, banner_col,
+        ));
+        y += 40.0;
+
+        // 5 Category Filter Pills
+        let pill_gap = 6.0;
+        let pw = (cw - pill_gap * 4.0) / 5.0;
+        for (i, (cat, lbl)) in ShortcutCategory::ALL.into_iter().enumerate() {
+            let px = cx + i as f32 * (pw + pill_gap);
+            let active = self.shortcut_cat == cat;
+            let hr = SettingsHit {
+                x: px, y, w: pw, h: 28.0,
+                action: SettingsWinAction::SelectShortcutCategory(cat),
+            };
+            let hov = self.hovered && hr.contains(self.cursor_log[0], self.cursor_log[1]);
+            scene.quads.push(UiQuad::squircle(
+                px * s, y * s, pw * s, 28.0 * s, 6.0 * s,
+                if active {
+                    srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], 0.96)
+                } else if hov {
+                    srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], 0.85)
+                } else {
+                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a)
+                },
+                if active { srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.80) } else { bdr },
+                1.0 * s, 0.0,
+            ));
+            scene.texts.push(
+                UiTextRun::single_line(
+                    lbl.to_owned(), px * s, (y + 6.5) * s, pw * s, 11.0 * s, 15.0 * s,
+                    if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                )
+                .centered(),
+            );
+            self.hits.push(hr);
+        }
+        y += 38.0;
+
+        let actions = self.shortcut_cat.actions();
+        self.draw_inline_shortcuts(scene, s, pal, card_a, bdr, hotkeys, actions, cx, y, half, col_gap);
+
+        self.draw_action_btn(
+            scene, s, pal, card_a, bdr, cx, SETTINGS_H_LOGICAL - 46.0, 196.0, 32.0,
+            "Reset Default Shortcuts", SettingsWinAction::ResetDefaultHotkeys,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_inline_shortcuts(
+        &mut self,
+        scene: &mut UiScene,
+        s: f32,
+        pal: ThemePalette,
+        card_a: f32,
+        bdr: [f32; 4],
+        hotkeys: &[HotkeyBinding],
+        actions: &[HotkeyActionId],
+        cx: f32,
+        y0: f32,
+        half: f32,
+        col_gap: f32,
+    ) {
+        for (i, &act) in actions.iter().enumerate() {
+            let col = i % 2;
+            let row = i / 2;
+            let rx = cx + col as f32 * (half + col_gap);
+            let ry = y0 + row as f32 * 44.0;
+            let rh = 38.0;
+            let is_rec = self.recording_hotkey == Some(act);
+            let chord_txt = if is_rec {
+                self.recording_preview
+                    .as_ref()
+                    .filter(|c| !c.is_empty())
+                    .map(|c| c.format_human())
+                    .unwrap_or_else(|| "Press keys...".to_owned())
+            } else {
+                hotkeys
+                    .iter()
+                    .find(|b| b.action == act)
+                    .map(|b| b.chord.format_human())
+                    .unwrap_or_else(|| "Unassigned".to_owned())
+            };
+            let is_assigned = !is_rec && chord_txt != "Unassigned";
+
+            scene.quads.push(UiQuad::squircle(
+                rx * s, ry * s, half * s, rh * s, 7.0 * s,
+                srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a),
+                if is_rec { srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.90) } else { bdr },
+                1.0 * s, 0.0,
+            ));
+
+            let badge_w = if is_assigned { 104.0 } else { 122.0 };
+            let label_w = half - badge_w - 30.0;
+            scene.texts.push(UiTextRun::single_line(
+                act.label().to_owned(), (rx + 10.0) * s, (ry + 11.0) * s, label_w * s,
+                11.4 * s, 15.0 * s, TEXT_PRIMARY,
+            ));
+
+            let badge_x = rx + half - badge_w - if is_assigned { 24.0 } else { 8.0 };
+            let rec_hit = SettingsHit {
+                x: badge_x, y: ry + 6.0, w: badge_w, h: 26.0,
+                action: SettingsWinAction::StartRecordHotkey(act),
+            };
+            let rec_hov = self.hovered && rec_hit.contains(self.cursor_log[0], self.cursor_log[1]);
+            scene.quads.push(UiQuad::squircle(
+                rec_hit.x * s, rec_hit.y * s, rec_hit.w * s, rec_hit.h * s, 5.0 * s,
+                if is_rec {
+                    srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.25)
+                } else if rec_hov {
+                    srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], 0.92)
+                } else {
+                    srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 0.85)
+                },
+                if is_rec { srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.85) } else { bdr },
+                1.0 * s, 0.0,
+            ));
+            scene.texts.push(
+                UiTextRun::single_line(
+                    chord_txt, (rec_hit.x + 4.0) * s, (rec_hit.y + 6.0) * s, (rec_hit.w - 8.0) * s,
+                    10.4 * s, 14.0 * s, if is_rec || is_assigned { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                )
+                .centered(),
+            );
+            self.hits.push(rec_hit);
+
+            if is_assigned {
+                let clr_hit = SettingsHit {
+                    x: rx + half - 22.0, y: ry + 8.0, w: 18.0, h: 22.0,
+                    action: SettingsWinAction::ClearHotkey(act),
+                };
+                scene.quads.push(UiQuad::glyph(
+                    (clr_hit.x + 4.5) * s, (clr_hit.y + 6.5) * s, 8.5 * s, 8,
+                    srgb_rgba(0x9A, 0x9A, 0xA6, 0.90),
+                ));
+                self.hits.push(clr_hit);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_module_hub_card(
+        &mut self,
+        scene: &mut UiScene,
+        s: f32,
+        pal: ThemePalette,
+        card_a: f32,
+        bdr: [f32; 4],
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        glyph: u32,
+        title: &str,
+        desc: &str,
+        target: ModuleSubPage,
+    ) {
+        let hr = SettingsHit {
+            x, y, w, h,
+            action: SettingsWinAction::SelectSection(SettingsSection::ModuleDetail(target)),
+        };
+        let hov = self.hovered && hr.contains(self.cursor_log[0], self.cursor_log[1]);
+        scene.quads.push(UiQuad::squircle(
+            x * s, y * s, w * s, h * s, 9.0 * s,
+            if hov {
+                srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], 0.92)
+            } else {
+                srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a)
+            },
+            if hov { srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.65) } else { bdr },
+            1.0 * s, 0.0,
+        ));
+        // Icon tile
+        scene.quads.push(UiQuad::squircle(
+            (x + 12.0) * s, (y + 18.0) * s, 36.0 * s, 36.0 * s, 8.0 * s,
+            srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 0.86), bdr, 1.0 * s, 0.0,
+        ));
+        scene.quads.push(UiQuad::glyph(
+            (x + 21.0) * s, (y + 27.0) * s, 18.0 * s, glyph,
+            srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.96),
+        ));
+        scene.texts.push(
+            UiTextRun::single_line(
+                title.to_owned(), (x + 58.0) * s, (y + 16.0) * s, (w - 86.0) * s,
+                13.0 * s, 17.0 * s, TEXT_PRIMARY,
+            )
+            .bold(),
+        );
+        scene.texts.push(UiTextRun::single_line(
+            desc.to_owned(), (x + 58.0) * s, (y + 38.0) * s, (w - 84.0) * s,
+            10.8 * s, 14.0 * s, TEXT_SECONDARY,
+        ));
+        scene.texts.push(
+            UiTextRun::single_line(
+                "›".to_owned(), (x + w - 24.0) * s, (y + 23.0) * s, 16.0 * s,
+                18.0 * s, 22.0 * s, if hov { TEXT_PRIMARY } else { TEXT_SECONDARY },
+            )
+            .centered(),
+        );
+        self.hits.push(hr);
+    }
+
+    fn draw_section_lbl(&self, scene: &mut UiScene, s: f32, x: f32, y: f32, text: &str) {
+        scene.texts.push(UiTextRun::single_line(
+            text.to_owned(), x * s, y * s, 560.0 * s, 10.2 * s, 13.0 * s, TEXT_SECONDARY,
+        ));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_small_pill(
+        &mut self,
+        scene: &mut UiScene,
+        s: f32,
+        pal: ThemePalette,
+        bdr: [f32; 4],
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        label: &str,
+        active: bool,
+        action: SettingsWinAction,
+    ) {
+        let hr = SettingsHit { x, y, w, h, action };
+        let hov = self.hovered && hr.contains(self.cursor_log[0], self.cursor_log[1]);
+        scene.quads.push(UiQuad::squircle(
+            x * s, y * s, w * s, h * s, 6.0 * s,
+            if active {
+                srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.25)
+            } else if hov {
+                srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], 0.92)
+            } else {
+                srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 0.85)
+            },
+            if active { srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.85) } else { bdr },
+            1.0 * s, 0.0,
+        ));
+        scene.texts.push(
+            UiTextRun::single_line(
+                label.to_owned(), (x + 4.0) * s, (y + 6.5) * s, (w - 8.0) * s,
+                10.8 * s, 14.0 * s, if active || hov { TEXT_PRIMARY } else { TEXT_SECONDARY },
+            )
+            .centered(),
+        );
+        self.hits.push(hr);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_theme_swatches(
+        &mut self,
+        scene: &mut UiScene,
+        s: f32,
+        pal: ThemePalette,
+        card_a: f32,
+        bdr: [f32; 4],
+        settings: &UserSettings,
+        x: f32,
+        y: f32,
+        w: f32,
+    ) {
+        let h = 72.0;
+        scene.quads.push(UiQuad::squircle(
+            x * s, y * s, w * s, h * s, 9.0 * s,
+            srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a), bdr, 1.0 * s, 0.0,
+        ));
+        scene.texts.push(UiTextRun::single_line(
+            "Unified Global Theme Color (Applies Everywhere)".to_owned(),
+            (x + 12.0) * s, (y + 8.0) * s, 360.0 * s, 11.8 * s, 15.0 * s, TEXT_SECONDARY,
+        ));
+        scene.texts.push(
+            UiTextRun::single_line(
+                settings.surface_theme.label().to_owned(),
+                (x + w - 130.0) * s, (y + 8.0) * s, 118.0 * s, 11.8 * s, 15.0 * s, TEXT_PRIMARY,
+            )
+            .right(),
+        );
+        let gap = 8.0;
+        let sw = (w - 24.0 - gap * 7.0) / 8.0;
+        for (i, th) in SurfaceTheme::ALL.into_iter().enumerate() {
+            let sx = x + 12.0 + i as f32 * (sw + gap);
+            let sy = y + 32.0;
+            let active = settings.surface_theme == th;
+            let rgb = th.surface_rgb();
+            scene.quads.push(UiQuad::squircle(
+                sx * s, sy * s, sw * s, 28.0 * s, 6.0 * s,
+                srgb_rgba(rgb[0], rgb[1], rgb[2], 1.0),
+                if active { srgb_rgba(0xF4, 0xF4, 0xF5, 0.96) } else { srgb_rgba(0xFF, 0xFF, 0xFF, 0.16) },
+                if active { 2.0 * s } else { 1.0 * s }, 0.0,
+            ));
+            self.hits.push(SettingsHit {
+                x: sx, y: sy, w: sw, h: 28.0,
+                action: SettingsWinAction::SetUnifiedTheme(th),
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_slider_card(
+        &mut self,
+        scene: &mut UiScene,
+        s: f32,
+        pal: ThemePalette,
+        card_a: f32,
+        bdr: [f32; 4],
+        x: f32,
+        y: f32,
+        w: f32,
+        label: &str,
+        val_txt: &str,
+        frac: f32,
+        kind: SettingsSliderKind,
+    ) {
+        let h = 54.0;
+        scene.quads.push(UiQuad::squircle(
+            x * s, y * s, w * s, h * s, 8.0 * s,
+            srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a), bdr, 1.0 * s, 0.0,
+        ));
+        scene.texts.push(UiTextRun::single_line(
+            label.to_owned(), (x + 12.0) * s, (y + 8.0) * s, (w - 94.0) * s, 11.8 * s, 15.0 * s, TEXT_PRIMARY,
+        ));
+        scene.texts.push(
+            UiTextRun::single_line(
+                val_txt.to_owned(), (x + w - 92.0) * s, (y + 8.0) * s, 80.0 * s, 11.4 * s, 15.0 * s, TEXT_SECONDARY,
+            )
+            .right(),
+        );
+        let tx = x + 12.0;
+        let ty = y + 34.0;
+        let tw = w - 24.0;
+        let th = 6.0;
+        self.slider_tracks.push((kind, [tx, ty - 8.0, tw, 22.0]));
+        scene.quads.push(UiQuad::squircle(
+            tx * s, ty * s, tw * s, th * s, 3.0 * s,
+            srgb_rgba(0x09, 0x09, 0x0B, 1.0),
+            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 0.85), 1.0 * s, 0.0,
+        ));
+        let fw = (tw * frac.clamp(0.0, 1.0)).clamp(0.0, tw);
+        if fw > 1.0 {
+            scene.quads.push(UiQuad::squircle(
+                tx * s, ty * s, fw * s, th * s, 3.0 * s,
+                srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.90), [0.0; 4], 0.0, 0.0,
+            ));
+        }
+        let kx = tx + fw - 6.0;
+        scene.quads.push(UiQuad::squircle(
+            kx * s, (ty - 3.0) * s, 12.0 * s, 12.0 * s, 6.0 * s,
+            srgb_rgba(0xE4, 0xE4, 0xEC, 1.0), srgb_rgba(0x09, 0x09, 0x0B, 0.65), 1.0 * s, 0.0,
+        ));
+        self.hits.push(SettingsHit {
+            x: tx - 4.0, y: ty - 8.0, w: tw + 8.0, h: 22.0,
+            action: SettingsWinAction::StartSlider(kind),
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_toggle_card(
         &mut self,
         scene: &mut UiScene,
         s: f32,
@@ -834,112 +1678,53 @@ impl SettingsWindowState {
         y: f32,
         w: f32,
         title: &str,
-        val: String,
-        frac: f32,
-        kind: SettingsSliderKind,
+        sub: &str,
+        on: bool,
+        action: SettingsWinAction,
     ) {
-        let h = 54.0f32;
+        let h = 48.0;
+        let hr = SettingsHit { x, y, w, h, action };
+        let hov = self.hovered && hr.contains(self.cursor_log[0], self.cursor_log[1]);
         scene.quads.push(UiQuad::squircle(
             x * s, y * s, w * s, h * s, 8.0 * s,
-            srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a), bdr, 1.0 * s, 0.0,
+            if hov {
+                srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], 0.90)
+            } else {
+                srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a)
+            },
+            bdr, 1.0 * s, 0.0,
         ));
         scene.texts.push(UiTextRun::single_line(
-            title.to_owned(), (x + 12.0) * s, (y + 8.0) * s, (w - 92.0) * s, 11.8 * s, 15.0 * s, TEXT_PRIMARY,
+            title.to_owned(), (x + 12.0) * s, (y + 7.5) * s, (w - 46.0) * s, 11.8 * s, 15.0 * s, TEXT_PRIMARY,
         ));
-        scene.texts.push(
-            UiTextRun::single_line(val, (x + w - 84.0) * s, (y + 8.0) * s, 72.0 * s, 11.4 * s, 15.0 * s, TEXT_SECONDARY).right(),
-        );
-        let tx = x + 12.0;
-        let ty = y + 34.0;
-        let tw = w - 24.0;
-        let th = 6.0;
-        scene.quads.push(UiQuad::squircle(
-            tx * s, ty * s, tw * s, th * s, 3.0 * s,
-            srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 1.0),
-            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0), 1.0 * s, 0.0,
+        scene.texts.push(UiTextRun::single_line(
+            sub.to_owned(), (x + 12.0) * s, (y + 25.0) * s, (w - 46.0) * s, 10.2 * s, 13.5 * s, TEXT_SECONDARY,
         ));
-        let f = frac.clamp(0.0, 1.0);
-        let fw = (tw * f).clamp(0.0, tw);
-        if fw > 1.0 {
-            scene.quads.push(UiQuad::squircle(
-                tx * s, ty * s, fw * s, th * s, 3.0 * s,
-                srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.90), [0.0; 4], 0.0, 0.0,
-            ));
-        }
-        let knob = 12.0f32;
-        scene.quads.push(UiQuad::squircle(
-            (tx + (tw - knob) * f) * s, (ty + (th - knob) * 0.5) * s, knob * s, knob * s, 6.0 * s,
-            srgb_rgba(0xF4, 0xF4, 0xF8, 1.0),
-            srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.90), 1.2 * s, 0.0,
-        ));
-        self.slider_tracks.push((kind, [tx, ty, tw, th]));
-        self.hits.push(SettingsHit {
-            x: tx - 4.0, y: ty - 10.0, w: tw + 8.0, h: th + 20.0,
-            action: SettingsWinAction::StartSlider(kind),
-        });
-    }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_toggle_grid(
-        &mut self,
-        scene: &mut UiScene,
-        s: f32,
-        pal: ThemePalette,
-        card_a: f32,
-        bdr: [f32; 4],
-        cx: f32,
-        start_y: f32,
-        half_w: f32,
-        gap: f32,
-        rows: &[(&str, &str, bool, SettingsWinAction)],
-    ) -> f32 {
-        for (idx, (title, desc, checked, act)) in rows.iter().enumerate() {
-            let col = (idx % 2) as f32;
-            let row = (idx / 2) as f32;
-            let rx = cx + col * (half_w + gap);
-            let ry = start_y + row * 48.0;
-            let hit = SettingsHit { x: rx, y: ry, w: half_w, h: 42.0, action: *act };
-            let hov = self.hovered && hit.contains(self.cursor_log[0], self.cursor_log[1]);
-            scene.quads.push(UiQuad::squircle(
-                rx * s, ry * s, half_w * s, 42.0 * s, 8.0 * s,
-                if hov {
-                    srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], (card_a + 0.14).min(1.0))
-                } else {
-                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a)
-                },
-                bdr, 1.0 * s, 0.0,
+        // Crisp 4px rounded-square checkbox
+        let bx = x + w - 28.0;
+        let by = y + 15.0;
+        scene.quads.push(UiQuad::squircle(
+            bx * s, by * s, 17.0 * s, 17.0 * s, 4.0 * s,
+            if on {
+                srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], 1.0)
+            } else {
+                srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 1.0)
+            },
+            if on {
+                srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.90)
+            } else {
+                bdr
+            },
+            1.0 * s, 0.0,
+        ));
+        if on {
+            scene.quads.push(UiQuad::glyph(
+                (bx + 3.0) * s, (by + 3.0) * s, 11.0 * s, 12,
+                srgb_rgba(0xF4, 0xF4, 0xF5, 1.0),
             ));
-            scene.texts.push(UiTextRun::single_line(
-                (*title).to_owned(), (rx + 12.0) * s, (ry + 6.0) * s, (half_w - 42.0) * s, 11.8 * s, 15.0 * s, TEXT_PRIMARY,
-            ));
-            scene.texts.push(UiTextRun::single_line(
-                (*desc).to_owned(), (rx + 12.0) * s, (ry + 22.0) * s, (half_w - 42.0) * s, 10.2 * s, 13.0 * s, TEXT_SECONDARY,
-            ));
-            let cb_x = rx + half_w - 28.0;
-            let cb_y = ry + 13.0;
-            scene.quads.push(UiQuad::squircle(
-                cb_x * s, cb_y * s, 16.0 * s, 16.0 * s, 4.0 * s,
-                if *checked {
-                    srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.34)
-                } else {
-                    srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 1.0)
-                },
-                if *checked {
-                    srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.88)
-                } else {
-                    srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
-                },
-                1.0 * s, 0.0,
-            ));
-            if *checked {
-                scene.quads.push(UiQuad::glyph(
-                    (cb_x + 3.0) * s, (cb_y + 3.0) * s, 10.0 * s, 12,
-                    srgb_rgba(0xF4, 0xF4, 0xF5, 1.0),
-                ));
-            }
-            self.hits.push(hit);
         }
-        start_y + rows.len().div_ceil(2) as f32 * 48.0
+        self.hits.push(hr);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -955,22 +1740,26 @@ impl SettingsWindowState {
         w: f32,
         h: f32,
         label: &str,
-        act: SettingsWinAction,
+        action: SettingsWinAction,
     ) {
-        let hit = SettingsHit { x, y, w, h, action: act };
-        let hov = self.hovered && hit.contains(self.cursor_log[0], self.cursor_log[1]);
+        let hr = SettingsHit { x, y, w, h, action };
+        let hov = self.hovered && hr.contains(self.cursor_log[0], self.cursor_log[1]);
         scene.quads.push(UiQuad::squircle(
             x * s, y * s, w * s, h * s, 6.0 * s,
             if hov {
-                srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], (card_a + 0.16).min(1.0))
+                srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], 0.92)
             } else {
                 srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a)
             },
             bdr, 1.0 * s, 0.0,
         ));
         scene.texts.push(
-            UiTextRun::single_line(label.to_owned(), x * s, (y + 8.0) * s, w * s, 11.8 * s, 16.0 * s, TEXT_PRIMARY).centered(),
+            UiTextRun::single_line(
+                label.to_owned(), (x + 8.0) * s, (y + (h - 15.0) * 0.5) * s, (w - 16.0) * s,
+                11.6 * s, 15.0 * s, TEXT_PRIMARY,
+            )
+            .centered(),
         );
-        self.hits.push(hit);
+        self.hits.push(hr);
     }
 }

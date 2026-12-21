@@ -12,9 +12,11 @@
 
 mod audio_popover;
 mod backdrop;
+mod clipboard_popover;
 mod context_menu;
 mod control_center;
 mod dock;
+mod fps_popover;
 mod health_popover;
 mod icons;
 mod network_popover;
@@ -54,16 +56,20 @@ use zly_index::{
 };
 use zly_pal::FsIndexBackend;
 use zly_win32::{
-    CapturedNotification, ChordHookEvent, DesktopRightClickHook, GlobalChordEngine,
-    GlobalMinimizeHook, HotkeyActionId, HotkeyBinding, KeyChord, MonitorMetrics, NvmlSampler,
-    PingMonitor, SafeRecoveryGuard, ScreenRecorder, SystemHealthSampler, Win32Extras,
-    Win32Platform, Win32Shell, WpnNotificationWatcher,
+    CapturedNotification, ChordHookEvent, ClipboardHistory, DesktopRightClickHook, FpsMonitor,
+    GlobalChordEngine, GlobalMinimizeHook, HotkeyActionId, HotkeyBinding, KeyChord, MonitorMetrics,
+    NvmlSampler, PingMonitor, SafeRecoveryGuard, ScreenRecorder, SystemHealthSampler, Win32Extras,
+    Win32Platform, Win32Shell, WindowSnapMode, WpnNotificationWatcher, local_ipv4_address,
+    pick_color_under_cursor, sample_system_disk,
 };
 
 use crate::audio_popover::{
     AUDIO_H_LOGICAL, AUDIO_W_LOGICAL, AudioAction, AudioDragTarget, AudioPopoverState,
 };
 use crate::backdrop::LiveBackdropWorker;
+use crate::clipboard_popover::{
+    CLIP_H_LOGICAL, CLIP_W_LOGICAL, ClipboardAction, ClipboardPopoverState,
+};
 use crate::context_menu::{
     CTX_MENU_H_LOGICAL, CTX_MENU_W_LOGICAL, DesktopContextMenuState, DesktopMenuAction,
 };
@@ -74,6 +80,7 @@ use crate::dock::{
     DOCK_MENU_H_LOGICAL, DOCK_MENU_W_LOGICAL, DockItemKind, DockMenuAction, DockMenuState,
     DockState, dock_window_height_log,
 };
+use crate::fps_popover::{FPS_H_LOGICAL, FPS_W_LOGICAL, FpsAction, FpsPopoverState};
 use crate::health_popover::{
     HEALTH_H_LOGICAL, HEALTH_W_LOGICAL, HealthAction, HealthPopoverState,
 };
@@ -87,13 +94,13 @@ use crate::power_menu::{
 };
 use crate::preview::{QuickLookInfo, format_bytes, inspect_path, prettify_location};
 use crate::settings_window::{
-    SETTINGS_H_LOGICAL, SETTINGS_W_LOGICAL, SettingsSection, SettingsSliderKind,
+    ModuleSubPage, SETTINGS_H_LOGICAL, SETTINGS_W_LOGICAL, SettingsSection, SettingsSliderKind,
     SettingsWinAction, SettingsWindowState,
 };
 use crate::storage::{
-    DockStyle, GlassMode, PlaceKind, SavedPlace, SurfaceTheme, UserSettings, default_hotkeys,
-    default_places, load_hotkeys, load_places, load_settings, save_hotkeys, save_places,
-    save_settings,
+    CustomAppSlot, DockStyle, GlassMode, PlaceKind, SavedPlace, SurfaceTheme, UserSettings,
+    cycle_app_slot_preset, default_hotkeys, default_places, load_app_slots, load_hotkeys,
+    load_places, load_settings, save_app_slots, save_hotkeys, save_places, save_settings,
 };
 use crate::switcher::{
     SWITCHER_H_LOGICAL, SWITCHER_W_LOGICAL, SwitcherAction, SwitcherState,
@@ -2998,6 +3005,7 @@ fn format_thousands(n: usize) -> String {
 #[derive(Debug, Clone)]
 enum ZlyUserEvent {
     ChordAction(HotkeyActionId),
+    ChordPreview(KeyChord),
     ChordRecorded(KeyChord),
     ExternalMinimizeStarted(isize),
     DesktopRightClick(i32, i32),
@@ -3195,8 +3203,15 @@ struct ZlyApp {
     minimize_hook: GlobalMinimizeHook,
     desktop_rclick_hook: DesktopRightClickHook,
     nvml: Option<NvmlSampler>,
+    fps_monitor: FpsMonitor,
     ping_monitor: PingMonitor,
     recorder: ScreenRecorder,
+    clipboard_history: ClipboardHistory,
+    app_slots: Vec<CustomAppSlot>,
+    focus_running: bool,
+    focus_remaining_secs: u64,
+    last_focus_tick: Instant,
+    last_clip_poll: Instant,
     last_monitor_frame: Option<(u32, u32, Vec<u8>)>,
     last_window_rects: HashMap<isize, [i32; 4]>,
     last_genie_hwnd: (isize, Instant),
@@ -3257,6 +3272,16 @@ struct ZlyApp {
     power_menu_scale: Spring,
     power_menu_opacity: Spring,
     power_menu_dirty: bool,
+    fps_pop: Option<WindowSurface>,
+    fps_pop_state: FpsPopoverState,
+    fps_pop_scale: Spring,
+    fps_pop_opacity: Spring,
+    fps_pop_dirty: bool,
+    clip_pop: Option<WindowSurface>,
+    clip_pop_state: ClipboardPopoverState,
+    clip_pop_scale: Spring,
+    clip_pop_opacity: Spring,
+    clip_pop_dirty: bool,
     health_sampler: SystemHealthSampler,
     last_health_poll: Instant,
     last_desktop_rclick_phys: [i32; 2],
@@ -3300,6 +3325,8 @@ impl ZlyApp {
             &self.audio_pop,
             &self.health_pop,
             &self.power_menu,
+            &self.fps_pop,
+            &self.clip_pop,
         ] {
             if let Some(w) = opt {
                 out.push(w.hwnd_raw);
@@ -3323,6 +3350,8 @@ impl ZlyApp {
         self.audio_pop_dirty = true;
         self.health_pop_dirty = true;
         self.power_menu_dirty = true;
+        self.fps_pop_dirty = true;
+        self.clip_pop_dirty = true;
         for opt in [
             &self.spotlight,
             &self.topbar,
@@ -3337,6 +3366,8 @@ impl ZlyApp {
             &self.audio_pop,
             &self.health_pop,
             &self.power_menu,
+            &self.fps_pop,
+            &self.clip_pop,
         ] {
             if let Some(w) = opt
                 && w.visible
@@ -3376,6 +3407,12 @@ impl ZlyApp {
             w.set_shown(false);
         }
         if let Some(w) = &mut self.power_menu {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.fps_pop {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.clip_pop {
             w.set_shown(false);
         }
         if self.notif_state.drawer_open {
@@ -3468,6 +3505,7 @@ impl ZlyApp {
             let gpu = self.nvml.as_ref().map(|n| n.sample()).unwrap_or_default();
             self.health_pop_state.metrics = m;
             self.health_pop_state.gpu = gpu.clone();
+            self.health_pop_state.disk = sample_system_disk();
             self.topbar_state.health = m;
             self.topbar_state.gpu = gpu;
             self.health_pop_scale.snap_to(0.95);
@@ -3484,6 +3522,121 @@ impl ZlyApp {
         self.sync_backdrop_exclude_rects();
     }
 
+    fn toggle_fps_popover(&mut self) {
+        let was_open = self.fps_pop.as_ref().is_some_and(|w| w.visible);
+        self.close_all_top_popovers();
+        if !was_open {
+            self.fps_pop_state.fps = self.fps_monitor.latest();
+            self.fps_pop_state.health = self.topbar_state.health;
+            self.fps_pop_state.gpu = self.topbar_state.gpu.clone();
+            self.fps_pop_state.ping = self.ping_monitor.latest();
+            self.fps_pop_scale.snap_to(0.95);
+            self.fps_pop_scale.set_target(1.0);
+            self.fps_pop_opacity.snap_to(0.0);
+            self.fps_pop_opacity.set_target(1.0);
+            self.fps_pop_dirty = true;
+            if let Some(fp) = &mut self.fps_pop {
+                fp.set_shown(true);
+                fp.window.focus_window();
+                fp.window.request_redraw();
+            }
+        }
+        self.sync_backdrop_exclude_rects();
+    }
+
+    fn toggle_clipboard_popover(&mut self) {
+        let was_open = self.clip_pop.as_ref().is_some_and(|w| w.visible);
+        self.close_all_top_popovers();
+        if !was_open {
+            let _ = self.clipboard_history.poll();
+            self.clip_pop_scale.snap_to(0.95);
+            self.clip_pop_scale.set_target(1.0);
+            self.clip_pop_opacity.snap_to(0.0);
+            self.clip_pop_opacity.set_target(1.0);
+            self.clip_pop_dirty = true;
+            if let Some(cp) = &mut self.clip_pop {
+                cp.set_shown(true);
+                cp.window.focus_window();
+                cp.window.request_redraw();
+            }
+        }
+        self.sync_backdrop_exclude_rects();
+    }
+
+    fn pick_screen_color_action(&mut self) {
+        if let Some(col) = pick_color_under_cursor() {
+            let _ = Win32Platform::copy_text_to_clipboard(&col.hex);
+            let _ = self.clipboard_history.poll();
+            self.push_zly_notification(CapturedNotification {
+                app_name: "Color Picker".to_owned(),
+                title: format!("Copied {}", col.hex),
+                body: format!("{}  ·  {}", col.rgb_str, col.hsl_str),
+            });
+        }
+    }
+
+    fn toggle_focus_timer(&mut self) {
+        if self.focus_remaining_secs == 0 {
+            self.focus_remaining_secs = self.state.settings.focus_timer_minutes as u64 * 60;
+        }
+        self.focus_running = !self.focus_running;
+        self.last_focus_tick = Instant::now();
+        self.topbar_state.focus_running = self.focus_running;
+        self.topbar_state.focus_remaining_secs = self.focus_remaining_secs;
+        self.topbar_dirty = true;
+        if let Some(tb) = &self.topbar
+            && tb.visible
+        {
+            tb.window.request_redraw();
+        }
+    }
+
+    fn reset_focus_timer(&mut self) {
+        self.focus_running = false;
+        self.focus_remaining_secs = self.state.settings.focus_timer_minutes as u64 * 60;
+        self.topbar_state.focus_running = false;
+        self.topbar_state.focus_remaining_secs = self.focus_remaining_secs;
+        self.topbar_dirty = true;
+        if let Some(tb) = &self.topbar
+            && tb.visible
+        {
+            tb.window.request_redraw();
+        }
+    }
+
+    fn launch_app_slot(&mut self, idx: usize) {
+        let Some(slot) = self.app_slots.get(idx) else {
+            return;
+        };
+        let cmd = slot.command.trim();
+        if cmd.is_empty() {
+            return;
+        }
+        if cmd.contains(':') && !cmd.contains('\\') {
+            let _ = std::process::Command::new("cmd.exe")
+                .args(["/C", "start", "", cmd])
+                .spawn();
+        } else {
+            let _ = std::process::Command::new(cmd).spawn().or_else(|_| {
+                std::process::Command::new("cmd.exe")
+                    .args(["/C", "start", "", cmd])
+                    .spawn()
+            });
+        }
+    }
+
+    fn adjust_volume_step(&mut self, delta_sign: i8) {
+        let (vol, _) = Win32Shell::get_master_volume();
+        let step = (self.state.settings.audio_volume_step as f32 / 100.0).clamp(0.01, 0.25);
+        let next = (vol + step * delta_sign as f32).clamp(0.0, 1.0);
+        Win32Shell::set_master_volume(next);
+        self.topbar_state.volume_pct = (next * 100.0).round() as u8;
+        self.topbar_state.volume_muted = false;
+        self.audio_pop_state.master_vol = next;
+        self.audio_pop_state.master_muted = false;
+        self.mark_all_dirty();
+    }
+
     fn toggle_keep_awake(&mut self) {
         self.state.settings.keep_awake_enabled = !self.state.settings.keep_awake_enabled;
         Win32Extras::set_caffeine(self.state.settings.keep_awake_enabled);
@@ -3497,7 +3650,11 @@ impl ZlyApp {
     }
 
     fn toggle_screen_recorder(&mut self) {
-        let (active, status) = self.recorder.toggle();
+        let (active, status) = self.recorder.toggle_with_config(
+            self.state.settings.recorder_fps,
+            self.state.settings.recorder_quality,
+            self.state.settings.recorder_cursor,
+        );
         self.topbar_state.recording_active = active;
         self.topbar_state.recording_secs = self.recorder.elapsed_secs();
         self.topbar_dirty = true;
@@ -3523,10 +3680,6 @@ impl ZlyApp {
         let _ = std::process::Command::new("wt.exe")
             .spawn()
             .or_else(|_| std::process::Command::new("powershell.exe").spawn());
-    }
-
-    fn open_cmd_action() {
-        let _ = std::process::Command::new("cmd.exe").spawn();
     }
 
     /// Crops a window rectangle `[wx, wy, ww, wh]` in 0ms from the already-captured monitor frame
@@ -4277,6 +4430,12 @@ impl ZlyApp {
         if let Some(w) = &mut self.power_menu {
             w.set_shown(false);
         }
+        if let Some(w) = &mut self.fps_pop {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.clip_pop {
+            w.set_shown(false);
+        }
         Win32Extras::set_caffeine(false);
         let hwnds = self.all_zly_hwnds();
         Win32Shell::reset_macos_dwm_style_on_apps(&hwnds);
@@ -4510,15 +4669,56 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             ZlyUserEvent::ChordAction(act) => match act {
                 HotkeyActionId::ToggleSpotlight => self.toggle_spotlight(),
                 HotkeyActionId::OpenSettings => self.toggle_settings_window(),
+                HotkeyActionId::ToggleSwitcher => self.toggle_switcher(),
+                HotkeyActionId::EmergencyQuit => self.quit_shell(event_loop),
+                HotkeyActionId::ToggleSystemMonitor => self.toggle_health_popover(),
+                HotkeyActionId::OpenTaskManager => Win32Extras::open_task_manager(),
+                HotkeyActionId::ToggleFpsPopover | HotkeyActionId::ToggleFpsHud => {
+                    self.toggle_fps_popover()
+                }
+                HotkeyActionId::ResetFpsStats => {
+                    self.fps_monitor.reset_stats();
+                    self.fps_pop_dirty = true;
+                }
+                HotkeyActionId::ToggleNetworkPopover => self.toggle_network_popover(),
+                HotkeyActionId::CopyLocalIp => {
+                    let ip = local_ipv4_address();
+                    let _ = Win32Platform::copy_text_to_clipboard(&ip);
+                    self.push_zly_notification(CapturedNotification {
+                        app_name: "Zly Network".to_owned(),
+                        title: format!("Copied Local IP: {ip}"),
+                        body: "LAN IPv4 address copied to clipboard.".to_owned(),
+                    });
+                }
+                HotkeyActionId::ToggleAudioPopover => self.toggle_audio_popover(),
+                HotkeyActionId::MediaPlayPause => Win32Extras::send_media_key(1),
+                HotkeyActionId::MediaNextTrack => Win32Extras::send_media_key(2),
+                HotkeyActionId::MediaPrevTrack => Win32Extras::send_media_key(0),
+                HotkeyActionId::MediaSeekBack => {
+                    GlobalChordEngine::send_media_seek(false, self.state.settings.media_seek_seconds)
+                }
+                HotkeyActionId::MediaSeekForward => {
+                    GlobalChordEngine::send_media_seek(true, self.state.settings.media_seek_seconds)
+                }
+                HotkeyActionId::VolumeUp => self.adjust_volume_step(1),
+                HotkeyActionId::VolumeDown => self.adjust_volume_step(-1),
+                HotkeyActionId::VolumeMute => {
+                    let m = Win32Shell::toggle_master_mute();
+                    self.topbar_state.volume_muted = m;
+                    self.audio_pop_state.master_muted = m;
+                    self.mark_all_dirty();
+                }
                 HotkeyActionId::TakeScreenshot => self.take_screenshot_action(),
                 HotkeyActionId::ToggleScreenRecord => self.toggle_screen_recorder(),
+                HotkeyActionId::OpenRecordingsFolder => ScreenRecorder::open_recordings_folder(),
+                HotkeyActionId::ToggleClipboardHistory => self.toggle_clipboard_popover(),
+                HotkeyActionId::PickScreenColor => self.pick_screen_color_action(),
+                HotkeyActionId::ToggleFocusTimer => self.toggle_focus_timer(),
                 HotkeyActionId::ToggleKeepAwake => self.toggle_keep_awake(),
-                HotkeyActionId::OpenTerminal => Self::open_terminal_action(),
-                HotkeyActionId::OpenCmd => Self::open_cmd_action(),
-                HotkeyActionId::ToggleSwitcher => self.toggle_switcher(),
-                HotkeyActionId::ToggleSystemMonitor => self.toggle_health_popover(),
-                HotkeyActionId::ToggleNetworkPopover => self.toggle_network_popover(),
-                HotkeyActionId::ToggleAudioPopover => self.toggle_audio_popover(),
+                HotkeyActionId::ToggleDoNotDisturb => {
+                    self.notif_state.do_not_disturb = !self.notif_state.do_not_disturb;
+                    self.mark_all_dirty();
+                }
                 HotkeyActionId::CloseActiveTab => GlobalChordEngine::send_close_active_tab(),
                 HotkeyActionId::CloseActiveWindow => {
                     if self.last_external_fg_hwnd != 0 {
@@ -4529,18 +4729,54 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                     let hwnds = self.all_zly_hwnds();
                     Win32Shell::minimize_all_user_windows(&hwnds);
                 }
-                HotkeyActionId::EmergencyQuit => self.quit_shell(event_loop),
+                HotkeyActionId::SnapWindowLeft => {
+                    if self.last_external_fg_hwnd != 0 {
+                        Win32Shell::snap_window(self.last_external_fg_hwnd, WindowSnapMode::LeftHalf, 8);
+                    }
+                }
+                HotkeyActionId::SnapWindowRight => {
+                    if self.last_external_fg_hwnd != 0 {
+                        Win32Shell::snap_window(self.last_external_fg_hwnd, WindowSnapMode::RightHalf, 8);
+                    }
+                }
+                HotkeyActionId::SnapWindowMax => {
+                    if self.last_external_fg_hwnd != 0 {
+                        Win32Shell::snap_window(self.last_external_fg_hwnd, WindowSnapMode::Maximize, 8);
+                    }
+                }
+                HotkeyActionId::LaunchAppSlot1 => self.launch_app_slot(0),
+                HotkeyActionId::LaunchAppSlot2 => self.launch_app_slot(1),
+                HotkeyActionId::LaunchAppSlot3 => self.launch_app_slot(2),
+                HotkeyActionId::LaunchAppSlot4 => self.launch_app_slot(3),
+                HotkeyActionId::LaunchAppSlot5 => self.launch_app_slot(4),
+                HotkeyActionId::LaunchAppSlot6 => self.launch_app_slot(5),
             },
+            ZlyUserEvent::ChordPreview(chord) => {
+                if self.settings_win_state.recording_hotkey.is_some() {
+                    self.settings_win_state.recording_preview = Some(chord);
+                    self.settings_win_dirty = true;
+                    if let Some(sw) = &self.settings_win
+                        && sw.visible
+                    {
+                        sw.window.request_redraw();
+                    }
+                }
+            }
             ZlyUserEvent::ChordRecorded(chord) => {
                 let Some(target_action) = self.settings_win_state.recording_hotkey.take() else {
                     return;
                 };
+                self.settings_win_state.recording_preview = None;
                 self.chord_engine.set_recording(false);
                 if chord.is_empty() {
                     self.settings_win_dirty = true;
+                    if let Some(sw) = &self.settings_win
+                        && sw.visible
+                    {
+                        sw.window.request_redraw();
+                    }
                     return;
                 }
-                // Live conflict detection against ALL other Zly shortcuts!
                 if let Some(other) = self
                     .hotkeys
                     .iter()
@@ -4559,7 +4795,6 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                     }
                     return;
                 }
-                // Live warning if chord collides with critical OS/browser shortcuts
                 self.settings_win_state.hotkey_warning = chord.os_conflict_warning().map(|w| {
                     format!("Bound '{}' — Note: {}", chord.format_human(), w)
                 });
@@ -5068,6 +5303,58 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         Win32Shell::configure_shell_overlay_window(pm_hwnd, false);
         let pm_bundle = create_window_surface(&core, 14, pm_win, pm_hwnd, [8, tb_h_phys as i32]);
 
+        // 4m. Dedicated FPS & Frame-Time Telemetry Popover (slot 15)
+        let fp_w_phys = (FPS_W_LOGICAL * sf).round() as u32;
+        let fp_h_phys = (FPS_H_LOGICAL * sf).round() as u32;
+        let fp_x = (metrics.mon_x + metrics.mon_w as i32 - fp_w_phys as i32 - (260.0 * sf).round() as i32)
+            .max(metrics.mon_x + 8);
+        let fp_y = metrics.mon_y + tb_h_phys as i32 + (6.0 * sf).round() as i32;
+        let fp_win = Arc::new(
+            event_loop
+                .create_window(
+                    Window::default_attributes()
+                        .with_title("Zly FPS Telemetry")
+                        .with_inner_size(PhysicalSize::new(fp_w_phys, fp_h_phys))
+                        .with_decorations(false)
+                        .with_transparent(true)
+                        .with_visible(false)
+                        .with_resizable(false)
+                        .with_skip_taskbar(true)
+                        .with_no_redirection_bitmap(true),
+                )
+                .expect("create fps popover"),
+        );
+        fp_win.set_outer_position(PhysicalPosition::new(fp_x, fp_y));
+        let fp_hwnd = extract_hwnd(&fp_win);
+        Win32Shell::configure_shell_overlay_window(fp_hwnd, false);
+        let fp_bundle = create_window_surface(&core, 15, fp_win, fp_hwnd, [fp_x, fp_y]);
+
+        // 4n. Dedicated Clipboard History Popover (slot 16)
+        let cp_w_phys = (CLIP_W_LOGICAL * sf).round() as u32;
+        let cp_h_phys = (CLIP_H_LOGICAL * sf).round() as u32;
+        let cp_x = (metrics.mon_x + metrics.mon_w as i32 - cp_w_phys as i32 - (170.0 * sf).round() as i32)
+            .max(metrics.mon_x + 8);
+        let cp_y = metrics.mon_y + tb_h_phys as i32 + (6.0 * sf).round() as i32;
+        let cp_win = Arc::new(
+            event_loop
+                .create_window(
+                    Window::default_attributes()
+                        .with_title("Zly Clipboard")
+                        .with_inner_size(PhysicalSize::new(cp_w_phys, cp_h_phys))
+                        .with_decorations(false)
+                        .with_transparent(true)
+                        .with_visible(false)
+                        .with_resizable(false)
+                        .with_skip_taskbar(true)
+                        .with_no_redirection_bitmap(true),
+                )
+                .expect("create clipboard popover"),
+        );
+        cp_win.set_outer_position(PhysicalPosition::new(cp_x, cp_y));
+        let cp_hwnd = extract_hwnd(&cp_win);
+        Win32Shell::configure_shell_overlay_window(cp_hwnd, false);
+        let cp_bundle = create_window_surface(&core, 16, cp_win, cp_hwnd, [cp_x, cp_y]);
+
         // 5. Seed initial live behind-monitor backdrop ONCE into the single shared `GlassRenderer`!
         let seed_backdrop = zly_win32::LiveBackdropCapturer::new()
             .and_then(|mut cap| {
@@ -5085,16 +5372,20 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         // Initial running apps + system status + real Windows audio volume sync
         let zly_hwnds = [
             spot_hwnd, tb_hwnd, dock_hwnd, dm_hwnd, cc_hwnd, sw_hwnd, ctx_hwnd, wc_hwnd, go_hwnd,
-            notif_hwnd, swin_hwnd, np_hwnd, ap_hwnd, hp_hwnd, pm_hwnd,
+            notif_hwnd, swin_hwnd, np_hwnd, ap_hwnd, hp_hwnd, pm_hwnd, fp_hwnd, cp_hwnd,
         ];
         self.topbar_state.active_app = Win32Shell::foreground_app_name(&zly_hwnds);
         self.topbar_state.status = Win32Shell::system_status();
         self.topbar_state.health = self.health_sampler.sample();
         let init_gpu = self.nvml.as_ref().map(|n| n.sample()).unwrap_or_default();
         self.topbar_state.gpu = init_gpu.clone();
+        self.topbar_state.fps = self.fps_monitor.latest();
         self.topbar_state.ping = self.ping_monitor.latest();
+        self.topbar_state.app_slots = self.app_slots.clone();
+        self.topbar_state.focus_remaining_secs = self.focus_remaining_secs;
         self.health_pop_state.metrics = self.topbar_state.health;
         self.health_pop_state.gpu = init_gpu;
+        self.health_pop_state.disk = sample_system_disk();
         let (vol, muted) = Win32Shell::get_master_volume();
         self.topbar_state.volume_pct = (vol * 100.0).round() as u8;
         self.topbar_state.volume_muted = muted;
@@ -5244,6 +5535,8 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         self.audio_pop = Some(ap_bundle);
         self.health_pop = Some(hp_bundle);
         self.power_menu = Some(pm_bundle);
+        self.fps_pop = Some(fp_bundle);
+        self.clip_pop = Some(cp_bundle);
         if self.start_with_settings_open {
             self.show_settings_window();
         }
@@ -5357,29 +5650,42 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 }
             }
         }
-        // 0f. Live 1.0s System Hardware Telemetry Sampler (CPU%, RAM%, NVML GPU/VRAM/Temp/Fan/Power, Ping/Jitter, Recorder timer)
-        if !self.game_yield_active && self.last_health_poll.elapsed() >= Duration::from_secs(1) {
+        // 0f. Live Hardware, FPS, Ping, Recorder & Focus Timer Telemetry Sampler
+        let poll_ms = self.state.settings.telemetry_poll_ms.clamp(500, 2000) as u64;
+        if !self.game_yield_active && self.last_health_poll.elapsed() >= Duration::from_millis(poll_ms) {
             self.last_health_poll = Instant::now();
             let m = self.health_sampler.sample();
             let gpu = self.nvml.as_ref().map(|n| n.sample()).unwrap_or_default();
+            let fps = self.fps_monitor.latest();
             let ping = self.ping_monitor.latest();
             let rec_on = self.recorder.is_recording();
             let rec_secs = self.recorder.elapsed_secs();
 
             self.topbar_state.health = m;
             self.topbar_state.gpu = gpu.clone();
-            self.topbar_state.ping = ping;
+            self.topbar_state.fps = fps.clone();
+            self.topbar_state.ping = ping.clone();
             self.topbar_state.recording_active = rec_on;
             self.topbar_state.recording_secs = rec_secs;
 
             self.health_pop_state.metrics = m;
-            self.health_pop_state.gpu = gpu;
+            self.health_pop_state.gpu = gpu.clone();
+            self.health_pop_state.disk = sample_system_disk();
+
+            self.fps_pop_state.fps = fps;
+            self.fps_pop_state.health = m;
+            self.fps_pop_state.gpu = gpu;
+            self.fps_pop_state.ping = ping.clone();
+
             self.net_pop_state.ping = ping;
             self.net_pop_state.net_down_kbps = m.net_down_kbps;
             self.net_pop_state.net_up_kbps = m.net_up_kbps;
 
             if self.state.settings.show_topbar_health
+                || self.state.settings.show_topbar_fps
                 || self.state.settings.show_topbar_net
+                || self.state.settings.show_topbar_net_speed
+                || self.state.settings.clock_show_seconds
                 || rec_on
             {
                 self.topbar_dirty = true;
@@ -5387,8 +5693,36 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             if self.health_pop.as_ref().is_some_and(|w| w.visible) {
                 self.health_pop_dirty = true;
             }
+            if self.fps_pop.as_ref().is_some_and(|w| w.visible) {
+                self.fps_pop_dirty = true;
+            }
             if self.net_pop.as_ref().is_some_and(|w| w.visible) {
                 self.net_pop_dirty = true;
+            }
+        }
+        // 0f2. Pure Ring-3 Clipboard History watcher (350ms lightweight sequence-number check!)
+        if self.last_clip_poll.elapsed() >= Duration::from_millis(350) {
+            self.last_clip_poll = Instant::now();
+            if self.clipboard_history.poll() && self.clip_pop.as_ref().is_some_and(|w| w.visible) {
+                self.clip_pop_dirty = true;
+            }
+        }
+        // 0f3. Focus / Pomodoro Timer 1-second tick
+        if self.focus_running && self.last_focus_tick.elapsed() >= Duration::from_secs(1) {
+            self.last_focus_tick = Instant::now();
+            if self.focus_remaining_secs > 0 {
+                self.focus_remaining_secs -= 1;
+            }
+            self.topbar_state.focus_remaining_secs = self.focus_remaining_secs;
+            self.topbar_dirty = true;
+            if self.focus_remaining_secs == 0 {
+                self.focus_running = false;
+                self.topbar_state.focus_running = false;
+                self.push_zly_notification(CapturedNotification {
+                    app_name: "Focus Timer".to_owned(),
+                    title: "Focus Session Complete!".to_owned(),
+                    body: format!("{} minutes finished. Time for a short break.", self.state.settings.focus_timer_minutes),
+                });
             }
         }
         // 0g. 144Hz Smooth Drag for Standalone Zly Settings Window
@@ -5537,7 +5871,9 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                     || self.net_pop.as_ref().is_some_and(|w| w.visible)
                     || self.audio_pop.as_ref().is_some_and(|w| w.visible)
                     || self.health_pop.as_ref().is_some_and(|w| w.visible)
-                    || self.power_menu.as_ref().is_some_and(|w| w.visible));
+                    || self.power_menu.as_ref().is_some_and(|w| w.visible)
+                    || self.fps_pop.as_ref().is_some_and(|w| w.visible)
+                    || self.clip_pop.as_ref().is_some_and(|w| w.visible));
 
             if any_glass_visible
                 && let Some(frame) = self.state.backdrop_worker.take_latest()
@@ -5773,6 +6109,28 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 w.window.request_redraw();
             }
         }
+        if self.fps_pop.as_ref().is_some_and(|w| w.visible) {
+            if self.fps_pop_scale.step(dock_dt) | self.fps_pop_opacity.step(dock_dt) {
+                self.fps_pop_dirty = true;
+                extra_anim = true;
+            }
+            if self.fps_pop_dirty
+                && let Some(w) = &self.fps_pop
+            {
+                w.window.request_redraw();
+            }
+        }
+        if self.clip_pop.as_ref().is_some_and(|w| w.visible) {
+            if self.clip_pop_scale.step(dock_dt) | self.clip_pop_opacity.step(dock_dt) {
+                self.clip_pop_dirty = true;
+                extra_anim = true;
+            }
+            if self.clip_pop_dirty
+                && let Some(w) = &self.clip_pop
+            {
+                w.window.request_redraw();
+            }
+        }
         let _ = extra_anim;
 
         let live_glass_running = self.state.settings.any_live_glass()
@@ -5992,13 +6350,28 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                         match act {
                             SettingsWinAction::CloseWindow => {
                                 self.settings_win_state.recording_hotkey = None;
+                                self.settings_win_state.recording_preview = None;
                                 self.chord_engine.set_recording(false);
                                 if let Some(sw) = &mut self.settings_win {
                                     sw.set_shown(false);
                                 }
                             }
+                            SettingsWinAction::NavBack => {
+                                if self.settings_win_state.go_back() {
+                                    self.settings_win_dirty = true;
+                                }
+                            }
+                            SettingsWinAction::NavForward => {
+                                if self.settings_win_state.go_forward() {
+                                    self.settings_win_dirty = true;
+                                }
+                            }
                             SettingsWinAction::SelectSection(sec) => {
-                                self.settings_win_state.section = sec;
+                                self.settings_win_state.navigate_to(sec);
+                                self.settings_win_dirty = true;
+                            }
+                            SettingsWinAction::SelectShortcutCategory(cat) => {
+                                self.settings_win_state.shortcut_cat = cat;
                                 self.settings_win_dirty = true;
                             }
                             SettingsWinAction::SetUnifiedTheme(theme) => {
@@ -6105,9 +6478,92 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                 save_settings(&self.state.settings);
                                 self.mark_all_dirty();
                             }
+                            SettingsWinAction::ToggleTopBarCpu => {
+                                self.state.settings.show_topbar_cpu = !self.state.settings.show_topbar_cpu;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
                             SettingsWinAction::ToggleTopBarGpu => {
                                 self.state.settings.show_topbar_gpu = !self.state.settings.show_topbar_gpu;
                                 save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleTopBarRam => {
+                                self.state.settings.show_topbar_ram = !self.state.settings.show_topbar_ram;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleTopBarVram => {
+                                self.state.settings.show_topbar_vram = !self.state.settings.show_topbar_vram;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleTopBarGpuTemp => {
+                                self.state.settings.show_topbar_gpu_temp = !self.state.settings.show_topbar_gpu_temp;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleTopBarGpuPower => {
+                                self.state.settings.show_topbar_gpu_power = !self.state.settings.show_topbar_gpu_power;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleMonDisk => {
+                                self.state.settings.show_mon_disk = !self.state.settings.show_mon_disk;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::CycleTelemetryPollRate => {
+                                self.state.settings.telemetry_poll_ms = match self.state.settings.telemetry_poll_ms {
+                                    500 => 1000,
+                                    1000 => 2000,
+                                    _ => 500,
+                                };
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleTopBarFps => {
+                                self.state.settings.show_topbar_fps = !self.state.settings.show_topbar_fps;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleTopBarFpsValue => {
+                                self.state.settings.show_topbar_fps_value = !self.state.settings.show_topbar_fps_value;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleTopBarFps1Low => {
+                                self.state.settings.show_topbar_fps_1low = !self.state.settings.show_topbar_fps_1low;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleTopBarFpsFrameTime => {
+                                self.state.settings.show_topbar_fps_frametime = !self.state.settings.show_topbar_fps_frametime;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleFpsGraph => {
+                                self.state.settings.show_fps_graph = !self.state.settings.show_fps_graph;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleFpsLows => {
+                                self.state.settings.show_fps_lows = !self.state.settings.show_fps_lows;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleFpsStutters => {
+                                self.state.settings.show_fps_stutters = !self.state.settings.show_fps_stutters;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleFpsUsageStrip => {
+                                self.state.settings.show_fps_usage_strip = !self.state.settings.show_fps_usage_strip;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ResetFpsStats => {
+                                self.fps_monitor.reset_stats();
                                 self.mark_all_dirty();
                             }
                             SettingsWinAction::ToggleTopBarNet => {
@@ -6115,8 +6571,142 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                 save_settings(&self.state.settings);
                                 self.mark_all_dirty();
                             }
+                            SettingsWinAction::ToggleTopBarNetJitter => {
+                                self.state.settings.show_topbar_net_jitter = !self.state.settings.show_topbar_net_jitter;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleTopBarNetSpeed => {
+                                self.state.settings.show_topbar_net_speed = !self.state.settings.show_topbar_net_speed;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::CyclePingTarget => {
+                                self.state.settings.ping_target_idx = (self.state.settings.ping_target_idx + 1) % 3;
+                                self.ping_monitor.set_target(self.state.settings.ping_target_idx);
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleNetStutters => {
+                                self.state.settings.show_net_stutters = !self.state.settings.show_net_stutters;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleNetIp => {
+                                self.state.settings.show_net_ip = !self.state.settings.show_net_ip;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
                             SettingsWinAction::ToggleTopBarMedia => {
                                 self.state.settings.show_topbar_media = !self.state.settings.show_topbar_media;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleMediaPrevNext => {
+                                self.state.settings.show_media_prev_next = !self.state.settings.show_media_prev_next;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleMediaPlayPause => {
+                                self.state.settings.show_media_play_pause = !self.state.settings.show_media_play_pause;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleMediaSeekBtns => {
+                                self.state.settings.show_media_seek_btns = !self.state.settings.show_media_seek_btns;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::CycleMediaSeekSeconds => {
+                                self.state.settings.media_seek_seconds = match self.state.settings.media_seek_seconds {
+                                    5 => 10,
+                                    10 => 15,
+                                    15 => 30,
+                                    _ => 5,
+                                };
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::CycleAudioVolumeStep => {
+                                self.state.settings.audio_volume_step = match self.state.settings.audio_volume_step {
+                                    2 => 5,
+                                    5 => 10,
+                                    _ => 2,
+                                };
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleRecorderFps => {
+                                self.state.settings.recorder_fps = if self.state.settings.recorder_fps >= 60 { 30 } else { 60 };
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::CycleRecorderQuality => {
+                                self.state.settings.recorder_quality = (self.state.settings.recorder_quality + 1) % 3;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleRecorderCursor => {
+                                self.state.settings.recorder_cursor = !self.state.settings.recorder_cursor;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::OpenRecordingsFolder => {
+                                ScreenRecorder::open_recordings_folder();
+                            }
+                            SettingsWinAction::ToggleTopBarClipboard => {
+                                self.state.settings.show_topbar_clipboard = !self.state.settings.show_topbar_clipboard;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleTopBarColorPicker => {
+                                self.state.settings.show_topbar_color_picker = !self.state.settings.show_topbar_color_picker;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleTopBarFocusTimer => {
+                                self.state.settings.show_topbar_focus_timer = !self.state.settings.show_topbar_focus_timer;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::CycleFocusDuration => {
+                                self.state.settings.focus_timer_minutes = match self.state.settings.focus_timer_minutes {
+                                    15 => 25,
+                                    25 => 45,
+                                    45 => 60,
+                                    _ => 15,
+                                };
+                                self.focus_remaining_secs = self.state.settings.focus_timer_minutes as u64 * 60;
+                                self.topbar_state.focus_remaining_secs = self.focus_remaining_secs;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleAppSlotTopBar(idx) => {
+                                if let Some(sl) = self.app_slots.get_mut(idx) {
+                                    sl.show_in_topbar = !sl.show_in_topbar;
+                                    save_app_slots(&self.app_slots);
+                                    self.topbar_state.app_slots = self.app_slots.clone();
+                                    self.mark_all_dirty();
+                                }
+                            }
+                            SettingsWinAction::CycleAppSlotPreset(idx) => {
+                                if let Some(sl) = self.app_slots.get_mut(idx) {
+                                    cycle_app_slot_preset(sl);
+                                    save_app_slots(&self.app_slots);
+                                    self.topbar_state.app_slots = self.app_slots.clone();
+                                    self.mark_all_dirty();
+                                }
+                            }
+                            SettingsWinAction::LaunchAppSlotNow(idx) => {
+                                self.launch_app_slot(idx);
+                            }
+                            SettingsWinAction::ToggleClock24h => {
+                                self.state.settings.clock_24h = !self.state.settings.clock_24h;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleClockSeconds => {
+                                self.state.settings.clock_show_seconds = !self.state.settings.clock_show_seconds;
                                 save_settings(&self.state.settings);
                                 self.mark_all_dirty();
                             }
@@ -6230,12 +6820,14 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                             }
                             SettingsWinAction::StartRecordHotkey(action_id) => {
                                 self.settings_win_state.recording_hotkey = Some(action_id);
+                                self.settings_win_state.recording_preview = None;
                                 self.settings_win_state.hotkey_warning = None;
                                 self.chord_engine.set_recording(true);
                                 self.settings_win_dirty = true;
                             }
                             SettingsWinAction::ClearHotkey(action_id) => {
                                 self.settings_win_state.recording_hotkey = None;
+                                self.settings_win_state.recording_preview = None;
                                 self.chord_engine.set_recording(false);
                                 if let Some(b) = self.hotkeys.iter_mut().find(|b| b.action == action_id) {
                                     b.chord = KeyChord::new(Vec::new());
@@ -6334,6 +6926,24 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                             Some((cx - sw.pos_phys[0], cy - sw.pos_phys[1]));
                     }
                 }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Back,
+                    ..
+                } => {
+                    if self.settings_win_state.go_back() {
+                        self.settings_win_dirty = true;
+                    }
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Forward,
+                    ..
+                } => {
+                    if self.settings_win_state.go_forward() {
+                        self.settings_win_dirty = true;
+                    }
+                }
                 WindowEvent::KeyboardInput {
                     event:
                         KeyEvent {
@@ -6345,10 +6955,26 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 } => {
                     if self.settings_win_state.recording_hotkey.is_some() {
                         self.settings_win_state.recording_hotkey = None;
+                        self.settings_win_state.recording_preview = None;
                         self.chord_engine.set_recording(false);
                         self.settings_win_dirty = true;
                     } else if let Some(sw) = &mut self.settings_win {
                         sw.set_shown(false);
+                    }
+                }
+                WindowEvent::KeyboardInput {
+                    event:
+                        KeyEvent {
+                            logical_key: Key::Named(NamedKey::Backspace),
+                            state: ElementState::Pressed,
+                            ..
+                        },
+                    ..
+                } => {
+                    if self.settings_win_state.recording_hotkey.is_none()
+                        && self.settings_win_state.go_back()
+                    {
+                        self.settings_win_dirty = true;
                     }
                 }
                 WindowEvent::Resized(new_size) => {
@@ -6368,6 +6994,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                             sf,
                             &self.state.settings,
                             &self.hotkeys,
+                            &self.app_slots,
                             self.notif_state.do_not_disturb,
                             norm,
                             core.dcomp_supported,
@@ -6437,6 +7064,23 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                     self.net_pop_state.refresh();
                                     self.net_pop_dirty = true;
                                 }
+                            }
+                            NetworkAction::CopyLocalIp => {
+                                let ip = self.net_pop_state.local_ip.clone();
+                                let _ = Win32Platform::copy_text_to_clipboard(&ip);
+                                self.push_zly_notification(CapturedNotification {
+                                    app_name: "Zly Network".to_owned(),
+                                    title: format!("Copied Local IP: {ip}"),
+                                    body: "LAN IPv4 address copied to clipboard.".to_owned(),
+                                });
+                            }
+                            NetworkAction::CyclePingTarget => {
+                                self.state.settings.ping_target_idx =
+                                    (self.state.settings.ping_target_idx + 1) % 3;
+                                self.ping_monitor
+                                    .set_target(self.state.settings.ping_target_idx);
+                                save_settings(&self.state.settings);
+                                self.net_pop_dirty = true;
                             }
                             NetworkAction::OpenWindowsWifi => {
                                 if let Some(w) = &mut self.net_pop {
@@ -6696,7 +7340,8 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                 Win32Extras::open_task_manager();
                             }
                             HealthAction::OpenCustomize => {
-                                self.settings_win_state.section = SettingsSection::ModuleUi;
+                                self.settings_win_state
+                                    .navigate_to(SettingsSection::ModuleDetail(ModuleSubPage::Hardware));
                                 self.show_settings_window();
                             }
                         }
@@ -6735,6 +7380,184 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                         );
                         hp.render_and_present(core);
                         self.health_pop_dirty = false;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Route Dedicated FPS & Frame Telemetry Popover events (slot 15)
+        if self.fps_pop.as_ref().is_some_and(|w| w.window.id() == id) {
+            match event {
+                WindowEvent::Focused(false) => {
+                    if let Some(w) = &mut self.fps_pop {
+                        w.set_shown(false);
+                    }
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    if let Some(fp) = &self.fps_pop {
+                        let sf = fp.window.scale_factor() as f32;
+                        self.fps_pop_state.cursor_log =
+                            [position.x as f32 / sf, position.y as f32 / sf];
+                        self.fps_pop_state.hovered = true;
+                        self.fps_pop_dirty = true;
+                        fp.window.request_redraw();
+                    }
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    self.fps_pop_state.hovered = false;
+                    self.fps_pop_dirty = true;
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    let [lx, ly] = self.fps_pop_state.cursor_log;
+                    if let Some(act) = self.fps_pop_state.hit_test(lx, ly) {
+                        match act {
+                            FpsAction::ResetCounters => {
+                                self.fps_monitor.reset_stats();
+                                self.fps_pop_dirty = true;
+                            }
+                            FpsAction::OpenConfigure => {
+                                self.settings_win_state.navigate_to(
+                                    SettingsSection::ModuleDetail(ModuleSubPage::FpsTelemetry),
+                                );
+                                self.show_settings_window();
+                            }
+                        }
+                    }
+                }
+                WindowEvent::KeyboardInput {
+                    event: KeyEvent { logical_key: Key::Named(NamedKey::Escape), state: ElementState::Pressed, .. },
+                    ..
+                } => {
+                    if let Some(w) = &mut self.fps_pop {
+                        w.set_shown(false);
+                    }
+                }
+                WindowEvent::Resized(new_size) => {
+                    if let (Some(core), Some(w)) = (&self.gpu_core, &mut self.fps_pop) {
+                        if w.handle_resize(core, new_size) {
+                            self.fps_pop_dirty = true;
+                        }
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    if let (Some(core), Some(fp)) = (&mut self.gpu_core, &mut self.fps_pop) {
+                        let sf = fp.window.scale_factor() as f32;
+                        let metrics = Win32Shell::primary_monitor_metrics();
+                        let norm = Self::win_rect_norm_for(fp.pos_phys, fp.size_phys, metrics);
+                        let t = self.state.start_time.elapsed().as_secs_f32();
+                        self.fps_pop_state.build_scene(
+                            sf,
+                            &self.state.settings,
+                            norm,
+                            core.dcomp_supported,
+                            t,
+                            self.fps_pop_scale.value,
+                            self.fps_pop_opacity.value,
+                            &mut fp.scene,
+                        );
+                        fp.render_and_present(core);
+                        self.fps_pop_dirty = false;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Route Dedicated Clipboard History Popover events (slot 16)
+        if self.clip_pop.as_ref().is_some_and(|w| w.window.id() == id) {
+            match event {
+                WindowEvent::Focused(false) => {
+                    if let Some(w) = &mut self.clip_pop {
+                        w.set_shown(false);
+                    }
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    if let Some(cp) = &self.clip_pop {
+                        let sf = cp.window.scale_factor() as f32;
+                        self.clip_pop_state.cursor_log =
+                            [position.x as f32 / sf, position.y as f32 / sf];
+                        self.clip_pop_state.hovered = true;
+                        self.clip_pop_dirty = true;
+                        cp.window.request_redraw();
+                    }
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    self.clip_pop_state.hovered = false;
+                    self.clip_pop_dirty = true;
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    let [lx, ly] = self.clip_pop_state.cursor_log;
+                    if let Some(act) = self.clip_pop_state.hit_test(lx, ly) {
+                        match act {
+                            ClipboardAction::CopyEntry(idx) => {
+                                if let Some(entry) = self.clipboard_history.entries.get(idx).cloned() {
+                                    let _ = Win32Platform::copy_text_to_clipboard(&entry.text);
+                                    if let Some(w) = &mut self.clip_pop {
+                                        w.set_shown(false);
+                                    }
+                                    self.push_zly_notification(CapturedNotification {
+                                        app_name: "Clipboard".to_owned(),
+                                        title: "Copied to Clipboard".to_owned(),
+                                        body: entry.preview,
+                                    });
+                                }
+                            }
+                            ClipboardAction::TogglePin(idx) => {
+                                self.clipboard_history.toggle_pin(idx);
+                                self.clip_pop_dirty = true;
+                            }
+                            ClipboardAction::ClearUnpinned => {
+                                self.clipboard_history.clear_unpinned();
+                                self.clip_pop_dirty = true;
+                            }
+                        }
+                    }
+                }
+                WindowEvent::KeyboardInput {
+                    event: KeyEvent { logical_key: Key::Named(NamedKey::Escape), state: ElementState::Pressed, .. },
+                    ..
+                } => {
+                    if let Some(w) = &mut self.clip_pop {
+                        w.set_shown(false);
+                    }
+                }
+                WindowEvent::Resized(new_size) => {
+                    if let (Some(core), Some(w)) = (&self.gpu_core, &mut self.clip_pop) {
+                        if w.handle_resize(core, new_size) {
+                            self.clip_pop_dirty = true;
+                        }
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    if let (Some(core), Some(cp)) = (&mut self.gpu_core, &mut self.clip_pop) {
+                        let sf = cp.window.scale_factor() as f32;
+                        let metrics = Win32Shell::primary_monitor_metrics();
+                        let norm = Self::win_rect_norm_for(cp.pos_phys, cp.size_phys, metrics);
+                        let t = self.state.start_time.elapsed().as_secs_f32();
+                        self.clip_pop_state.build_scene(
+                            sf,
+                            &self.state.settings,
+                            &self.clipboard_history.entries,
+                            norm,
+                            core.dcomp_supported,
+                            t,
+                            self.clip_pop_scale.value,
+                            self.clip_pop_opacity.value,
+                            &mut cp.scene,
+                        );
+                        cp.render_and_present(core);
+                        self.clip_pop_dirty = false;
                     }
                 }
                 _ => {}
@@ -7413,6 +8236,9 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                 self.audio_pop_state.master_muted = m;
                                 self.mark_all_dirty();
                             }
+                            TopBarAction::ToggleFocusTimer => {
+                                self.reset_focus_timer();
+                            }
                             _ => {}
                         }
                     }
@@ -7435,14 +8261,27 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                             TopBarAction::ToggleNetworkPopover => self.toggle_network_popover(),
                             TopBarAction::ToggleAudioPopover => self.toggle_audio_popover(),
                             TopBarAction::ToggleHealthPopover => self.toggle_health_popover(),
+                            TopBarAction::ToggleFpsPopover => self.toggle_fps_popover(),
+                            TopBarAction::ToggleClipboardPopover => self.toggle_clipboard_popover(),
+                            TopBarAction::PickScreenColor => self.pick_screen_color_action(),
+                            TopBarAction::ToggleFocusTimer => self.toggle_focus_timer(),
                             TopBarAction::ToggleSwitcher => self.toggle_switcher(),
                             TopBarAction::TakeScreenshot => self.take_screenshot_action(),
                             TopBarAction::ToggleScreenRecord => self.toggle_screen_recorder(),
                             TopBarAction::ToggleKeepAwake => self.toggle_keep_awake(),
                             TopBarAction::OpenTerminal => Self::open_terminal_action(),
                             TopBarAction::MediaPrev => Win32Extras::send_media_key(0),
+                            TopBarAction::MediaSeekBack => GlobalChordEngine::send_media_seek(
+                                false,
+                                self.state.settings.media_seek_seconds,
+                            ),
                             TopBarAction::MediaPlayPause => Win32Extras::send_media_key(1),
+                            TopBarAction::MediaSeekForward => GlobalChordEngine::send_media_seek(
+                                true,
+                                self.state.settings.media_seek_seconds,
+                            ),
                             TopBarAction::MediaNext => Win32Extras::send_media_key(2),
+                            TopBarAction::LaunchAppSlot(idx) => self.launch_app_slot(idx),
                             TopBarAction::ToggleDock => {
                                 self.state.settings.show_dock = !self.state.settings.show_dock;
                                 save_settings(&self.state.settings);
@@ -8656,6 +9495,8 @@ fn main() {
     let mut screenshot_network: Option<PathBuf> = None;
     let mut screenshot_audio: Option<PathBuf> = None;
     let mut screenshot_health: Option<PathBuf> = None;
+    let mut screenshot_fps: Option<PathBuf> = None;
+    let mut screenshot_clipboard: Option<PathBuf> = None;
     let mut screenshot_power: Option<PathBuf> = None;
     let mut screenshot_genie: Option<PathBuf> = None;
     let mut genie_progress_override: f32 = 0.55;
@@ -8726,6 +9567,14 @@ fn main() {
                 screenshot_health = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--screenshot-fps" if i + 1 < args.len() => {
+                screenshot_fps = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--screenshot-clipboard" if i + 1 < args.len() => {
+                screenshot_clipboard = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             "--screenshot-power" if i + 1 < args.len() => {
                 screenshot_power = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
@@ -8755,8 +9604,15 @@ fn main() {
             "--section" if i + 1 < args.len() => {
                 settings_section_override = match args[i + 1].as_str() {
                     "dock" | "1" => Some(SettingsSection::Dock),
-                    "topbar" | "2" => Some(SettingsSection::TopBar),
-                    "moduleui" | "modules" | "3" => Some(SettingsSection::ModuleUi),
+                    "modules" | "topbar" | "2" => Some(SettingsSection::ModulesHub),
+                    "hardware" => Some(SettingsSection::ModuleDetail(ModuleSubPage::Hardware)),
+                    "fps" => Some(SettingsSection::ModuleDetail(ModuleSubPage::FpsTelemetry)),
+                    "network" => Some(SettingsSection::ModuleDetail(ModuleSubPage::NetworkPing)),
+                    "media" => Some(SettingsSection::ModuleDetail(ModuleSubPage::MediaAudio)),
+                    "capture" => Some(SettingsSection::ModuleDetail(ModuleSubPage::CaptureStudio)),
+                    "dev" => Some(SettingsSection::ModuleDetail(ModuleSubPage::DevAnalyst)),
+                    "apps" => Some(SettingsSection::ModuleDetail(ModuleSubPage::AppShortcuts)),
+                    "clock" => Some(SettingsSection::ModuleDetail(ModuleSubPage::ClockBar)),
                     "shortcuts" | "keys" | "4" => Some(SettingsSection::Shortcuts),
                     "system" | "5" => Some(SettingsSection::System),
                     _ => Some(SettingsSection::Appearance),
@@ -8948,18 +9804,110 @@ fn main() {
         let h = (SETTINGS_H_LOGICAL * scale) as u32;
         let mut sw = SettingsWindowState::new();
         if let Some(sec) = settings_section_override {
-            sw.section = sec;
+            sw.navigate_to(sec);
         }
         let audit_hotkeys = load_hotkeys();
+        let audit_slots = load_app_slots();
         render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
             if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
                 renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
             }
             let mut scene = UiScene::default();
-            sw.build_scene(scale, &settings, &audit_hotkeys, false, [0.18, 0.14, 0.64, 0.72], false, 0.0, 1.0, 1.0, &mut scene);
+            sw.build_scene(scale, &settings, &audit_hotkeys, &audit_slots, false, [0.18, 0.14, 0.64, 0.72], false, 0.0, 1.0, 1.0, &mut scene);
             scene
         })
         .expect("render settings window audit PNG");
+        return;
+    }
+
+    // Offscreen visual audit: FPS & Frame-Time Telemetry Popover
+    if let Some(out_png) = screenshot_fps {
+        let scale = 2.0f32;
+        let w = (FPS_W_LOGICAL * scale) as u32;
+        let h = (FPS_H_LOGICAL * scale) as u32;
+        let mut sampler = SystemHealthSampler::new();
+        let nvml = NvmlSampler::try_new();
+        let mut fp = FpsPopoverState::new();
+        fp.health = sampler.sample();
+        fp.gpu = nvml.as_ref().map(|n| n.sample()).unwrap_or_default();
+        fp.fps = zly_win32::FpsTelemetry {
+            fps_avg: 164.2,
+            fps_1_low: 141.0,
+            fps_01_low: 118.4,
+            frame_time_ms: 6.1,
+            refresh_hz: 165.0,
+            stutters_count: 1,
+            dropped_frames: 0,
+            sparkline_ms: vec![
+                6.0, 6.1, 6.2, 5.9, 6.1, 6.4, 6.0, 6.1, 5.8, 6.2, 6.3, 6.1, 9.2, 6.4, 6.0, 6.1,
+                6.1, 5.9, 6.2, 6.0, 6.3, 6.1, 6.0, 6.2, 13.8, 6.5, 6.1, 6.0, 5.9, 6.1, 6.2, 6.1,
+                6.0, 6.2, 6.1, 6.0, 5.9, 6.3, 6.1, 6.0, 6.2, 6.1, 6.0, 6.1, 6.2, 5.9, 6.1, 6.1,
+            ],
+        };
+        fp.ping = zly_win32::PingTelemetry {
+            ping_ms: Some(14),
+            jitter_ms: Some(2),
+            min_ms: Some(12),
+            max_ms: Some(19),
+            packet_loss_pct: 0.0,
+            stutter_spikes: 0,
+            target_label: "1.1.1.1".to_owned(),
+            online: true,
+            history_ms: vec![14, 15, 13, 14, 16, 14],
+        };
+        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
+            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
+                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
+            }
+            let mut scene = UiScene::default();
+            fp.build_scene(scale, &settings, [0.58, 0.05, 0.28, 0.50], false, 0.0, 1.0, 1.0, &mut scene);
+            scene
+        })
+        .expect("render fps popover audit PNG");
+        return;
+    }
+
+    // Offscreen visual audit: Clipboard History Popover
+    if let Some(out_png) = screenshot_clipboard {
+        let scale = 2.0f32;
+        let w = (CLIP_W_LOGICAL * scale) as u32;
+        let h = (CLIP_H_LOGICAL * scale) as u32;
+        let mut cp = ClipboardPopoverState::new();
+        let entries = vec![
+            zly_win32::ClipboardEntry {
+                text: "cargo build --release && cargo test --workspace".into(),
+                preview: "cargo build --release && cargo test --workspace".into(),
+                chars: 47,
+                lines: 1,
+                pinned: true,
+                time_label: "02:04".into(),
+            },
+            zly_win32::ClipboardEntry {
+                text: "#18181C".into(),
+                preview: "#18181C".into(),
+                chars: 7,
+                lines: 1,
+                pinned: false,
+                time_label: "02:01".into(),
+            },
+            zly_win32::ClipboardEntry {
+                text: "https://github.com/Emirisr/Zly".into(),
+                preview: "https://github.com/Emirisr/Zly".into(),
+                chars: 30,
+                lines: 1,
+                pinned: false,
+                time_label: "01:55".into(),
+            },
+        ];
+        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
+            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
+                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
+            }
+            let mut scene = UiScene::default();
+            cp.build_scene(scale, &settings, &entries, [0.64, 0.05, 0.28, 0.48], false, 0.0, 1.0, 1.0, &mut scene);
+            scene
+        })
+        .expect("render clipboard popover audit PNG");
         return;
     }
 
@@ -8975,7 +9923,13 @@ fn main() {
         np.ping = zly_win32::PingTelemetry {
             ping_ms: Some(14),
             jitter_ms: Some(2),
+            min_ms: Some(12),
+            max_ms: Some(19),
+            packet_loss_pct: 0.0,
+            stutter_spikes: 0,
+            target_label: "1.1.1.1".to_owned(),
             online: true,
+            history_ms: vec![14, 15, 13, 14],
         };
         render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
             if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
@@ -9027,6 +9981,7 @@ fn main() {
         let mut hp = HealthPopoverState::new();
         hp.metrics = sampler.sample();
         hp.gpu = nvml.as_ref().map(|n| n.sample()).unwrap_or_default();
+        hp.disk = sample_system_disk();
         render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
             if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
                 renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
@@ -9071,10 +10026,20 @@ fn main() {
         tb.active_app = "Antigravity IDE".to_owned();
         tb.health = sampler.sample();
         tb.gpu = nvml.as_ref().map(|n| n.sample()).unwrap_or_default();
+        tb.fps = zly_win32::FpsTelemetry {
+            fps_avg: 165.0,
+            fps_1_low: 142.0,
+            fps_01_low: 121.0,
+            frame_time_ms: 6.1,
+            refresh_hz: 165.0,
+            ..Default::default()
+        };
         tb.ping = zly_win32::PingTelemetry {
             ping_ms: Some(14),
             jitter_ms: Some(2),
+            target_label: "1.1.1.1".to_owned(),
             online: true,
+            ..Default::default()
         };
         tb.hovered = true;
         tb.cursor_log = [log_w - 220.0, 14.0];
@@ -9475,12 +10440,18 @@ fn main() {
         .expect("create event loop");
     event_loop.set_control_flow(ControlFlow::Wait);
     let hotkeys = load_hotkeys();
+    let app_slots = load_app_slots();
+    let init_focus_secs = state.settings.focus_timer_minutes as u64 * 60;
+    let init_ping_target = state.settings.ping_target_idx;
     let proxy_chord = event_loop.create_proxy();
     let proxy_min = event_loop.create_proxy();
     let proxy_rclick = event_loop.create_proxy();
     let chord_engine = GlobalChordEngine::spawn(hotkeys.clone(), move |ev| match ev {
         ChordHookEvent::Triggered(act) => {
             let _ = proxy_chord.send_event(ZlyUserEvent::ChordAction(act));
+        }
+        ChordHookEvent::RecordingPreview(chord) => {
+            let _ = proxy_chord.send_event(ZlyUserEvent::ChordPreview(chord));
         }
         ChordHookEvent::Recorded(chord) => {
             let _ = proxy_chord.send_event(ZlyUserEvent::ChordRecorded(chord));
@@ -9512,8 +10483,15 @@ fn main() {
         minimize_hook,
         desktop_rclick_hook,
         nvml: NvmlSampler::try_new(),
-        ping_monitor: PingMonitor::spawn(),
+        fps_monitor: FpsMonitor::spawn(),
+        ping_monitor: PingMonitor::spawn(init_ping_target),
         recorder: ScreenRecorder::new(),
+        clipboard_history: ClipboardHistory::new(),
+        app_slots,
+        focus_running: false,
+        focus_remaining_secs: init_focus_secs,
+        last_focus_tick: Instant::now(),
+        last_clip_poll: Instant::now(),
         last_monitor_frame: None,
         last_window_rects: HashMap::with_capacity(32),
         last_genie_hwnd: (0, Instant::now() - Duration::from_secs(5)),
@@ -9574,6 +10552,16 @@ fn main() {
         power_menu_scale: Spring::new(1.0, SpringParams::FLUID),
         power_menu_opacity: Spring::new(1.0, SpringParams::SNAPPY),
         power_menu_dirty: true,
+        fps_pop: None,
+        fps_pop_state: FpsPopoverState::new(),
+        fps_pop_scale: Spring::new(1.0, SpringParams::FLUID),
+        fps_pop_opacity: Spring::new(1.0, SpringParams::SNAPPY),
+        fps_pop_dirty: true,
+        clip_pop: None,
+        clip_pop_state: ClipboardPopoverState::new(),
+        clip_pop_scale: Spring::new(1.0, SpringParams::FLUID),
+        clip_pop_opacity: Spring::new(1.0, SpringParams::SNAPPY),
+        clip_pop_dirty: true,
         health_sampler: SystemHealthSampler::new(),
         last_health_poll: Instant::now(),
         last_desktop_rclick_phys: [240, 240],

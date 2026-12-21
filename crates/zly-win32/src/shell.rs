@@ -953,21 +953,53 @@ impl Win32Shell {
     /// width down toward the Dock) — drives Zly's optional `Adaptive App Harmony` Dock shelf!
     pub fn is_external_window_maximized(exclude_hwnds: &[isize]) -> bool {
         let metrics = Self::primary_monitor_metrics();
+        let is_shell_or_desktop = |hwnd: HWND| -> bool {
+            let cls = window_class_name(hwnd);
+            matches!(
+                cls.as_str(),
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "NotifyIconOverflowWindow"
+                    | "Windows.UI.Core.CoreWindow"
+                    | "ForegroundStaging"
+                    | "MultitaskingViewFrame"
+            )
+        };
         let fg = unsafe { GetForegroundWindow() };
+        // If the user explicitly clicked on empty Desktop (`Progman` / `WorkerW`),
+        // immediately return `false` unless a real maximized app is actually visible on top!
         let mut check_list = Vec::with_capacity(8);
-        if !fg.is_invalid() && !exclude_hwnds.contains(&(fg.0 as isize)) {
+        if !fg.is_invalid()
+            && !exclude_hwnds.contains(&(fg.0 as isize))
+            && !is_shell_or_desktop(fg)
+        {
             check_list.push(fg);
         }
         for app in Self::list_running_apps(exclude_hwnds) {
             if !app.is_minimized {
                 let h = HWND(app.hwnd as *mut _);
-                if !check_list.contains(&h) {
+                if !is_shell_or_desktop(h) && !check_list.contains(&h) {
                     check_list.push(h);
                 }
             }
         }
         for hwnd in check_list {
             if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+                continue;
+            }
+            let mut cloaked: u32 = 0;
+            if unsafe {
+                DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAKED,
+                    &mut cloaked as *mut _ as *mut _,
+                    std::mem::size_of::<u32>() as u32,
+                )
+                .is_ok()
+            } && cloaked != 0
+            {
                 continue;
             }
             if unsafe { IsZoomed(hwnd).as_bool() } {

@@ -309,11 +309,40 @@ pub struct UserSettings {
     pub show_topbar_date: bool,
     /// Modular Top Bar widgets (ALL individually customizable in Zly Settings!):
     pub show_topbar_health: bool,
+    pub show_topbar_cpu: bool,
     pub show_topbar_gpu: bool,
+    pub show_topbar_ram: bool,
+    pub show_topbar_vram: bool,
+    pub show_topbar_gpu_temp: bool,
+    pub show_topbar_gpu_power: bool,
+    pub show_topbar_fps: bool,
+    pub show_topbar_fps_value: bool,
+    pub show_topbar_fps_1low: bool,
+    pub show_topbar_fps_frametime: bool,
+    pub show_fps_hud_overlay: bool,
+    pub show_fps_graph: bool,
+    pub show_fps_lows: bool,
+    pub show_fps_stutters: bool,
+    pub show_fps_usage_strip: bool,
     pub show_topbar_net: bool,
+    pub show_topbar_net_jitter: bool,
+    pub show_topbar_net_speed: bool,
+    pub ping_target_idx: u8,
     pub show_topbar_media: bool,
+    pub show_media_prev_next: bool,
+    pub show_media_play_pause: bool,
+    pub show_media_seek_btns: bool,
+    pub media_seek_seconds: u8,
+    pub audio_volume_step: u8,
     pub show_topbar_screenshot: bool,
     pub show_topbar_recorder: bool,
+    pub recorder_fps: u8,
+    pub recorder_quality: u8,
+    pub recorder_cursor: bool,
+    pub show_topbar_clipboard: bool,
+    pub show_topbar_color_picker: bool,
+    pub show_topbar_focus_timer: bool,
+    pub focus_timer_minutes: u8,
     pub show_topbar_keep_awake: bool,
     pub show_topbar_terminal: bool,
     pub show_topbar_mixer_icon: bool,
@@ -322,15 +351,21 @@ pub struct UserSettings {
     pub show_topbar_switcher: bool,
     pub show_topbar_search: bool,
     pub show_topbar_dock_btn: bool,
+    pub clock_24h: bool,
+    pub clock_show_seconds: bool,
+    pub telemetry_poll_ms: u16,
     /// Modular sub-UI toggles INSIDE System Monitor popover:
     pub show_mon_cpu: bool,
     pub show_mon_gpu: bool,
     pub show_mon_vram: bool,
     pub show_mon_ram: bool,
     pub show_mon_temps_fan: bool,
+    pub show_mon_disk: bool,
     /// Modular sub-UI toggles INSIDE Network & Ping popover:
     pub show_net_speed: bool,
     pub show_net_ping: bool,
+    pub show_net_stutters: bool,
+    pub show_net_ip: bool,
     pub show_net_wifi_list: bool,
     pub show_net_bluetooth: bool,
     /// Keep Screen Awake active state (strictly serious wording — ZERO silly labels!).
@@ -381,11 +416,40 @@ impl Default for UserSettings {
             show_topbar_battery: true,
             show_topbar_date: true,
             show_topbar_health: true,
+            show_topbar_cpu: true,
             show_topbar_gpu: true,
+            show_topbar_ram: true,
+            show_topbar_vram: false,
+            show_topbar_gpu_temp: false,
+            show_topbar_gpu_power: false,
+            show_topbar_fps: true,
+            show_topbar_fps_value: true,
+            show_topbar_fps_1low: false,
+            show_topbar_fps_frametime: false,
+            show_fps_hud_overlay: false,
+            show_fps_graph: true,
+            show_fps_lows: true,
+            show_fps_stutters: true,
+            show_fps_usage_strip: true,
             show_topbar_net: false,
+            show_topbar_net_jitter: false,
+            show_topbar_net_speed: false,
+            ping_target_idx: 0,
             show_topbar_media: true,
+            show_media_prev_next: true,
+            show_media_play_pause: true,
+            show_media_seek_btns: false,
+            media_seek_seconds: 10,
+            audio_volume_step: 5,
             show_topbar_screenshot: true,
             show_topbar_recorder: true,
+            recorder_fps: 30,
+            recorder_quality: 0,
+            recorder_cursor: true,
+            show_topbar_clipboard: true,
+            show_topbar_color_picker: true,
+            show_topbar_focus_timer: false,
+            focus_timer_minutes: 25,
             show_topbar_keep_awake: false,
             show_topbar_terminal: false,
             show_topbar_mixer_icon: true,
@@ -394,13 +458,19 @@ impl Default for UserSettings {
             show_topbar_switcher: true,
             show_topbar_search: false,
             show_topbar_dock_btn: false,
+            clock_24h: true,
+            clock_show_seconds: false,
+            telemetry_poll_ms: 1000,
             show_mon_cpu: true,
             show_mon_gpu: true,
             show_mon_vram: true,
             show_mon_ram: true,
             show_mon_temps_fan: true,
+            show_mon_disk: true,
             show_net_speed: true,
             show_net_ping: true,
+            show_net_stutters: true,
+            show_net_ip: true,
             show_net_wifi_list: true,
             show_net_bluetooth: true,
             keep_awake_enabled: false,
@@ -552,11 +622,48 @@ pub fn load_settings() -> UserSettings {
                 "show_topbar_battery" => s.show_topbar_battery = b,
                 "show_topbar_date" => s.show_topbar_date = b,
                 "show_topbar_health" => s.show_topbar_health = b,
+                "show_topbar_cpu" => s.show_topbar_cpu = b,
                 "show_topbar_gpu" => s.show_topbar_gpu = b,
+                "show_topbar_ram" => s.show_topbar_ram = b,
+                "show_topbar_vram" => s.show_topbar_vram = b,
+                "show_topbar_gpu_temp" => s.show_topbar_gpu_temp = b,
+                "show_topbar_gpu_power" => s.show_topbar_gpu_power = b,
+                "show_topbar_fps" => s.show_topbar_fps = b,
+                "show_topbar_fps_value" => s.show_topbar_fps_value = b,
+                "show_topbar_fps_1low" => s.show_topbar_fps_1low = b,
+                "show_topbar_fps_frametime" => s.show_topbar_fps_frametime = b,
+                "show_fps_hud_overlay" => s.show_fps_hud_overlay = b,
+                "show_fps_graph" => s.show_fps_graph = b,
+                "show_fps_lows" => s.show_fps_lows = b,
+                "show_fps_stutters" => s.show_fps_stutters = b,
+                "show_fps_usage_strip" => s.show_fps_usage_strip = b,
                 "show_topbar_net" => s.show_topbar_net = b,
+                "show_topbar_net_jitter" => s.show_topbar_net_jitter = b,
+                "show_topbar_net_speed" => s.show_topbar_net_speed = b,
+                "ping_target_idx" => s.ping_target_idx = v.trim().parse::<u8>().unwrap_or(0).min(2),
                 "show_topbar_media" => s.show_topbar_media = b,
+                "show_media_prev_next" => s.show_media_prev_next = b,
+                "show_media_play_pause" => s.show_media_play_pause = b,
+                "show_media_seek_btns" => s.show_media_seek_btns = b,
+                "media_seek_seconds" => {
+                    s.media_seek_seconds = v.trim().parse::<u8>().unwrap_or(10).clamp(5, 60)
+                }
+                "audio_volume_step" => {
+                    s.audio_volume_step = v.trim().parse::<u8>().unwrap_or(5).clamp(1, 20)
+                }
                 "show_topbar_screenshot" => s.show_topbar_screenshot = b,
                 "show_topbar_recorder" => s.show_topbar_recorder = b,
+                "recorder_fps" => s.recorder_fps = if v.trim() == "60" { 60 } else { 30 },
+                "recorder_quality" => {
+                    s.recorder_quality = v.trim().parse::<u8>().unwrap_or(0).min(2)
+                }
+                "recorder_cursor" => s.recorder_cursor = b,
+                "show_topbar_clipboard" => s.show_topbar_clipboard = b,
+                "show_topbar_color_picker" => s.show_topbar_color_picker = b,
+                "show_topbar_focus_timer" => s.show_topbar_focus_timer = b,
+                "focus_timer_minutes" => {
+                    s.focus_timer_minutes = v.trim().parse::<u8>().unwrap_or(25).clamp(5, 120)
+                }
                 "show_topbar_keep_awake" => s.show_topbar_keep_awake = b,
                 "show_topbar_terminal" => s.show_topbar_terminal = b,
                 "show_topbar_mixer_icon" => s.show_topbar_mixer_icon = b,
@@ -565,13 +672,21 @@ pub fn load_settings() -> UserSettings {
                 "show_topbar_switcher" => s.show_topbar_switcher = b,
                 "show_topbar_search" => s.show_topbar_search = b,
                 "show_topbar_dock_btn" => s.show_topbar_dock_btn = b,
+                "clock_24h" => s.clock_24h = b,
+                "clock_show_seconds" => s.clock_show_seconds = b,
+                "telemetry_poll_ms" => {
+                    s.telemetry_poll_ms = v.trim().parse::<u16>().unwrap_or(1000).clamp(500, 2000)
+                }
                 "show_mon_cpu" => s.show_mon_cpu = b,
                 "show_mon_gpu" => s.show_mon_gpu = b,
                 "show_mon_vram" => s.show_mon_vram = b,
                 "show_mon_ram" => s.show_mon_ram = b,
                 "show_mon_temps_fan" => s.show_mon_temps_fan = b,
+                "show_mon_disk" => s.show_mon_disk = b,
                 "show_net_speed" => s.show_net_speed = b,
                 "show_net_ping" => s.show_net_ping = b,
+                "show_net_stutters" => s.show_net_stutters = b,
+                "show_net_ip" => s.show_net_ip = b,
                 "show_net_wifi_list" => s.show_net_wifi_list = b,
                 "show_net_bluetooth" => s.show_net_bluetooth = b,
                 "show_hidden" => s.show_hidden = b,
@@ -595,8 +710,8 @@ pub fn save_settings(s: &UserSettings) {
     let _ = fs::create_dir_all(&dir);
     let hidden_joined = s.hidden_pinned_apps.join("|");
     let b = |v: bool| if v { 1 } else { 0 };
-    let body = format!(
-        "settings_version=11\nsquircle_icons={}\nglass_mode={}\nliquid_percent={}\ndock_liquid_percent={}\npopover_glass_percent={}\nsurface_theme={}\ndock_theme={}\ndock_style={}\ndock_app_harmony={}\ndock_bottom_gap={}\ndock_capsule_height={}\ndock_icon_size={}\ndock_mag_enabled={}\ndock_magnification={}\ndock_mag_spread={}\ndock_mag_lift={}\nshow_dock_spotlight={}\nshow_dock_settings={}\nshow_dock_tooltips={}\nreserve_dock_work_area={}\nhidden_pinned_apps={}\ntopbar_glass_percent={}\nshow_topbar_battery={}\nshow_topbar_date={}\nshow_topbar_health={}\nshow_topbar_gpu={}\nshow_topbar_net={}\nshow_topbar_media={}\nshow_topbar_screenshot={}\nshow_topbar_recorder={}\nshow_topbar_keep_awake={}\nshow_topbar_terminal={}\nshow_topbar_mixer_icon={}\nshow_topbar_wifi={}\nshow_topbar_volume={}\nshow_topbar_switcher={}\nshow_topbar_search={}\nshow_topbar_dock_btn={}\nshow_mon_cpu={}\nshow_mon_gpu={}\nshow_mon_vram={}\nshow_mon_ram={}\nshow_mon_temps_fan={}\nshow_net_speed={}\nshow_net_ping={}\nshow_net_wifi_list={}\nshow_net_bluetooth={}\nshow_hidden={}\nshow_topbar={}\nshow_dock={}\nhide_native_taskbar={}\nblock_windows_snap_bar={}\nstyle_external_windows={}\nenable_desktop_context_menu={}\nenable_genie_animation={}\nenable_zly_notifications={}\n",
+    let mut body = format!(
+        "settings_version=12\nsquircle_icons={}\nglass_mode={}\nliquid_percent={}\ndock_liquid_percent={}\npopover_glass_percent={}\nsurface_theme={}\ndock_theme={}\ndock_style={}\ndock_app_harmony={}\ndock_bottom_gap={}\ndock_capsule_height={}\ndock_icon_size={}\ndock_mag_enabled={}\ndock_magnification={}\ndock_mag_spread={}\ndock_mag_lift={}\nshow_dock_spotlight={}\nshow_dock_settings={}\nshow_dock_tooltips={}\nreserve_dock_work_area={}\nhidden_pinned_apps={}\ntopbar_glass_percent={}\nshow_topbar_battery={}\nshow_topbar_date={}\nshow_topbar_health={}\nshow_topbar_gpu={}\nshow_topbar_net={}\nshow_topbar_media={}\nshow_topbar_screenshot={}\nshow_topbar_recorder={}\nshow_topbar_keep_awake={}\nshow_topbar_terminal={}\nshow_topbar_mixer_icon={}\nshow_topbar_wifi={}\nshow_topbar_volume={}\nshow_topbar_switcher={}\nshow_topbar_search={}\nshow_topbar_dock_btn={}\nshow_mon_cpu={}\nshow_mon_gpu={}\nshow_mon_vram={}\nshow_mon_ram={}\nshow_mon_temps_fan={}\nshow_net_speed={}\nshow_net_ping={}\nshow_net_wifi_list={}\nshow_net_bluetooth={}\nshow_hidden={}\nshow_topbar={}\nshow_dock={}\nhide_native_taskbar={}\nblock_windows_snap_bar={}\nstyle_external_windows={}\nenable_desktop_context_menu={}\nenable_genie_animation={}\nenable_zly_notifications={}\n",
         b(s.squircle_icons),
         s.glass_mode.as_u8(),
         s.liquid_percent,
@@ -654,7 +769,123 @@ pub fn save_settings(s: &UserSettings) {
         b(s.enable_genie_animation),
         b(s.enable_zly_notifications),
     );
+    body.push_str(&format!(
+        "show_topbar_cpu={}\nshow_topbar_ram={}\nshow_topbar_vram={}\nshow_topbar_gpu_temp={}\nshow_topbar_gpu_power={}\nshow_topbar_fps={}\nshow_topbar_fps_value={}\nshow_topbar_fps_1low={}\nshow_topbar_fps_frametime={}\nshow_fps_hud_overlay={}\nshow_fps_graph={}\nshow_fps_lows={}\nshow_fps_stutters={}\nshow_fps_usage_strip={}\nshow_topbar_net_jitter={}\nshow_topbar_net_speed={}\nping_target_idx={}\nshow_media_prev_next={}\nshow_media_play_pause={}\nshow_media_seek_btns={}\nmedia_seek_seconds={}\naudio_volume_step={}\nrecorder_fps={}\nrecorder_quality={}\nrecorder_cursor={}\nshow_topbar_clipboard={}\nshow_topbar_color_picker={}\nshow_topbar_focus_timer={}\nfocus_timer_minutes={}\nclock_24h={}\nclock_show_seconds={}\ntelemetry_poll_ms={}\nshow_mon_disk={}\nshow_net_stutters={}\nshow_net_ip={}\n",
+        b(s.show_topbar_cpu),
+        b(s.show_topbar_ram),
+        b(s.show_topbar_vram),
+        b(s.show_topbar_gpu_temp),
+        b(s.show_topbar_gpu_power),
+        b(s.show_topbar_fps),
+        b(s.show_topbar_fps_value),
+        b(s.show_topbar_fps_1low),
+        b(s.show_topbar_fps_frametime),
+        b(s.show_fps_hud_overlay),
+        b(s.show_fps_graph),
+        b(s.show_fps_lows),
+        b(s.show_fps_stutters),
+        b(s.show_fps_usage_strip),
+        b(s.show_topbar_net_jitter),
+        b(s.show_topbar_net_speed),
+        s.ping_target_idx,
+        b(s.show_media_prev_next),
+        b(s.show_media_play_pause),
+        b(s.show_media_seek_btns),
+        s.media_seek_seconds,
+        s.audio_volume_step,
+        s.recorder_fps,
+        s.recorder_quality,
+        b(s.recorder_cursor),
+        b(s.show_topbar_clipboard),
+        b(s.show_topbar_color_picker),
+        b(s.show_topbar_focus_timer),
+        s.focus_timer_minutes,
+        b(s.clock_24h),
+        b(s.clock_show_seconds),
+        s.telemetry_poll_ms,
+        b(s.show_mon_disk),
+        b(s.show_net_stutters),
+        b(s.show_net_ip),
+    ));
     let _ = fs::write(dir.join("settings.txt"), body);
+}
+
+#[derive(Debug, Clone)]
+pub struct CustomAppSlot {
+    pub show_in_topbar: bool,
+    pub label: String,
+    pub command: String,
+}
+
+pub const APP_SLOT_PRESETS: [(&str, &str); 10] = [
+    ("Terminal", "wt.exe"),
+    ("CMD", "cmd.exe"),
+    ("Explorer", "explorer.exe"),
+    ("Task Mgr", "taskmgr.exe"),
+    ("Calc", "calc.exe"),
+    ("Notepad", "notepad.exe"),
+    ("Chrome", "chrome.exe"),
+    ("VS Code", "code"),
+    ("Snip", "ms-screenclip:"),
+    ("Control", "control.exe"),
+];
+
+pub fn default_app_slots() -> Vec<CustomAppSlot> {
+    vec![
+        CustomAppSlot { show_in_topbar: false, label: "Terminal".into(), command: "wt.exe".into() },
+        CustomAppSlot { show_in_topbar: false, label: "CMD".into(), command: "cmd.exe".into() },
+        CustomAppSlot { show_in_topbar: false, label: "Explorer".into(), command: "explorer.exe".into() },
+        CustomAppSlot { show_in_topbar: false, label: "Task Mgr".into(), command: "taskmgr.exe".into() },
+        CustomAppSlot { show_in_topbar: false, label: "Calc".into(), command: "calc.exe".into() },
+        CustomAppSlot { show_in_topbar: false, label: "Notepad".into(), command: "notepad.exe".into() },
+    ]
+}
+
+pub fn load_app_slots() -> Vec<CustomAppSlot> {
+    let mut slots = default_app_slots();
+    let path = config_dir().join("app_slots.txt");
+    let Ok(content) = fs::read_to_string(path) else {
+        return slots;
+    };
+    for (idx, line) in content.lines().enumerate() {
+        if idx >= slots.len() {
+            break;
+        }
+        let parts: Vec<&str> = line.split('|').collect();
+        if parts.len() >= 3 {
+            slots[idx] = CustomAppSlot {
+                show_in_topbar: parts[0].trim() == "1",
+                label: parts[1].trim().to_owned(),
+                command: parts[2].trim().to_owned(),
+            };
+        }
+    }
+    slots
+}
+
+pub fn save_app_slots(slots: &[CustomAppSlot]) {
+    let dir = config_dir();
+    let _ = fs::create_dir_all(&dir);
+    let mut out = String::new();
+    for sl in slots {
+        out.push_str(&format!(
+            "{}|{}|{}\n",
+            if sl.show_in_topbar { 1 } else { 0 },
+            sl.label,
+            sl.command
+        ));
+    }
+    let _ = fs::write(dir.join("app_slots.txt"), out);
+}
+
+pub fn cycle_app_slot_preset(slot: &mut CustomAppSlot) {
+    let cur = APP_SLOT_PRESETS
+        .iter()
+        .position(|(_, cmd)| cmd.eq_ignore_ascii_case(&slot.command))
+        .unwrap_or(APP_SLOT_PRESETS.len() - 1);
+    let (lbl, cmd) = APP_SLOT_PRESETS[(cur + 1) % APP_SLOT_PRESETS.len()];
+    slot.label = lbl.to_owned();
+    slot.command = cmd.to_owned();
 }
 
 pub fn default_hotkeys() -> Vec<HotkeyBinding> {
