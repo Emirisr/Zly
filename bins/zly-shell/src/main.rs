@@ -40,7 +40,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, Modifiers, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::platform::windows::WindowAttributesExtWindows;
 use winit::window::{Window, WindowId};
 use zly_core::math::eval_math;
@@ -3848,6 +3848,57 @@ impl ZlyApp {
         self.mark_all_dirty();
     }
 
+    fn commit_recorded_hotkey(&mut self, target_action: HotkeyActionId, chord: KeyChord) {
+        self.settings_win_state.recording_preview = None;
+        self.chord_engine.set_recording(false);
+        if chord.is_empty() {
+            self.settings_win_dirty = true;
+            if let Some(sw) = &self.settings_win
+                && sw.visible
+            {
+                sw.window.request_redraw();
+            }
+            return;
+        }
+        if let Some(other) = self
+            .hotkeys
+            .iter()
+            .find(|b| b.action != target_action && b.chord == chord)
+        {
+            self.settings_win_state.hotkey_warning = Some(format!(
+                "Conflict: '{}' is already bound to {}",
+                chord.format_human(),
+                other.action.label()
+            ));
+            self.settings_win_dirty = true;
+            if let Some(sw) = &self.settings_win
+                && sw.visible
+            {
+                sw.window.request_redraw();
+            }
+            return;
+        }
+        self.settings_win_state.hotkey_warning = chord
+            .os_conflict_warning()
+            .map(|w| format!("Bound '{}' — Note: {}", chord.format_human(), w));
+        if let Some(slot) = self.hotkeys.iter_mut().find(|b| b.action == target_action) {
+            slot.chord = chord;
+        } else {
+            self.hotkeys.push(HotkeyBinding {
+                action: target_action,
+                chord,
+            });
+        }
+        save_hotkeys(&self.hotkeys);
+        self.chord_engine.update_bindings(self.hotkeys.clone());
+        self.settings_win_dirty = true;
+        if let Some(sw) = &self.settings_win
+            && sw.visible
+        {
+            sw.window.request_redraw();
+        }
+    }
+
     fn toggle_power_menu(&mut self, anchor_x_log: f32) {
         let was_open = self.power_menu.as_ref().is_some_and(|w| w.visible);
         self.close_all_top_popovers();
@@ -4928,54 +4979,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 let Some(target_action) = self.settings_win_state.recording_hotkey.take() else {
                     return;
                 };
-                self.settings_win_state.recording_preview = None;
-                self.chord_engine.set_recording(false);
-                if chord.is_empty() {
-                    self.settings_win_dirty = true;
-                    if let Some(sw) = &self.settings_win
-                        && sw.visible
-                    {
-                        sw.window.request_redraw();
-                    }
-                    return;
-                }
-                if let Some(other) = self
-                    .hotkeys
-                    .iter()
-                    .find(|b| b.action != target_action && b.chord == chord)
-                {
-                    self.settings_win_state.hotkey_warning = Some(format!(
-                        "Conflict: '{}' is already bound to {}",
-                        chord.format_human(),
-                        other.action.label()
-                    ));
-                    self.settings_win_dirty = true;
-                    if let Some(sw) = &self.settings_win
-                        && sw.visible
-                    {
-                        sw.window.request_redraw();
-                    }
-                    return;
-                }
-                self.settings_win_state.hotkey_warning = chord.os_conflict_warning().map(|w| {
-                    format!("Bound '{}' — Note: {}", chord.format_human(), w)
-                });
-                if let Some(slot) = self.hotkeys.iter_mut().find(|b| b.action == target_action) {
-                    slot.chord = chord;
-                } else {
-                    self.hotkeys.push(HotkeyBinding {
-                        action: target_action,
-                        chord,
-                    });
-                }
-                save_hotkeys(&self.hotkeys);
-                self.chord_engine.update_bindings(self.hotkeys.clone());
-                self.settings_win_dirty = true;
-                if let Some(sw) = &self.settings_win
-                    && sw.visible
-                {
-                    sw.window.request_redraw();
-                }
+                self.commit_recorded_hotkey(target_action, chord);
             }
             ZlyUserEvent::ExternalMinimizeStarted(hwnd_raw) => {
                 self.trigger_global_minimize_genie(hwnd_raw);
@@ -6614,51 +6618,14 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                     ..
                 } => {
                     let [lx, ly] = self.settings_win_state.cursor_log;
-                    // Right-click while recording ALWAYS commits & saves the pressed keys
-                    // (strictly excluding right-click itself!) — fallback in case winit receives it!
+                    // Right-click while recording commits & saves the pressed keys (excluding right-click!)
                     if let Some(target_action) = self.settings_win_state.recording_hotkey.take() {
                         let committed = self
                             .chord_engine
                             .commit_current_recording()
-                            .or_else(|| self.settings_win_state.recording_preview.clone());
-                        self.settings_win_state.recording_preview = None;
-                        self.chord_engine.set_recording(false);
-                        if let Some(chord) = committed
-                            && !chord.is_empty()
-                        {
-                            if let Some(other) = self
-                                .hotkeys
-                                .iter()
-                                .find(|b| b.action != target_action && b.chord == chord)
-                            {
-                                self.settings_win_state.hotkey_warning = Some(format!(
-                                    "Conflict: '{}' is already bound to {}",
-                                    chord.format_human(),
-                                    other.action.label()
-                                ));
-                            } else {
-                                self.settings_win_state.hotkey_warning =
-                                    chord.os_conflict_warning().map(|w| {
-                                        format!("Bound '{}' — Note: {}", chord.format_human(), w)
-                                    });
-                                if let Some(slot) =
-                                    self.hotkeys.iter_mut().find(|b| b.action == target_action)
-                                {
-                                    slot.chord = chord;
-                                } else {
-                                    self.hotkeys.push(HotkeyBinding {
-                                        action: target_action,
-                                        chord,
-                                    });
-                                }
-                                save_hotkeys(&self.hotkeys);
-                                self.chord_engine.update_bindings(self.hotkeys.clone());
-                            }
-                        }
-                        self.settings_win_dirty = true;
-                        if let Some(sw) = &self.settings_win {
-                            sw.window.request_redraw();
-                        }
+                            .or_else(|| self.settings_win_state.recording_preview.clone())
+                            .unwrap_or_else(|| KeyChord::new(Vec::new()));
+                        self.commit_recorded_hotkey(target_action, committed);
                         return;
                     }
                     // Right-click directly on any shortcut badge clears it to Unassigned!
@@ -6688,13 +6655,32 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 } => {
                     let [lx, ly] = self.settings_win_state.cursor_log;
                     let hit = self.settings_win_state.hit_test(lx, ly);
-                    if self.settings_win_state.recording_hotkey.is_some()
-                        && !matches!(hit, Some(SettingsWinAction::StartRecordHotkey(_)))
-                    {
-                        self.settings_win_state.recording_hotkey = None;
-                        self.settings_win_state.recording_preview = None;
-                        self.chord_engine.set_recording(false);
-                        self.settings_win_dirty = true;
+                    if self.settings_win_state.recording_hotkey.is_some() {
+                        let has_keys = self
+                            .settings_win_state
+                            .recording_preview
+                            .as_ref()
+                            .is_some_and(|c| !c.is_empty());
+                        if has_keys {
+                            // Left-click after pressing keys ALSO saves the chord cleanly!
+                            if let Some(target_action) =
+                                self.settings_win_state.recording_hotkey.take()
+                            {
+                                let committed = self
+                                    .chord_engine
+                                    .commit_current_recording()
+                                    .or_else(|| self.settings_win_state.recording_preview.clone())
+                                    .unwrap_or_else(|| KeyChord::new(Vec::new()));
+                                self.commit_recorded_hotkey(target_action, committed);
+                            }
+                            return;
+                        }
+                        if !matches!(hit, Some(SettingsWinAction::StartRecordHotkey(_))) {
+                            self.settings_win_state.recording_hotkey = None;
+                            self.settings_win_state.recording_preview = None;
+                            self.chord_engine.set_recording(false);
+                            self.settings_win_dirty = true;
+                        }
                     }
                     if let Some(act) = hit {
                         match act {
@@ -7397,31 +7383,34 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 WindowEvent::KeyboardInput {
                     event:
                         KeyEvent {
-                            logical_key: Key::Named(NamedKey::Escape),
+                            logical_key,
+                            physical_key,
                             state: ElementState::Pressed,
                             ..
                         },
                     ..
                 } => {
-                    if self.settings_win_state.recording_hotkey.is_some() {
-                        self.settings_win_state.recording_hotkey = None;
-                        self.settings_win_state.recording_preview = None;
-                        self.chord_engine.set_recording(false);
-                        self.settings_win_dirty = true;
-                    } else if let Some(sw) = &mut self.settings_win {
-                        sw.set_shown(false);
-                    }
-                }
-                WindowEvent::KeyboardInput {
-                    event:
-                        KeyEvent {
-                            logical_key: Key::Named(NamedKey::Backspace),
-                            state: ElementState::Pressed,
-                            ..
-                        },
-                    ..
-                } => {
-                    if self.settings_win_state.recording_hotkey.is_none()
+                    if logical_key == Key::Named(NamedKey::Escape) {
+                        if self.settings_win_state.recording_hotkey.is_some() {
+                            self.settings_win_state.recording_hotkey = None;
+                            self.settings_win_state.recording_preview = None;
+                            self.chord_engine.set_recording(false);
+                            self.settings_win_dirty = true;
+                        } else if let Some(sw) = &mut self.settings_win {
+                            sw.set_shown(false);
+                        }
+                    } else if self.settings_win_state.recording_hotkey.is_some() {
+                        if let PhysicalKey::Code(code) = physical_key
+                            && let Some(vk) = keycode_to_win32_vk(code)
+                            && let Some(ch) = self.chord_engine.push_recorded_vk(vk)
+                        {
+                            self.settings_win_state.recording_preview = Some(ch);
+                            self.settings_win_dirty = true;
+                            if let Some(sw) = &self.settings_win {
+                                sw.window.request_redraw();
+                            }
+                        }
+                    } else if logical_key == Key::Named(NamedKey::Backspace)
                         && self.settings_win_state.go_back()
                     {
                         self.settings_win_dirty = true;
@@ -9954,6 +9943,104 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             _ => {}
         }
     }
+}
+
+fn keycode_to_win32_vk(code: KeyCode) -> Option<u16> {
+    Some(match code {
+        KeyCode::KeyA => 0x41,
+        KeyCode::KeyB => 0x42,
+        KeyCode::KeyC => 0x43,
+        KeyCode::KeyD => 0x44,
+        KeyCode::KeyE => 0x45,
+        KeyCode::KeyF => 0x46,
+        KeyCode::KeyG => 0x47,
+        KeyCode::KeyH => 0x48,
+        KeyCode::KeyI => 0x49,
+        KeyCode::KeyJ => 0x4A,
+        KeyCode::KeyK => 0x4B,
+        KeyCode::KeyL => 0x4C,
+        KeyCode::KeyM => 0x4D,
+        KeyCode::KeyN => 0x4E,
+        KeyCode::KeyO => 0x4F,
+        KeyCode::KeyP => 0x50,
+        KeyCode::KeyQ => 0x51,
+        KeyCode::KeyR => 0x52,
+        KeyCode::KeyS => 0x53,
+        KeyCode::KeyT => 0x54,
+        KeyCode::KeyU => 0x55,
+        KeyCode::KeyV => 0x56,
+        KeyCode::KeyW => 0x57,
+        KeyCode::KeyX => 0x58,
+        KeyCode::KeyY => 0x59,
+        KeyCode::KeyZ => 0x5A,
+        KeyCode::Digit0 => 0x30,
+        KeyCode::Digit1 => 0x31,
+        KeyCode::Digit2 => 0x32,
+        KeyCode::Digit3 => 0x33,
+        KeyCode::Digit4 => 0x34,
+        KeyCode::Digit5 => 0x35,
+        KeyCode::Digit6 => 0x36,
+        KeyCode::Digit7 => 0x37,
+        KeyCode::Digit8 => 0x38,
+        KeyCode::Digit9 => 0x39,
+        KeyCode::F1 => 0x70,
+        KeyCode::F2 => 0x71,
+        KeyCode::F3 => 0x72,
+        KeyCode::F4 => 0x73,
+        KeyCode::F5 => 0x74,
+        KeyCode::F6 => 0x75,
+        KeyCode::F7 => 0x76,
+        KeyCode::F8 => 0x77,
+        KeyCode::F9 => 0x78,
+        KeyCode::F10 => 0x79,
+        KeyCode::F11 => 0x7A,
+        KeyCode::F12 => 0x7B,
+        KeyCode::ShiftLeft => 0xA0,
+        KeyCode::ShiftRight => 0xA1,
+        KeyCode::ControlLeft => 0xA2,
+        KeyCode::ControlRight => 0xA3,
+        KeyCode::AltLeft => 0xA4,
+        KeyCode::AltRight => 0xA5,
+        KeyCode::SuperLeft => 0x5B,
+        KeyCode::SuperRight => 0x5C,
+        KeyCode::Space => 0x20,
+        KeyCode::Enter | KeyCode::NumpadEnter => 0x0D,
+        KeyCode::Tab => 0x09,
+        KeyCode::Backspace => 0x08,
+        KeyCode::CapsLock => 0x14,
+        KeyCode::Backquote => 0xC0,
+        KeyCode::Minus => 0xBD,
+        KeyCode::Equal => 0xBB,
+        KeyCode::BracketLeft => 0xDB,
+        KeyCode::BracketRight => 0xDD,
+        KeyCode::Backslash => 0xDC,
+        KeyCode::Semicolon => 0xBA,
+        KeyCode::Quote => 0xDE,
+        KeyCode::Comma => 0xBC,
+        KeyCode::Period => 0xBE,
+        KeyCode::Slash => 0xBF,
+        KeyCode::Insert => 0x2D,
+        KeyCode::Delete => 0x2E,
+        KeyCode::Home => 0x24,
+        KeyCode::End => 0x23,
+        KeyCode::PageUp => 0x21,
+        KeyCode::PageDown => 0x22,
+        KeyCode::ArrowLeft => 0x25,
+        KeyCode::ArrowUp => 0x26,
+        KeyCode::ArrowRight => 0x27,
+        KeyCode::ArrowDown => 0x28,
+        KeyCode::Numpad0 => 0x60,
+        KeyCode::Numpad1 => 0x61,
+        KeyCode::Numpad2 => 0x62,
+        KeyCode::Numpad3 => 0x63,
+        KeyCode::Numpad4 => 0x64,
+        KeyCode::Numpad5 => 0x65,
+        KeyCode::Numpad6 => 0x66,
+        KeyCode::Numpad7 => 0x67,
+        KeyCode::Numpad8 => 0x68,
+        KeyCode::Numpad9 => 0x69,
+        _ => return None,
+    })
 }
 
 fn main() {

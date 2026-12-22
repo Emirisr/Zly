@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
@@ -367,10 +368,11 @@ impl GlobalChordEngine {
             .name("zly-chord-hotkeys".into())
             .spawn(move || unsafe {
                 tid_bg.store(GetCurrentThreadId(), Ordering::Release);
+                let hmod = GetModuleHandleW(None).ok().map(Into::into);
                 let kb_hook: HHOOK = match SetWindowsHookExW(
                     WH_KEYBOARD_LL,
                     Some(chord_ll_proc),
-                    None,
+                    hmod,
                     0,
                 ) {
                     Ok(h) => h,
@@ -379,7 +381,7 @@ impl GlobalChordEngine {
                 let mouse_hook = SetWindowsHookExW(
                     WH_MOUSE_LL,
                     Some(chord_mouse_ll_proc),
-                    None,
+                    hmod,
                     0,
                 )
                 .ok();
@@ -419,7 +421,20 @@ impl GlobalChordEngine {
         self.state.recording.store(active, Ordering::Release);
     }
 
-    /// Commits whatever keys are currently buffered in `record_peak` (if user clicks "Save").
+    /// Records a Win32 virtual key directly into `record_peak` (used by `winit` KeyboardInput
+    /// alongside `WH_KEYBOARD_LL` so recording ALWAYS captures keys even if hooks are filtered!).
+    pub fn push_recorded_vk(&self, vk: u16) -> Option<KeyChord> {
+        if vk <= 0x07 || vk == 0xE7 || vk >= 0xFF || !self.state.recording.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut g = self.state.record_peak.lock().ok()?;
+        if g.len() < 8 {
+            g.insert(vk);
+        }
+        Some(KeyChord::new(g.iter().copied().collect()))
+    }
+
+    /// Commits whatever keys are currently buffered in `record_peak` (if user clicks to save).
     pub fn commit_current_recording(&self) -> Option<KeyChord> {
         if !self.state.recording.swap(false, Ordering::AcqRel) {
             return None;
