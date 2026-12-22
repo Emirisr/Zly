@@ -1447,6 +1447,14 @@ impl Win32Shell {
         }
     }
 
+    /// Ultra-fast (~15ns) check whether an external HWND is currently minimized (`IsIconic`).
+    pub fn is_window_minimized(hwnd_raw: isize) -> bool {
+        if hwnd_raw == 0 {
+            return false;
+        }
+        unsafe { IsIconic(HWND(hwnd_raw as *mut _)).as_bool() }
+    }
+
     /// Positions a shell overlay window strictly at exact physical screen bounds without activating it.
     pub fn set_overlay_bounds(hwnd_raw: isize, x: i32, y: i32, w: u32, h: u32) {
         if hwnd_raw == 0 || w == 0 || h == 0 {

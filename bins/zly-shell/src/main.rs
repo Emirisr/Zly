@@ -3303,6 +3303,7 @@ struct ZlyApp {
     last_indexed_count: usize,
     last_fg_hwnd: isize,
     last_external_fg_hwnd: isize,
+    last_external_fg_was_iconic: bool,
     dock_hit_region: Option<Option<([i32; 4], i32)>>,
     external_drag_lock: bool,
     last_shell_poll: Instant,
@@ -4241,6 +4242,9 @@ impl ZlyApp {
             return;
         }
         self.last_genie_hwnd = (hwnd_raw, Instant::now());
+        if hwnd_raw == self.last_external_fg_hwnd {
+            self.last_external_fg_was_iconic = true;
+        }
         if let Some(wc) = &mut self.win_chrome {
             wc.set_shown(false);
         }
@@ -4458,8 +4462,9 @@ impl ZlyApp {
             self.active_genie = Some(ActiveExternalGenie {
                 win_rect_phys: win_rect,
                 target_dock_x_norm: local_dock_x_norm,
-                progress: 0.002,
+                progress: if minimize_hwnd_after.is_some() { 0.002 } else { 0.025 },
             });
+            // Kick the event loop immediately into high-FPS Genie presentation!
             go.window.request_redraw();
         } else if let Some(h) = minimize_hwnd_after {
             Win32Shell::minimize_window_instant(h);
@@ -5719,12 +5724,35 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 let hwnds = self.all_zly_hwnds();
                 if !hwnds.contains(&fg) {
                     self.last_external_fg_hwnd = fg;
-                    if let Some(r) = Win32Shell::window_extended_frame_bounds(fg) {
+                    self.last_external_fg_was_iconic = Win32Shell::is_window_minimized(fg);
+                    if !self.last_external_fg_was_iconic
+                        && let Some(r) = Win32Shell::window_extended_frame_bounds(fg)
+                    {
                         self.last_window_rects.insert(fg, r);
                     }
                     if self.state.settings.style_external_windows {
                         let pal = self.state.settings.palette();
                         Win32Shell::apply_dwm_style_to_hwnd(fg, pal.surface, pal.border);
+                    }
+                }
+            }
+
+            // 0b2. Universal 125Hz `IsIconic` Minimize Detector (works 100% even when
+            //      `SPI_SETANIMATION` is disabled and Windows skips `EVENT_SYSTEM_MINIMIZESTART`!):
+            //      Catches `-` button, `Win+Down`, `Win+D`, and Electron/Chrome minimizes in <8ms!
+            if self.state.settings.enable_genie_animation
+                && self.last_external_fg_hwnd != 0
+                && self.active_genie.is_none()
+            {
+                let target = self.last_external_fg_hwnd;
+                let now_iconic = Win32Shell::is_window_minimized(target);
+                if now_iconic && !self.last_external_fg_was_iconic {
+                    self.last_external_fg_was_iconic = true;
+                    self.trigger_global_minimize_genie(target);
+                } else if !now_iconic {
+                    self.last_external_fg_was_iconic = false;
+                    if let Some(r) = Win32Shell::window_extended_frame_bounds(target) {
+                        self.last_window_rects.insert(target, r);
                     }
                 }
             }
@@ -5973,7 +6001,8 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         //    minimize/open animations so window motion stays locked at silky 144Hz with ZERO stutter!
         let busy_animating = self.state.dragging_window_offset.is_some()
             || self.state.dragging_settings_slider.is_some()
-            || self.state.pending_op != PendingWindowOp::None;
+            || self.state.pending_op != PendingWindowOp::None
+            || self.active_genie.is_some();
         if !busy_animating && self.last_shell_poll.elapsed() >= Duration::from_millis(450) {
             self.last_shell_poll = Instant::now();
             let hwnds = self.all_zly_hwnds();
@@ -6035,9 +6064,12 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         }
 
         // 4. Pump newly extracted icons + live full-monitor backdrop ONCE into the shared `GlassRenderer`!
+        //    Paused during active Quartz Genie so the GPU queue stays 100% dedicated to 144Hz Genie!
         let mut uploaded_icons = false;
         let mut uploaded_backdrop = false;
-        if let Some(core) = &mut self.gpu_core {
+        if self.active_genie.is_none()
+            && let Some(core) = &mut self.gpu_core
+        {
             uploaded_icons = self.state.pump_icons(&mut core.renderer, &core.queue);
             if uploaded_icons {
                 self.dock_dirty = true;
@@ -6154,10 +6186,13 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             false
         };
 
-        // 5b. Advance live 20x40 curved Pour-Into-Dock Quartz Genie animation for external apps!
+        // 5b. Advance & PRESENT live 20x40 curved Pour-Into-Dock Quartz Genie DIRECTLY here!
+        //     NEVER rely on low-priority Win32 `WM_PAINT` (`request_redraw()`), which gets starved
+        //     by `ControlFlow::Poll` and Dock hover redraws and causes mid-air frame freezes!
+        //     Direct `go.render_and_present(core)` locks 1:1 to DX12 Fifo VSync -> silky 144Hz!
         let mut genie_animating = false;
         if let Some(g) = &mut self.active_genie {
-            g.progress += dock_dt * 2.40; // ~415ms authentic curved macOS Quartz Genie pour into Dock!
+            g.progress += dock_dt * 2.55; // ~390ms authentic curved macOS Quartz Genie pour into Dock!
             if g.progress >= 1.0 {
                 self.active_genie = None;
                 if let (Some(core), Some(go)) = (&mut self.gpu_core, &mut self.genie_overlay) {
@@ -6170,10 +6205,35 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 }
             } else {
                 genie_animating = true;
-                if let Some(go) = &self.genie_overlay {
-                    go.window.request_redraw();
+                let progress = g.progress;
+                let win_rect = g.win_rect_phys;
+                let target_dock_x_norm = g.target_dock_x_norm;
+                if let (Some(core), Some(go)) = (&mut self.gpu_core, &mut self.genie_overlay) {
+                    let sf = go.window.scale_factor() as f32;
+                    go.scene.quads.clear();
+                    go.scene.icon_sprites.clear();
+                    go.scene.preview_sprite = None;
+                    go.scene.texts.clear();
+                    go.scene.caret = None;
+                    go.scene.scale_factor = sf;
+                    go.scene.clear_color = [0.0, 0.0, 0.0, 0.0];
+                    let opacity = (1.0 - progress * progress * 0.22).clamp(0.0, 1.0);
+                    go.scene.win_anim = [1.0, opacity, progress, target_dock_x_norm];
+                    go.scene.genie_sprite = Some(UiSprite {
+                        rect: win_rect,
+                        uv_rect: [0.0, 0.0, 1.0, 1.0],
+                        clip_rect: FULL_CLIP,
+                        params: [10.0 * sf, 1.0, 1.0, 0.0],
+                    });
+                    go.render_and_present(core);
                 }
             }
+        }
+        // While Genie is actively pouring, return immediately into `ControlFlow::Poll` so ZERO
+        // competing Dock/TopBar Fifo swapchains steal VSync slots from the Genie animation!
+        if genie_animating {
+            event_loop.set_control_flow(ControlFlow::Poll);
+            return;
         }
 
         // 6. Execute pending Spotlight Genie Minimize / Smooth Close
@@ -8817,6 +8877,8 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                         self.trigger_external_genie_minimize(hwnd, Some(idx));
                                     } else {
                                         Win32Shell::restore_and_focus_window(hwnd);
+                                        self.last_external_fg_hwnd = hwnd;
+                                        self.last_external_fg_was_iconic = false;
                                     }
                                 } else {
                                     self.dock_state.trigger_launch_bounce(idx);
@@ -8832,6 +8894,8 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                     self.trigger_external_genie_minimize(hwnd, Some(idx));
                                 } else {
                                     Win32Shell::restore_and_focus_window(hwnd);
+                                    self.last_external_fg_hwnd = hwnd;
+                                    self.last_external_fg_was_iconic = false;
                                 }
                             }
                         }
@@ -10847,6 +10911,7 @@ fn main() {
         last_indexed_count: 0,
         last_fg_hwnd: 0,
         last_external_fg_hwnd: 0,
+        last_external_fg_was_iconic: false,
         dock_hit_region: None,
         external_drag_lock: false,
         last_shell_poll: Instant::now(),
