@@ -34,7 +34,7 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Converts verbose Windows paths like `C:\Users\emiri\AppData\Roaming\Microsoft\Windows\Start Menu\Programs`
+/// Converts verbose Windows paths like `C:\Users\<user>\AppData\Roaming\Microsoft\Windows\Start Menu\Programs`
 /// into crisp, human-readable location labels (`Start Menu`, `Desktop`, `~/Documents/Zly`).
 pub fn prettify_location(path: &str) -> String {
     let lower = path.to_ascii_lowercase();
