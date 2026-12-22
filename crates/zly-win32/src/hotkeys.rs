@@ -7,8 +7,9 @@
 //! - Ignores synthetic `LLKHF_INJECTED` events and prunes held keys against live `GetAsyncKeyState`
 //!   on EVERY hook event -> ZERO stuck keys, ZERO desynced modifiers, 100% reliable triggering!
 //! - Never swallows modifier key-up events so Windows' keyboard state table stays 100% synchronized.
-//! - Emits real-time `RecordingPreview(KeyChord)` while recording and auto-locks cleanly the instant
-//!   you lift your fingers (no mouse click required!).
+//! - Emits real-time `RecordingPreview(KeyChord)` while recording, NEVER auto-commits on key-up,
+//!   and locks in the recorded chord the instant the user RIGHT-CLICKS anywhere (strictly excluding
+//!   right-click from the saved chord and swallowing the click so no stray menu pops up; `Esc` cancels!).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -16,15 +17,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
-    VK_CONTROL, VK_LEFT, VK_RIGHT, VK_W,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+    VIRTUAL_KEY, VK_CONTROL, VK_LEFT, VK_RIGHT, VK_W,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, MSG, PostThreadMessageW,
-    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT,
-    WM_SYSKEYDOWN, WM_SYSKEYUP,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
+    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 const LLKHF_INJECTED_FLAG: u32 = 0x10;
@@ -331,6 +333,7 @@ struct SharedChordState {
     bindings: Mutex<Vec<HotkeyBinding>>,
     pressed: Mutex<BTreeMap<u16, Instant>>,
     recording: AtomicBool,
+    suppress_next_rbutton_up: AtomicBool,
     record_peak: Mutex<BTreeSet<u16>>,
     last_fired: Mutex<Option<HotkeyActionId>>,
     callback: Box<dyn Fn(ChordHookEvent) + Send + Sync>,
@@ -352,6 +355,7 @@ impl GlobalChordEngine {
             bindings: Mutex::new(initial_bindings),
             pressed: Mutex::new(BTreeMap::new()),
             recording: AtomicBool::new(false),
+            suppress_next_rbutton_up: AtomicBool::new(false),
             record_peak: Mutex::new(BTreeSet::new()),
             last_fired: Mutex::new(None),
             callback: Box::new(on_event),
@@ -364,18 +368,29 @@ impl GlobalChordEngine {
             .name("zly-chord-hotkeys".into())
             .spawn(move || unsafe {
                 tid_bg.store(GetCurrentThreadId(), Ordering::Release);
-                let hook: HHOOK = match SetWindowsHookExW(
+                let hmod = GetModuleHandleW(None).ok().map(Into::into);
+                let kb_hook: HHOOK = match SetWindowsHookExW(
                     WH_KEYBOARD_LL,
                     Some(chord_ll_proc),
-                    None,
+                    hmod,
                     0,
                 ) {
                     Ok(h) => h,
                     Err(_) => return,
                 };
+                let mouse_hook = SetWindowsHookExW(
+                    WH_MOUSE_LL,
+                    Some(chord_mouse_ll_proc),
+                    hmod,
+                    0,
+                )
+                .ok();
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
-                let _ = UnhookWindowsHookEx(hook);
+                if let Some(mh) = mouse_hook {
+                    let _ = UnhookWindowsHookEx(mh);
+                }
+                let _ = UnhookWindowsHookEx(kb_hook);
             })
             .ok();
 
@@ -398,10 +413,28 @@ impl GlobalChordEngine {
         if let Ok(mut lf) = self.state.last_fired.lock() {
             *lf = None;
         }
+        if !active {
+            self.state
+                .suppress_next_rbutton_up
+                .store(false, Ordering::Release);
+        }
         self.state.recording.store(active, Ordering::Release);
     }
 
-    /// Commits whatever keys are currently buffered in `record_peak` (if user clicks "Save").
+    /// Records a Win32 virtual key directly into `record_peak` (used by `winit` KeyboardInput
+    /// alongside `WH_KEYBOARD_LL` so recording ALWAYS captures keys even if hooks are filtered!).
+    pub fn push_recorded_vk(&self, vk: u16) -> Option<KeyChord> {
+        if vk <= 0x07 || vk == 0xE7 || vk >= 0xFF || !self.state.recording.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut g = self.state.record_peak.lock().ok()?;
+        if g.len() < 8 {
+            g.insert(vk);
+        }
+        Some(KeyChord::new(g.iter().copied().collect()))
+    }
+
+    /// Commits whatever keys are currently buffered in `record_peak` (if user clicks to save).
     pub fn commit_current_recording(&self) -> Option<KeyChord> {
         if !self.state.recording.swap(false, Ordering::AcqRel) {
             return None;
@@ -482,6 +515,48 @@ impl Drop for GlobalChordEngine {
     }
 }
 
+/// Global `WH_MOUSE_LL` companion hook: when recording a shortcut, RIGHT-CLICKING anywhere
+/// commits the recorded keyboard chord immediately (strictly EXCLUDING right-click from the chord!)
+/// and swallows the right-click so no stray Windows/Zly context menu pops up!
+unsafe extern "system" fn chord_mouse_ll_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0
+        && let Some(st) = CHORD_STATE.get()
+    {
+        let msg = wparam.0 as u32;
+        if msg == WM_RBUTTONDOWN && st.recording.load(Ordering::Acquire) {
+            st.recording.store(false, Ordering::Release);
+            st.suppress_next_rbutton_up.store(true, Ordering::Release);
+            let recorded: Vec<u16> = st
+                .record_peak
+                .lock()
+                .map(|mut g| {
+                    let out = g
+                        .iter()
+                        .copied()
+                        .filter(|&v| v > 0x07 && v < 0xFF)
+                        .collect::<Vec<_>>();
+                    g.clear();
+                    out
+                })
+                .unwrap_or_default();
+            if let Ok(mut pr) = st.pressed.lock() {
+                pr.clear();
+            }
+            (st.callback)(ChordHookEvent::Recorded(KeyChord::new(recorded)));
+            return LRESULT(1);
+        } else if msg == WM_RBUTTONUP
+            && st.suppress_next_rbutton_up.swap(false, Ordering::AcqRel)
+        {
+            return LRESULT(1);
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
 unsafe extern "system" fn chord_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0
         && let Some(st) = CHORD_STATE.get()
@@ -504,7 +579,7 @@ unsafe extern "system" fn chord_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
         if st.recording.load(Ordering::Acquire) {
             if is_down {
                 if vk == 0x1B {
-                    // Escape cancels recording immediately
+                    // Escape cancels recording immediately without saving
                     st.recording.store(false, Ordering::Release);
                     if let Ok(mut p) = st.record_peak.lock() {
                         p.clear();
@@ -516,10 +591,16 @@ unsafe extern "system" fn chord_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     return LRESULT(1);
                 }
                 let preview = if let Ok(mut pr) = st.pressed.lock() {
-                    pr.retain(|_, t| now.duration_since(*t) < stale_limit);
+                    pr.retain(|&k, t| {
+                        k == vk
+                            || (now.duration_since(*t) < stale_limit
+                                && unsafe { (GetAsyncKeyState(k as i32) as u16 & 0x8000) != 0 })
+                    });
                     pr.insert(vk, now);
                     if let Ok(mut peak) = st.record_peak.lock() {
-                        peak.insert(vk);
+                        if peak.len() < 8 {
+                            peak.insert(vk);
+                        }
                         Some(KeyChord::new(peak.iter().copied().collect()))
                     } else {
                         None
@@ -530,37 +611,29 @@ unsafe extern "system" fn chord_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 if let Some(ch) = preview {
                     (st.callback)(ChordHookEvent::RecordingPreview(ch));
                 }
-                if !is_modifier_vk(vk) {
+                // Swallow non-modifier keys & Windows keys while recording so Start Menu / shortcuts
+                // don't steal focus before the user right-clicks to confirm!
+                if !is_modifier_vk(vk) || matches!(vk, 0x5B | 0x5C) {
                     return LRESULT(1);
                 }
             } else if is_up {
-                let finish = if let Ok(mut pr) = st.pressed.lock() {
+                // Keep `record_peak` intact after key-up — ONLY Right-Click commits and saves!
+                if let Ok(mut pr) = st.pressed.lock() {
                     pr.remove(&vk);
-                    pr.retain(|_, t| now.duration_since(*t) < stale_limit);
-                    pr.is_empty()
-                } else {
-                    false
-                };
-                if finish {
-                    let recorded = st
-                        .record_peak
-                        .lock()
-                        .map(|mut g| {
-                            let out = g.iter().copied().collect::<Vec<_>>();
-                            g.clear();
-                            out
-                        })
-                        .unwrap_or_default();
-                    if !recorded.is_empty() {
-                        st.recording.store(false, Ordering::Release);
-                        (st.callback)(ChordHookEvent::Recorded(KeyChord::new(recorded)));
-                    }
+                    pr.retain(|&k, t| {
+                        now.duration_since(*t) < stale_limit
+                            && unsafe { (GetAsyncKeyState(k as i32) as u16 & 0x8000) != 0 }
+                    });
                 }
             }
         } else if is_down {
             let mut matched: Option<(HotkeyActionId, bool)> = None;
             if let Ok(mut pr) = st.pressed.lock() {
-                pr.retain(|_, t| now.duration_since(*t) < stale_limit);
+                pr.retain(|&k, t| {
+                    k == vk
+                        || (now.duration_since(*t) < stale_limit
+                            && unsafe { (GetAsyncKeyState(k as i32) as u16 & 0x8000) != 0 })
+                });
                 pr.insert(vk, now);
                 let held_set: BTreeSet<u16> = pr.keys().copied().collect();
                 if let Ok(bindings) = st.bindings.lock() {
@@ -595,7 +668,10 @@ unsafe extern "system" fn chord_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
         } else if is_up {
             if let Ok(mut pr) = st.pressed.lock() {
                 pr.remove(&vk);
-                pr.retain(|_, t| now.duration_since(*t) < stale_limit);
+                pr.retain(|&k, t| {
+                    now.duration_since(*t) < stale_limit
+                        && unsafe { (GetAsyncKeyState(k as i32) as u16 & 0x8000) != 0 }
+                });
             }
             if let Ok(mut lf) = st.last_fired.lock() {
                 *lf = None;

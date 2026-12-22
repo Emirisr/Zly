@@ -279,8 +279,10 @@ pub struct UserSettings {
     /// blends a seamless app-color-matched Liquid Glass shelf at the bottom so bright wallpaper
     /// never clashes under dark apps!
     pub dock_app_harmony: bool,
-    /// Bottom air gap between Dock and monitor bottom edge in logical px (`0..=16`, default `2`).
+    /// Bottom air gap between Dock and monitor bottom edge in logical px (`0..=40`, default `2`).
     pub dock_bottom_gap: u8,
+    /// Horizontal gap between Dock icons in logical px (`0..=28`, default `8`).
+    pub dock_icon_spacing: u8,
     /// Dock bar height in logical px (`42..=84`, default `54` — tight zero-gap proportion!).
     pub dock_capsule_height: u8,
     /// Dock base icon size in logical px (`28..=64`, default `38`).
@@ -388,6 +390,20 @@ pub struct UserSettings {
     pub enable_genie_animation: bool,
     /// Intercepts Windows 11 Toast Notifications and renders Zly's own Liquid Glass macOS Banners.
     pub enable_zly_notifications: bool,
+    /// Suppresses native Windows 11 side toast popups so notifications ONLY appear in Zly's UI.
+    pub suppress_windows_native_toasts: bool,
+    /// Controls whether floating notification banners appear on the main screen (when off, still logs to Notification Center).
+    pub notif_show_banners: bool,
+    /// Controls whether the sender application's native icon is displayed beside notifications.
+    pub notif_show_app_icon: bool,
+    /// Dedicated calm Liquid Glass intensity for Notification banners & drawer (`0..=100`, default `24` — matches Top Bar!).
+    pub notif_glass_percent: u8,
+    /// Compact 2-line minimal notification card layout.
+    pub notif_compact_mode: bool,
+    /// Auto-dismiss lifetime for floating notification banners in seconds (`3..=12`, default `5`).
+    pub notif_duration_secs: u8,
+    /// Maximum number of stacked floating banners visible on screen at once (`1..=5`, default `3`).
+    pub notif_max_banners: u8,
 }
 
 impl Default for UserSettings {
@@ -403,6 +419,7 @@ impl Default for UserSettings {
             dock_style: DockStyle::FloatingPill,
             dock_app_harmony: true,
             dock_bottom_gap: 2,
+            dock_icon_spacing: 8,
             dock_capsule_height: 54,
             dock_icon_size: 38,
             dock_mag_enabled: true,
@@ -491,6 +508,13 @@ impl Default for UserSettings {
             enable_desktop_context_menu: true,
             enable_genie_animation: true,
             enable_zly_notifications: true,
+            suppress_windows_native_toasts: true,
+            notif_show_banners: true,
+            notif_show_app_icon: true,
+            notif_glass_percent: 24,
+            notif_compact_mode: false,
+            notif_duration_secs: 5,
+            notif_max_banners: 3,
         }
     }
 }
@@ -517,11 +541,17 @@ impl UserSettings {
     }
 
     #[inline]
+    pub fn notif_glass_mix(&self) -> f32 {
+        (self.notif_glass_percent as f32 / 100.0).clamp(0.0, 1.0)
+    }
+
+    #[inline]
     pub fn any_live_glass(&self) -> bool {
         self.liquid_percent > 0
             || self.dock_liquid_percent > 0
             || self.popover_glass_percent > 0
             || self.topbar_glass_percent > 0
+            || self.notif_glass_percent > 0
             || self.dock_app_harmony
     }
 
@@ -595,7 +625,10 @@ pub fn load_settings() -> UserSettings {
                     }
                 }
                 "dock_bottom_gap" => {
-                    s.dock_bottom_gap = v.trim().parse::<u8>().unwrap_or(2).min(16)
+                    s.dock_bottom_gap = v.trim().parse::<u8>().unwrap_or(2).min(40)
+                }
+                "dock_icon_spacing" => {
+                    s.dock_icon_spacing = v.trim().parse::<u8>().unwrap_or(8).min(28)
                 }
                 "dock_capsule_height" if version >= 9 => {
                     s.dock_capsule_height = v.trim().parse::<u8>().unwrap_or(54).clamp(42, 84)
@@ -710,6 +743,19 @@ pub fn load_settings() -> UserSettings {
                 "enable_desktop_context_menu" => s.enable_desktop_context_menu = b,
                 "enable_genie_animation" => s.enable_genie_animation = b,
                 "enable_zly_notifications" => s.enable_zly_notifications = b,
+                "suppress_windows_native_toasts" => s.suppress_windows_native_toasts = b,
+                "notif_show_banners" => s.notif_show_banners = b,
+                "notif_show_app_icon" => s.notif_show_app_icon = b,
+                "notif_glass_percent" => {
+                    s.notif_glass_percent = v.trim().parse::<u8>().unwrap_or(24).min(100)
+                }
+                "notif_compact_mode" => s.notif_compact_mode = b,
+                "notif_duration_secs" => {
+                    s.notif_duration_secs = v.trim().parse::<u8>().unwrap_or(5).clamp(3, 12)
+                }
+                "notif_max_banners" => {
+                    s.notif_max_banners = v.trim().parse::<u8>().unwrap_or(3).clamp(1, 5)
+                }
                 _ => {}
             }
         }
@@ -820,11 +866,19 @@ pub fn save_settings(s: &UserSettings) {
         b(s.show_net_ip),
     ));
     body.push_str(&format!(
-        "show_health_footer={}\nshow_fps_footer={}\nshow_net_footer={}\nshow_cc_footer={}\n",
+        "show_health_footer={}\nshow_fps_footer={}\nshow_net_footer={}\nshow_cc_footer={}\ndock_icon_spacing={}\nsuppress_windows_native_toasts={}\nnotif_show_banners={}\nnotif_show_app_icon={}\nnotif_glass_percent={}\nnotif_compact_mode={}\nnotif_duration_secs={}\nnotif_max_banners={}\n",
         b(s.show_health_footer),
         b(s.show_fps_footer),
         b(s.show_net_footer),
         b(s.show_cc_footer),
+        s.dock_icon_spacing,
+        b(s.suppress_windows_native_toasts),
+        b(s.notif_show_banners),
+        b(s.notif_show_app_icon),
+        s.notif_glass_percent,
+        b(s.notif_compact_mode),
+        s.notif_duration_secs,
+        s.notif_max_banners,
     ));
     let _ = fs::write(dir.join("settings.txt"), body);
 }

@@ -1037,6 +1037,7 @@ impl SafeRecoveryGuard {
                 );
             }
             if panic_toasts_saved.load(std::sync::atomic::Ordering::Acquire) {
+                Win32Shell::restore_native_windows_toast_host();
                 Win32Shell::set_windows_toasts_enabled(
                     panic_toasts.load(std::sync::atomic::Ordering::Acquire),
                 );
@@ -1075,9 +1076,10 @@ impl SafeRecoveryGuard {
             .toasts_saved
             .swap(true, std::sync::atomic::Ordering::AcqRel)
         {
-            let orig = Win32Shell::get_windows_toasts_enabled();
+            // Keep `NOC_GLOBAL_SETTING_TOASTS_ENABLED = 1` as restore default so Windows always
+            // returns to normal toast delivery cleanly after Zly exits!
             self.orig_toasts_enabled
-                .store(orig, std::sync::atomic::Ordering::Release);
+                .store(true, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -1106,8 +1108,9 @@ impl SafeRecoveryGuard {
         }
     }
 
-    /// Restores original Windows native toast popup state immediately.
+    /// Restores original Windows native toast popup host & registry state immediately.
     pub fn restore_windows_toasts_now(&self) {
+        Win32Shell::restore_native_windows_toast_host();
         if self
             .toasts_saved
             .load(std::sync::atomic::Ordering::Acquire)

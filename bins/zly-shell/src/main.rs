@@ -40,7 +40,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, Modifiers, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::platform::windows::WindowAttributesExtWindows;
 use winit::window::{Window, WindowId};
 use zly_core::math::eval_math;
@@ -3639,6 +3639,7 @@ impl ZlyApp {
                 app_name: "Color Picker".to_owned(),
                 title: format!("Copied {}", col.hex),
                 body: format!("{}  ·  {}", col.rgb_str, col.hsl_str),
+                icon_key: None,
             });
         }
     }
@@ -3740,6 +3741,7 @@ impl ZlyApp {
                     "Screen Recording Saved".to_owned()
                 },
                 body: status,
+                icon_key: None,
             });
         }
     }
@@ -3802,6 +3804,11 @@ impl ZlyApp {
                 self.state.settings.topbar_glass_percent = (f * 100.0).round() as u8;
                 self.state.sync_backdrop_worker();
             }
+            SettingsSliderKind::NotifGlass => {
+                self.state.settings.notif_glass_percent = (f * 100.0).round() as u8;
+                self.state.sync_backdrop_worker();
+                self.notif_dirty = true;
+            }
             SettingsSliderKind::DockCapsuleHeight => {
                 self.state.settings.dock_capsule_height = (42.0 + f * 42.0).round() as u8;
                 self.sync_dock_window_bounds();
@@ -3813,8 +3820,13 @@ impl ZlyApp {
                 self.sync_dock_window_bounds();
                 self.dock_hit_region = None;
             }
+            SettingsSliderKind::DockIconSpacing => {
+                self.state.settings.dock_icon_spacing = (f * 28.0).round() as u8;
+                self.sync_dock_window_bounds();
+                self.dock_hit_region = None;
+            }
             SettingsSliderKind::DockBottomGap => {
-                self.state.settings.dock_bottom_gap = (f * 16.0).round() as u8;
+                self.state.settings.dock_bottom_gap = (f * 40.0).round() as u8;
                 self.sync_dock_window_bounds();
                 self.sync_desktop_work_area();
                 self.dock_hit_region = None;
@@ -3834,6 +3846,57 @@ impl ZlyApp {
         }
         save_settings(&self.state.settings);
         self.mark_all_dirty();
+    }
+
+    fn commit_recorded_hotkey(&mut self, target_action: HotkeyActionId, chord: KeyChord) {
+        self.settings_win_state.recording_preview = None;
+        self.chord_engine.set_recording(false);
+        if chord.is_empty() {
+            self.settings_win_dirty = true;
+            if let Some(sw) = &self.settings_win
+                && sw.visible
+            {
+                sw.window.request_redraw();
+            }
+            return;
+        }
+        if let Some(other) = self
+            .hotkeys
+            .iter()
+            .find(|b| b.action != target_action && b.chord == chord)
+        {
+            self.settings_win_state.hotkey_warning = Some(format!(
+                "Conflict: '{}' is already bound to {}",
+                chord.format_human(),
+                other.action.label()
+            ));
+            self.settings_win_dirty = true;
+            if let Some(sw) = &self.settings_win
+                && sw.visible
+            {
+                sw.window.request_redraw();
+            }
+            return;
+        }
+        self.settings_win_state.hotkey_warning = chord
+            .os_conflict_warning()
+            .map(|w| format!("Bound '{}' — Note: {}", chord.format_human(), w));
+        if let Some(slot) = self.hotkeys.iter_mut().find(|b| b.action == target_action) {
+            slot.chord = chord;
+        } else {
+            self.hotkeys.push(HotkeyBinding {
+                action: target_action,
+                chord,
+            });
+        }
+        save_hotkeys(&self.hotkeys);
+        self.chord_engine.update_bindings(self.hotkeys.clone());
+        self.settings_win_dirty = true;
+        if let Some(sw) = &self.settings_win
+            && sw.visible
+        {
+            sw.window.request_redraw();
+        }
     }
 
     fn toggle_power_menu(&mut self, anchor_x_log: f32) {
@@ -3915,9 +3978,7 @@ impl ZlyApp {
             .preferred_window_size_log(&self.state.settings, metrics.mon_w as f32 / sf);
         let want_w_phys = (want_w_log * sf).round().max(260.0) as u32;
         let want_h_phys = (want_h_log * sf).round().max(80.0) as u32;
-        if (want_w_phys as i32 - dk.size_phys[0] as i32).abs() > 2
-            || (want_h_phys as i32 - dk.size_phys[1] as i32).abs() > 2
-        {
+        if want_w_phys != dk.size_phys[0] || want_h_phys != dk.size_phys[1] {
             let x = metrics.mon_x + ((metrics.mon_w as i32 - want_w_phys as i32) / 2);
             let y = if self.state.settings.hide_native_taskbar {
                 metrics.mon_y + metrics.mon_h as i32 - want_h_phys as i32
@@ -3935,9 +3996,9 @@ impl ZlyApp {
             dk.surface.configure(&core.device, &dk.config);
             self.dock_state.width_log = want_w_phys as f32 / sf;
             self.dock_state.height_log = want_h_phys as f32 / sf;
-            self.dock_dirty = true;
-            dk.window.request_redraw();
         }
+        self.dock_dirty = true;
+        dk.window.request_redraw();
         self.sync_backdrop_exclude_rects();
     }
 
@@ -4018,13 +4079,16 @@ impl ZlyApp {
     }
 
     fn push_zly_notification(&mut self, notif: CapturedNotification) {
-        if self.notif_state.push(notif) {
+        if self.notif_state.push(notif, &self.state.settings) {
             self.topbar_state.unread_notifs = self.notif_state.unread_count;
             self.topbar_dirty = true;
             self.notif_dirty = true;
             if let Some(nw) = &mut self.notif {
                 let sf = nw.window.scale_factor() as f32;
-                Win32Shell::set_window_hit_region(nw.hwnd_raw, self.notif_state.hit_region_phys(sf));
+                Win32Shell::set_window_hit_region(
+                    nw.hwnd_raw,
+                    self.notif_state.hit_region_phys(sf, &self.state.settings),
+                );
                 nw.set_shown(true);
                 nw.window.request_redraw();
             }
@@ -4045,7 +4109,10 @@ impl ZlyApp {
             self.notif_dirty = true;
             if let Some(nw) = &mut self.notif {
                 let sf = nw.window.scale_factor() as f32;
-                Win32Shell::set_window_hit_region(nw.hwnd_raw, self.notif_state.hit_region_phys(sf));
+                Win32Shell::set_window_hit_region(
+                    nw.hwnd_raw,
+                    self.notif_state.hit_region_phys(sf, &self.state.settings),
+                );
                 if !self.notif_state.should_be_visible() {
                     nw.set_shown(false);
                 } else {
@@ -4833,6 +4900,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                         app_name: "Zly Network".to_owned(),
                         title: format!("Copied Local IP: {ip}"),
                         body: "LAN IPv4 address copied to clipboard.".to_owned(),
+                        icon_key: None,
                     });
                 }
                 HotkeyActionId::ToggleAudioPopover => self.toggle_audio_popover(),
@@ -4911,54 +4979,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 let Some(target_action) = self.settings_win_state.recording_hotkey.take() else {
                     return;
                 };
-                self.settings_win_state.recording_preview = None;
-                self.chord_engine.set_recording(false);
-                if chord.is_empty() {
-                    self.settings_win_dirty = true;
-                    if let Some(sw) = &self.settings_win
-                        && sw.visible
-                    {
-                        sw.window.request_redraw();
-                    }
-                    return;
-                }
-                if let Some(other) = self
-                    .hotkeys
-                    .iter()
-                    .find(|b| b.action != target_action && b.chord == chord)
-                {
-                    self.settings_win_state.hotkey_warning = Some(format!(
-                        "Conflict: '{}' is already bound to {}",
-                        chord.format_human(),
-                        other.action.label()
-                    ));
-                    self.settings_win_dirty = true;
-                    if let Some(sw) = &self.settings_win
-                        && sw.visible
-                    {
-                        sw.window.request_redraw();
-                    }
-                    return;
-                }
-                self.settings_win_state.hotkey_warning = chord.os_conflict_warning().map(|w| {
-                    format!("Bound '{}' — Note: {}", chord.format_human(), w)
-                });
-                if let Some(slot) = self.hotkeys.iter_mut().find(|b| b.action == target_action) {
-                    slot.chord = chord;
-                } else {
-                    self.hotkeys.push(HotkeyBinding {
-                        action: target_action,
-                        chord,
-                    });
-                }
-                save_hotkeys(&self.hotkeys);
-                self.chord_engine.update_bindings(self.hotkeys.clone());
-                self.settings_win_dirty = true;
-                if let Some(sw) = &self.settings_win
-                    && sw.visible
-                {
-                    sw.window.request_redraw();
-                }
+                self.commit_recorded_hotkey(target_action, chord);
             }
             ZlyUserEvent::ExternalMinimizeStarted(hwnd_raw) => {
                 self.trigger_global_minimize_genie(hwnd_raw);
@@ -5588,9 +5609,14 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             self.guard.track_win_arranging();
             Win32Shell::set_win_arranging(false);
         }
-        if self.state.settings.enable_zly_notifications {
+        if self.state.settings.enable_zly_notifications
+            && self.state.settings.suppress_windows_native_toasts
+        {
             self.guard.track_windows_toasts();
-            Win32Shell::set_windows_toasts_enabled(false);
+            // Ensure Windows keeps writing notifications into wpndatabase.db-wal while we
+            // cleanly suppress the native side toast CoreWindow (zero flash, zero duplicates!)
+            Win32Shell::set_windows_toasts_enabled(true);
+            Win32Shell::suppress_native_windows_toast_host();
         }
         if self.state.settings.enable_genie_animation {
             self.guard.track_min_animate();
@@ -5819,15 +5845,17 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             }
         }
 
-        // 0e. Real-Time Windows 11 Notification WAL Watcher + Fast 35ms Duplicate Toast Hider:
-        //     - Hides any bottom-right Windows 11 toast (including 150%-DPI tall Snipping Tool cards!)
-        //       via pure `SW_HIDE` (ZERO DWM mutation!)
-        //     - Reads newly delivered Windows notifications from `wpndatabase.db-wal` and slides in
-        //       Zly's own Liquid Glass macOS Notification Banner!
+        // 0e. Real-Time Windows 11 Notification Watcher + Native Toast CoreWindow Suppressor:
+        //     - Suppresses Windows 11's native bottom-right `Yeni bildirim`/`New notification`
+        //       `CoreWindow` cleanly via `FindWindowExW` + empty `HRGN` + `SW_HIDE` (0ms flash, ZERO DWM mutation!)
+        //     - Reads newly delivered notifications from `wpndatabase.db` + `-wal` via `winsqlite3.dll`
+        //       with exact sender app name & native 256x256 icon!
         if !self.game_yield_active && self.state.settings.enable_zly_notifications {
-            if self.last_toast_hide_poll.elapsed() >= Duration::from_millis(35) {
+            if self.state.settings.suppress_windows_native_toasts
+                && self.last_toast_hide_poll.elapsed() >= Duration::from_millis(120)
+            {
                 self.last_toast_hide_poll = Instant::now();
-                Win32Shell::hide_visible_windows_toast_cleanly();
+                Win32Shell::suppress_native_windows_toast_host();
             }
             if self.last_notif_poll.elapsed() >= Duration::from_millis(140) {
                 self.last_notif_poll = Instant::now();
@@ -5908,6 +5936,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                     app_name: "Focus Timer".to_owned(),
                     title: "Focus Session Complete!".to_owned(),
                     body: format!("{} minutes finished. Time for a short break.", self.state.settings.focus_timer_minutes),
+                    icon_key: None,
                 });
             }
         }
@@ -6075,6 +6104,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 self.dock_dirty = true;
                 self.switcher_dirty = true;
                 self.audio_pop_dirty = true;
+                self.notif_dirty = true;
             }
 
             let need_backdrop_capture = self.state.settings.any_live_glass()
@@ -6175,7 +6205,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                         let sf = nw.window.scale_factor() as f32;
                         Win32Shell::set_window_hit_region(
                             nw.hwnd_raw,
-                            self.notif_state.hit_region_phys(sf),
+                            self.notif_state.hit_region_phys(sf, &self.state.settings),
                         );
                     }
                     self.notif_dirty = true;
@@ -6450,7 +6480,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                             let sf = nw.window.scale_factor() as f32;
                             Win32Shell::set_window_hit_region(
                                 nw.hwnd_raw,
-                                self.notif_state.hit_region_phys(sf),
+                                self.notif_state.hit_region_phys(sf, &self.state.settings),
                             );
                             if !self.notif_state.should_be_visible() {
                                 nw.set_shown(false);
@@ -6490,7 +6520,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                             let sf = nw.window.scale_factor() as f32;
                             Win32Shell::set_window_hit_region(
                                 nw.hwnd_raw,
-                                self.notif_state.hit_region_phys(sf),
+                                self.notif_state.hit_region_phys(sf, &self.state.settings),
                             );
                             if !self.notif_state.should_be_visible() {
                                 nw.set_shown(false);
@@ -6527,6 +6557,8 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                         let norm = Self::win_rect_norm_for(nw.pos_phys, nw.size_phys, metrics);
                         let t = self.state.start_time.elapsed().as_secs_f32();
                         self.notif_state.build_scene(
+                            &core.renderer,
+                            &mut self.state.icon_loader,
                             sf,
                             &self.state.settings,
                             norm,
@@ -6547,11 +6579,8 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         if self.settings_win.as_ref().is_some_and(|w| w.window.id() == id) {
             match event {
                 WindowEvent::Focused(false) => {
-                    if self.settings_win_state.recording_hotkey.is_some() {
-                        self.settings_win_state.recording_hotkey = None;
-                        self.chord_engine.set_recording(false);
-                        self.settings_win_dirty = true;
-                    }
+                    // Do NOT cancel active shortcut recording on temporary focus flicker
+                    // (e.g. when pressing Alt / Win while building a chord) — Right-Click saves, Esc cancels!
                 }
                 WindowEvent::CursorMoved { position, .. } => {
                     if let Some(sf) = self.settings_win.as_ref().map(|sw| sw.window.scale_factor() as f32) {
@@ -6589,12 +6618,14 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                     ..
                 } => {
                     let [lx, ly] = self.settings_win_state.cursor_log;
-                    // Right-click while recording cancels cleanly (NEVER binds stray keys!)
-                    if self.settings_win_state.recording_hotkey.is_some() {
-                        self.settings_win_state.recording_hotkey = None;
-                        self.settings_win_state.recording_preview = None;
-                        self.chord_engine.set_recording(false);
-                        self.settings_win_dirty = true;
+                    // Right-click while recording commits & saves the pressed keys (excluding right-click!)
+                    if let Some(target_action) = self.settings_win_state.recording_hotkey.take() {
+                        let committed = self
+                            .chord_engine
+                            .commit_current_recording()
+                            .or_else(|| self.settings_win_state.recording_preview.clone())
+                            .unwrap_or_else(|| KeyChord::new(Vec::new()));
+                        self.commit_recorded_hotkey(target_action, committed);
                         return;
                     }
                     // Right-click directly on any shortcut badge clears it to Unassigned!
@@ -6624,13 +6655,32 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 } => {
                     let [lx, ly] = self.settings_win_state.cursor_log;
                     let hit = self.settings_win_state.hit_test(lx, ly);
-                    if self.settings_win_state.recording_hotkey.is_some()
-                        && !matches!(hit, Some(SettingsWinAction::StartRecordHotkey(_)))
-                    {
-                        self.settings_win_state.recording_hotkey = None;
-                        self.settings_win_state.recording_preview = None;
-                        self.chord_engine.set_recording(false);
-                        self.settings_win_dirty = true;
+                    if self.settings_win_state.recording_hotkey.is_some() {
+                        let has_keys = self
+                            .settings_win_state
+                            .recording_preview
+                            .as_ref()
+                            .is_some_and(|c| !c.is_empty());
+                        if has_keys {
+                            // Left-click after pressing keys ALSO saves the chord cleanly!
+                            if let Some(target_action) =
+                                self.settings_win_state.recording_hotkey.take()
+                            {
+                                let committed = self
+                                    .chord_engine
+                                    .commit_current_recording()
+                                    .or_else(|| self.settings_win_state.recording_preview.clone())
+                                    .unwrap_or_else(|| KeyChord::new(Vec::new()));
+                                self.commit_recorded_hotkey(target_action, committed);
+                            }
+                            return;
+                        }
+                        if !matches!(hit, Some(SettingsWinAction::StartRecordHotkey(_))) {
+                            self.settings_win_state.recording_hotkey = None;
+                            self.settings_win_state.recording_preview = None;
+                            self.chord_engine.set_recording(false);
+                            self.settings_win_dirty = true;
+                        }
                     }
                     if let Some(act) = hit {
                         match act {
@@ -7200,13 +7250,77 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                 self.state.settings.enable_zly_notifications =
                                     !self.state.settings.enable_zly_notifications;
                                 save_settings(&self.state.settings);
-                                if self.state.settings.enable_zly_notifications {
+                                if self.state.settings.enable_zly_notifications
+                                    && self.state.settings.suppress_windows_native_toasts
+                                {
                                     self.guard.track_windows_toasts();
-                                    Win32Shell::set_windows_toasts_enabled(false);
+                                    Win32Shell::set_windows_toasts_enabled(true);
+                                    Win32Shell::suppress_native_windows_toast_host();
                                 } else {
                                     self.guard.restore_windows_toasts_now();
                                 }
                                 self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleSuppressWindowsToasts => {
+                                self.state.settings.suppress_windows_native_toasts =
+                                    !self.state.settings.suppress_windows_native_toasts;
+                                save_settings(&self.state.settings);
+                                if self.state.settings.enable_zly_notifications
+                                    && self.state.settings.suppress_windows_native_toasts
+                                {
+                                    self.guard.track_windows_toasts();
+                                    Win32Shell::set_windows_toasts_enabled(true);
+                                    Win32Shell::suppress_native_windows_toast_host();
+                                } else {
+                                    Win32Shell::restore_native_windows_toast_host();
+                                }
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleNotifShowBanners => {
+                                self.state.settings.notif_show_banners =
+                                    !self.state.settings.notif_show_banners;
+                                if !self.state.settings.notif_show_banners {
+                                    self.notif_state.items.clear();
+                                    if !self.notif_state.drawer_open
+                                        && let Some(nw) = &mut self.notif
+                                    {
+                                        nw.set_shown(false);
+                                    }
+                                }
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleNotifShowAppIcon => {
+                                self.state.settings.notif_show_app_icon =
+                                    !self.state.settings.notif_show_app_icon;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::ToggleNotifCompactMode => {
+                                self.state.settings.notif_compact_mode =
+                                    !self.state.settings.notif_compact_mode;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::CycleNotifDuration => {
+                                self.state.settings.notif_duration_secs =
+                                    match self.state.settings.notif_duration_secs {
+                                        3 => 5,
+                                        5 => 8,
+                                        8 => 12,
+                                        _ => 3,
+                                    };
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::CycleNotifMaxBanners => {
+                                self.state.settings.notif_max_banners =
+                                    (self.state.settings.notif_max_banners % 5) + 1;
+                                save_settings(&self.state.settings);
+                                self.mark_all_dirty();
+                            }
+                            SettingsWinAction::OpenNotificationCenter => {
+                                self.toggle_notification_center();
                             }
                             SettingsWinAction::ToggleDoNotDisturb => {
                                 self.notif_state.do_not_disturb = !self.notif_state.do_not_disturb;
@@ -7221,10 +7335,16 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                 self.toggle_keep_awake();
                             }
                             SettingsWinAction::PreviewNotification => {
+                                let (sample_app, sample_icon) = Win32Shell::resolve_app_icon_key("WhatsApp")
+                                    .map(|k| ("WhatsApp", Some(k)))
+                                    .or_else(|| Win32Shell::resolve_app_icon_key("Discord").map(|k| ("Discord", Some(k))))
+                                    .or_else(|| Win32Shell::resolve_app_icon_key("Chrome").map(|k| ("Chrome", Some(k))))
+                                    .unwrap_or(("Explorer", Win32Shell::resolve_app_icon_key("Explorer")));
                                 self.push_zly_notification(CapturedNotification {
-                                    app_name: "Zly".to_owned(),
-                                    title: "Liquid Glass Notifications Active".to_owned(),
-                                    body: "Deduplicated WAL notifications with unified theme.".to_owned(),
+                                    app_name: sample_app.to_owned(),
+                                    title: "Sample Notification".to_owned(),
+                                    body: "Calm Liquid Glass with native app icon.".to_owned(),
+                                    icon_key: sample_icon,
                                 });
                             }
                             SettingsWinAction::OpenWindowsSettings => {
@@ -7263,31 +7383,34 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 WindowEvent::KeyboardInput {
                     event:
                         KeyEvent {
-                            logical_key: Key::Named(NamedKey::Escape),
+                            logical_key,
+                            physical_key,
                             state: ElementState::Pressed,
                             ..
                         },
                     ..
                 } => {
-                    if self.settings_win_state.recording_hotkey.is_some() {
-                        self.settings_win_state.recording_hotkey = None;
-                        self.settings_win_state.recording_preview = None;
-                        self.chord_engine.set_recording(false);
-                        self.settings_win_dirty = true;
-                    } else if let Some(sw) = &mut self.settings_win {
-                        sw.set_shown(false);
-                    }
-                }
-                WindowEvent::KeyboardInput {
-                    event:
-                        KeyEvent {
-                            logical_key: Key::Named(NamedKey::Backspace),
-                            state: ElementState::Pressed,
-                            ..
-                        },
-                    ..
-                } => {
-                    if self.settings_win_state.recording_hotkey.is_none()
+                    if logical_key == Key::Named(NamedKey::Escape) {
+                        if self.settings_win_state.recording_hotkey.is_some() {
+                            self.settings_win_state.recording_hotkey = None;
+                            self.settings_win_state.recording_preview = None;
+                            self.chord_engine.set_recording(false);
+                            self.settings_win_dirty = true;
+                        } else if let Some(sw) = &mut self.settings_win {
+                            sw.set_shown(false);
+                        }
+                    } else if self.settings_win_state.recording_hotkey.is_some() {
+                        if let PhysicalKey::Code(code) = physical_key
+                            && let Some(vk) = keycode_to_win32_vk(code)
+                            && let Some(ch) = self.chord_engine.push_recorded_vk(vk)
+                        {
+                            self.settings_win_state.recording_preview = Some(ch);
+                            self.settings_win_dirty = true;
+                            if let Some(sw) = &self.settings_win {
+                                sw.window.request_redraw();
+                            }
+                        }
+                    } else if logical_key == Key::Named(NamedKey::Backspace)
                         && self.settings_win_state.go_back()
                     {
                         self.settings_win_dirty = true;
@@ -7388,6 +7511,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                     app_name: "Zly Network".to_owned(),
                                     title: format!("Copied Local IP: {ip}"),
                                     body: "LAN IPv4 address copied to clipboard.".to_owned(),
+                                    icon_key: None,
                                 });
                             }
                             NetworkAction::CyclePingTarget => {
@@ -7826,6 +7950,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                         app_name: "Clipboard".to_owned(),
                                         title: "Copied to Clipboard".to_owned(),
                                         body: entry.preview,
+                                        icon_key: None,
                                     });
                                 }
                             }
@@ -9515,20 +9640,27 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                             self.state.settings.enable_zly_notifications =
                                 !self.state.settings.enable_zly_notifications;
                             save_settings(&self.state.settings);
-                            if self.state.settings.enable_zly_notifications {
+                            if self.state.settings.enable_zly_notifications
+                                && self.state.settings.suppress_windows_native_toasts
+                            {
                                 self.guard.track_windows_toasts();
-                                Win32Shell::set_windows_toasts_enabled(false);
-                            } else {
                                 Win32Shell::set_windows_toasts_enabled(true);
+                                Win32Shell::suppress_native_windows_toast_host();
+                            } else {
+                                self.guard.restore_windows_toasts_now();
                             }
                             self.state.dirty = true;
                         }
                         HitAction::TestNotificationBanner => {
+                            let (sample_app, sample_icon) = Win32Shell::resolve_app_icon_key("WhatsApp")
+                                .map(|k| ("WhatsApp", Some(k)))
+                                .or_else(|| Win32Shell::resolve_app_icon_key("Chrome").map(|k| ("Chrome", Some(k))))
+                                .unwrap_or(("Explorer", Win32Shell::resolve_app_icon_key("Explorer")));
                             self.push_zly_notification(CapturedNotification {
-                                app_name: "Zly Shell".to_owned(),
-                                title: "Liquid Glass Notifications Active".to_owned(),
-                                body: "Windows toast boxes are replaced seamlessly in real time."
-                                    .to_owned(),
+                                app_name: sample_app.to_owned(),
+                                title: "Sample Notification".to_owned(),
+                                body: "Calm Liquid Glass with native app icon.".to_owned(),
+                                icon_key: sample_icon,
                             });
                         }
                         HitAction::ToggleStartupSetting => {
@@ -9813,6 +9945,104 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
     }
 }
 
+fn keycode_to_win32_vk(code: KeyCode) -> Option<u16> {
+    Some(match code {
+        KeyCode::KeyA => 0x41,
+        KeyCode::KeyB => 0x42,
+        KeyCode::KeyC => 0x43,
+        KeyCode::KeyD => 0x44,
+        KeyCode::KeyE => 0x45,
+        KeyCode::KeyF => 0x46,
+        KeyCode::KeyG => 0x47,
+        KeyCode::KeyH => 0x48,
+        KeyCode::KeyI => 0x49,
+        KeyCode::KeyJ => 0x4A,
+        KeyCode::KeyK => 0x4B,
+        KeyCode::KeyL => 0x4C,
+        KeyCode::KeyM => 0x4D,
+        KeyCode::KeyN => 0x4E,
+        KeyCode::KeyO => 0x4F,
+        KeyCode::KeyP => 0x50,
+        KeyCode::KeyQ => 0x51,
+        KeyCode::KeyR => 0x52,
+        KeyCode::KeyS => 0x53,
+        KeyCode::KeyT => 0x54,
+        KeyCode::KeyU => 0x55,
+        KeyCode::KeyV => 0x56,
+        KeyCode::KeyW => 0x57,
+        KeyCode::KeyX => 0x58,
+        KeyCode::KeyY => 0x59,
+        KeyCode::KeyZ => 0x5A,
+        KeyCode::Digit0 => 0x30,
+        KeyCode::Digit1 => 0x31,
+        KeyCode::Digit2 => 0x32,
+        KeyCode::Digit3 => 0x33,
+        KeyCode::Digit4 => 0x34,
+        KeyCode::Digit5 => 0x35,
+        KeyCode::Digit6 => 0x36,
+        KeyCode::Digit7 => 0x37,
+        KeyCode::Digit8 => 0x38,
+        KeyCode::Digit9 => 0x39,
+        KeyCode::F1 => 0x70,
+        KeyCode::F2 => 0x71,
+        KeyCode::F3 => 0x72,
+        KeyCode::F4 => 0x73,
+        KeyCode::F5 => 0x74,
+        KeyCode::F6 => 0x75,
+        KeyCode::F7 => 0x76,
+        KeyCode::F8 => 0x77,
+        KeyCode::F9 => 0x78,
+        KeyCode::F10 => 0x79,
+        KeyCode::F11 => 0x7A,
+        KeyCode::F12 => 0x7B,
+        KeyCode::ShiftLeft => 0xA0,
+        KeyCode::ShiftRight => 0xA1,
+        KeyCode::ControlLeft => 0xA2,
+        KeyCode::ControlRight => 0xA3,
+        KeyCode::AltLeft => 0xA4,
+        KeyCode::AltRight => 0xA5,
+        KeyCode::SuperLeft => 0x5B,
+        KeyCode::SuperRight => 0x5C,
+        KeyCode::Space => 0x20,
+        KeyCode::Enter | KeyCode::NumpadEnter => 0x0D,
+        KeyCode::Tab => 0x09,
+        KeyCode::Backspace => 0x08,
+        KeyCode::CapsLock => 0x14,
+        KeyCode::Backquote => 0xC0,
+        KeyCode::Minus => 0xBD,
+        KeyCode::Equal => 0xBB,
+        KeyCode::BracketLeft => 0xDB,
+        KeyCode::BracketRight => 0xDD,
+        KeyCode::Backslash => 0xDC,
+        KeyCode::Semicolon => 0xBA,
+        KeyCode::Quote => 0xDE,
+        KeyCode::Comma => 0xBC,
+        KeyCode::Period => 0xBE,
+        KeyCode::Slash => 0xBF,
+        KeyCode::Insert => 0x2D,
+        KeyCode::Delete => 0x2E,
+        KeyCode::Home => 0x24,
+        KeyCode::End => 0x23,
+        KeyCode::PageUp => 0x21,
+        KeyCode::PageDown => 0x22,
+        KeyCode::ArrowLeft => 0x25,
+        KeyCode::ArrowUp => 0x26,
+        KeyCode::ArrowRight => 0x27,
+        KeyCode::ArrowDown => 0x28,
+        KeyCode::Numpad0 => 0x60,
+        KeyCode::Numpad1 => 0x61,
+        KeyCode::Numpad2 => 0x62,
+        KeyCode::Numpad3 => 0x63,
+        KeyCode::Numpad4 => 0x64,
+        KeyCode::Numpad5 => 0x65,
+        KeyCode::Numpad6 => 0x66,
+        KeyCode::Numpad7 => 0x67,
+        KeyCode::Numpad8 => 0x68,
+        KeyCode::Numpad9 => 0x69,
+        _ => return None,
+    })
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut screenshot_out: Option<PathBuf> = None;
@@ -9937,6 +10167,7 @@ fn main() {
             "--section" if i + 1 < args.len() => {
                 settings_section_override = match args[i + 1].as_str() {
                     "dock" | "1" => Some(SettingsSection::Dock),
+                    "notifications" | "notif" => Some(SettingsSection::Notifications),
                     "modules" | "topbar" | "2" => Some(SettingsSection::ModulesHub),
                     "hardware" => Some(SettingsSection::ModuleDetail(ModuleSubPage::Hardware)),
                     "fps" => Some(SettingsSection::ModuleDetail(ModuleSubPage::FpsTelemetry)),
@@ -10501,28 +10732,57 @@ fn main() {
         let w = (NOTIF_W_LOGICAL * scale) as u32;
         let h = (NOTIF_H_LOGICAL * scale) as u32;
         let mut ns = NotificationState::new();
-        ns.push(CapturedNotification {
-            app_name: "Ekran Alıntısı Aracı".to_owned(),
-            title: "Ekran görüntüsü panoya kopyalandı".to_owned(),
-            body: "Ekran görüntüleri klasörüne otomatik olarak kaydedildi.".to_owned(),
-        });
-        ns.push(CapturedNotification {
-            app_name: "WhatsApp".to_owned(),
-            title: "Emir".to_owned(),
-            body: "Zly Liquid Glass bildirimleri tertemiz çalışıyor!".to_owned(),
-        });
+        let wa_key = Win32Shell::resolve_app_icon_key("WhatsApp");
+        let disc_key = Win32Shell::resolve_app_icon_key("Discord");
+        let chrome_key = Win32Shell::resolve_app_icon_key("Chrome");
+        ns.push(
+            CapturedNotification {
+                app_name: "Discord".to_owned(),
+                title: "Design Review".to_owned(),
+                body: "New notification cards look ultra clean!".to_owned(),
+                icon_key: disc_key.clone(),
+            },
+            &settings,
+        );
+        ns.push(
+            CapturedNotification {
+                app_name: "WhatsApp".to_owned(),
+                title: "Umut".to_owned(),
+                body: "Aksama bulusuyor muyuz?".to_owned(),
+                icon_key: wa_key.clone(),
+            },
+            &settings,
+        );
         for item in &mut ns.items {
             item.slide_x.snap_to(0.0);
             item.opacity.snap_to(1.0);
         }
         ns.hovered = true;
-        ns.cursor_log = [120.0, 44.0];
+        ns.cursor_log = [120.0, 40.0];
+        let mut icon_loader = AsyncIconLoader::spawn();
         render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
             if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
                 renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
             }
+            for key in [wa_key.as_deref(), disc_key.as_deref(), chrome_key.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(bmp) = Win32Platform::extract_shell_bitmap(Path::new(key), 256, false) {
+                    renderer.upload_icon(
+                        queue,
+                        key.to_owned(),
+                        bmp.width,
+                        bmp.height,
+                        &bmp.rgba,
+                        bmp.dominant_rgb,
+                    );
+                }
+            }
             let mut scene = UiScene::default();
             ns.build_scene(
+                renderer,
+                &mut icon_loader,
                 scale,
                 &settings,
                 [0.72, 0.04, 0.26, 0.28],
@@ -10542,25 +10802,63 @@ fn main() {
         let w = (NOTIF_W_LOGICAL * scale) as u32;
         let h = (NOTIF_H_LOGICAL * scale) as u32;
         let mut ns = NotificationState::new();
-        ns.push(CapturedNotification {
-            app_name: "Snipping Tool".to_owned(),
-            title: "Ekran görüntüsü panoya kopyalandı".to_owned(),
-            body: "Ekran görüntüleri klasörüne otomatik olarak kaydedildi.".to_owned(),
-        });
-        ns.push(CapturedNotification {
-            app_name: "WhatsApp".to_owned(),
-            title: "Emir".to_owned(),
-            body: "Bildirim Yöneticisi tertemiz çalışıyor!".to_owned(),
-        });
+        let wa_key = Win32Shell::resolve_app_icon_key("WhatsApp");
+        let disc_key = Win32Shell::resolve_app_icon_key("Discord");
+        let chrome_key = Win32Shell::resolve_app_icon_key("Chrome");
+        ns.push(
+            CapturedNotification {
+                app_name: "Chrome".to_owned(),
+                title: "GitHub".to_owned(),
+                body: "Pull request #42 merged cleanly.".to_owned(),
+                icon_key: chrome_key.clone(),
+            },
+            &settings,
+        );
+        ns.push(
+            CapturedNotification {
+                app_name: "Discord".to_owned(),
+                title: "Emir".to_owned(),
+                body: "Liquid Glass drawer matches Top Bar tone!".to_owned(),
+                icon_key: disc_key.clone(),
+            },
+            &settings,
+        );
+        ns.push(
+            CapturedNotification {
+                app_name: "WhatsApp".to_owned(),
+                title: "Umut".to_owned(),
+                body: "Aksama bulusuyor muyuz?".to_owned(),
+                icon_key: wa_key.clone(),
+            },
+            &settings,
+        );
         ns.open_drawer();
         ns.drawer_scale.snap_to(1.0);
         ns.drawer_opacity.snap_to(1.0);
+        let mut icon_loader = AsyncIconLoader::spawn();
         render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
             if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
                 renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
             }
+            for key in [wa_key.as_deref(), disc_key.as_deref(), chrome_key.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(bmp) = Win32Platform::extract_shell_bitmap(Path::new(key), 256, false) {
+                    renderer.upload_icon(
+                        queue,
+                        key.to_owned(),
+                        bmp.width,
+                        bmp.height,
+                        &bmp.rgba,
+                        bmp.dominant_rgb,
+                    );
+                }
+            }
             let mut scene = UiScene::default();
             ns.build_scene(
+                renderer,
+                &mut icon_loader,
                 scale,
                 &settings,
                 [0.72, 0.04, 0.26, 0.44],

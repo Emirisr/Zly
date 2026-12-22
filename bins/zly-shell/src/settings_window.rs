@@ -131,6 +131,7 @@ impl ShortcutCategory {
 pub enum SettingsSection {
     Appearance,
     Dock,
+    Notifications,
     ModulesHub,
     ModuleDetail(ModuleSubPage),
     Shortcuts,
@@ -138,12 +139,13 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const SIDEBAR: [(SettingsSection, &'static str, u32); 5] = [
+    pub const SIDEBAR: [(SettingsSection, &'static str, u32); 6] = [
         (Self::Appearance, "Appearance", 20),
         (Self::Dock, "Dock & Taskbar", 3),
+        (Self::Notifications, "Notifications", 43),
         (Self::ModulesHub, "Modules", 25),
         (Self::Shortcuts, "Shortcuts", 35),
-        (Self::System, "System & Alerts", 11),
+        (Self::System, "System", 11),
     ];
 
     pub fn sidebar_matches(self, item: SettingsSection) -> bool {
@@ -157,10 +159,11 @@ impl SettingsSection {
         match self {
             Self::Appearance => "Appearance & Theme".to_owned(),
             Self::Dock => "Dock & Taskbar".to_owned(),
+            Self::Notifications => "Notifications & Banners".to_owned(),
             Self::ModulesHub => "Modules Hub".to_owned(),
             Self::ModuleDetail(sub) => format!("Modules  ›  {}", sub.title()),
             Self::Shortcuts => "Global Multi-Key Shortcuts".to_owned(),
-            Self::System => "System, Animations & Alerts".to_owned(),
+            Self::System => "System & Animations".to_owned(),
         }
     }
 }
@@ -171,8 +174,10 @@ pub enum SettingsSliderKind {
     DockLiquid,
     PopoverGlass,
     TopBarGlass,
+    NotifGlass,
     DockCapsuleHeight,
     DockIconSize,
+    DockIconSpacing,
     DockBottomGap,
     DockMagStrength,
     DockMagSpread,
@@ -280,12 +285,19 @@ pub enum SettingsWinAction {
     StartRecordHotkey(HotkeyActionId),
     ClearHotkey(HotkeyActionId),
     ResetDefaultHotkeys,
-    // System & Alerts
+    // System & Notifications
     ToggleDesktopMenu,
     ToggleGenieAnim,
     ToggleBlockSnapBar,
     ToggleHideRecycleBin,
     ToggleZlyNotifications,
+    ToggleSuppressWindowsToasts,
+    ToggleNotifShowBanners,
+    ToggleNotifShowAppIcon,
+    ToggleNotifCompactMode,
+    CycleNotifDuration,
+    CycleNotifMaxBanners,
+    OpenNotificationCenter,
     ToggleDoNotDisturb,
     ToggleStartup,
     ToggleKeepAwakeState,
@@ -820,21 +832,21 @@ impl SettingsWindowState {
                 }
                 y += seg_h + 10.0;
 
-                self.draw_toggle_card(
+                self.draw_slider_card(
                     scene, s, pal, card_a, bdr, cx, y, half,
-                    "Adaptive App Harmony",
-                    "Matches maximized app tone (transparent on desktop!)",
-                    settings.dock_app_harmony,
-                    SettingsWinAction::ToggleDockAppHarmony,
+                    "Bottom Screen Gap",
+                    &format!("{} px", settings.dock_bottom_gap),
+                    settings.dock_bottom_gap as f32 / 40.0,
+                    SettingsSliderKind::DockBottomGap,
                 );
                 self.draw_slider_card(
                     scene, s, pal, card_a, bdr, cx + half + col_gap, y, half,
-                    "Bottom Screen Gap",
-                    &format!("{} px", settings.dock_bottom_gap),
-                    settings.dock_bottom_gap as f32 / 16.0,
-                    SettingsSliderKind::DockBottomGap,
+                    "Icon Spacing",
+                    &format!("{} px", settings.dock_icon_spacing),
+                    settings.dock_icon_spacing as f32 / 28.0,
+                    SettingsSliderKind::DockIconSpacing,
                 );
-                y += 62.0;
+                y += 60.0;
 
                 self.draw_slider_card(
                     scene, s, pal, card_a, bdr, cx, y, half,
@@ -850,7 +862,7 @@ impl SettingsWindowState {
                     (settings.dock_icon_size as f32 - 28.0) / 36.0,
                     SettingsSliderKind::DockIconSize,
                 );
-                y += 62.0;
+                y += 60.0;
 
                 self.draw_slider_card(
                     scene, s, pal, card_a, bdr, cx, y, half,
@@ -866,9 +878,10 @@ impl SettingsWindowState {
                     (settings.dock_mag_spread as f32 - 10.0) / 90.0,
                     SettingsSliderKind::DockMagSpread,
                 );
-                y += 64.0;
+                y += 62.0;
 
                 let dock_toggles = [
+                    ("Adaptive App Harmony", "Matches maximized app tone on shelf", settings.dock_app_harmony, SettingsWinAction::ToggleDockAppHarmony),
                     ("Enable Hover Magnification", "Smooth macOS parabolic icon wave", settings.dock_mag_enabled, SettingsWinAction::ToggleDockMagEnabled),
                     ("Dock Hover Tooltips", "Floating app title pill above icons", settings.show_dock_tooltips, SettingsWinAction::ToggleDockTooltips),
                     ("Hide Native Windows Taskbar", "Safe auto-restored Zly replacement", settings.hide_native_taskbar, SettingsWinAction::ToggleHideNativeTaskbar),
@@ -879,9 +892,77 @@ impl SettingsWindowState {
                     let col = i % 2;
                     let row = i / 2;
                     let tx = cx + col as f32 * (half + col_gap);
-                    let ty = y + row as f32 * 56.0;
+                    let ty = y + row as f32 * 52.0;
                     self.draw_toggle_card(scene, s, pal, card_a, bdr, tx, ty, half, t, sub, on, act);
                 }
+            }
+            SettingsSection::Notifications => {
+                let mut y = y0;
+                self.draw_section_lbl(scene, s, cx, y, "DELIVERY & WINDOWS NATIVE POPUP CONTROL");
+                y += 18.0;
+                let delivery = [
+                    ("Zly Liquid Glass Notifications", "Capture & display alerts in Zly UI", settings.enable_zly_notifications, SettingsWinAction::ToggleZlyNotifications),
+                    ("Disable Windows Side Popups", "Hide native Windows banners (Zly UI only)", settings.suppress_windows_native_toasts, SettingsWinAction::ToggleSuppressWindowsToasts),
+                    ("Show Popups on Main Screen", "Off = silent Notification Center history only", settings.notif_show_banners, SettingsWinAction::ToggleNotifShowBanners),
+                    ("Do Not Disturb", "Temporarily pause floating banners", dnd_active, SettingsWinAction::ToggleDoNotDisturb),
+                ];
+                for (i, (t, sub, on, act)) in delivery.into_iter().enumerate() {
+                    let tx = cx + (i % 2) as f32 * (half + col_gap);
+                    let ty = y + (i / 2) as f32 * 56.0;
+                    self.draw_toggle_card(scene, s, pal, card_a, bdr, tx, ty, half, t, sub, on, act);
+                }
+                y += 2.0 * 56.0 + 12.0;
+
+                self.draw_section_lbl(scene, s, cx, y, "CARD DESIGN, APP ICON & LIQUID GLASS");
+                y += 18.0;
+                self.draw_toggle_card(
+                    scene, s, pal, card_a, bdr, cx, y, half,
+                    "Show App Icon",
+                    "Real sender app logo beside each message",
+                    settings.notif_show_app_icon,
+                    SettingsWinAction::ToggleNotifShowAppIcon,
+                );
+                self.draw_toggle_card(
+                    scene, s, pal, card_a, bdr, cx + half + col_gap, y, half,
+                    "Compact Minimal Layout",
+                    "Slim 2-line cards for maximum calm",
+                    settings.notif_compact_mode,
+                    SettingsWinAction::ToggleNotifCompactMode,
+                );
+                y += 58.0;
+
+                self.draw_slider_card(
+                    scene, s, pal, card_a, bdr, cx, y, half,
+                    "Notification Liquid Glass",
+                    &if settings.notif_glass_percent == 0 {
+                        "Matte".into()
+                    } else {
+                        format!("{}%", settings.notif_glass_percent)
+                    },
+                    settings.notif_glass_percent as f32 / 100.0,
+                    SettingsSliderKind::NotifGlass,
+                );
+                let dur_lbl = format!("Duration: {}s (Click)", settings.notif_duration_secs);
+                let max_lbl = format!("Max Banners: {} (Click)", settings.notif_max_banners);
+                let sub_btn_w = (half - 8.0) * 0.5;
+                self.draw_action_btn(
+                    scene, s, pal, card_a, bdr, cx + half + col_gap, y + 10.0, sub_btn_w, 34.0,
+                    &dur_lbl, SettingsWinAction::CycleNotifDuration,
+                );
+                self.draw_action_btn(
+                    scene, s, pal, card_a, bdr, cx + half + col_gap + sub_btn_w + 8.0, y + 10.0, sub_btn_w, 34.0,
+                    &max_lbl, SettingsWinAction::CycleNotifMaxBanners,
+                );
+                y += 68.0;
+
+                self.draw_action_btn(
+                    scene, s, pal, card_a, bdr, cx, y, half, 34.0,
+                    "Preview Notification Banner", SettingsWinAction::PreviewNotification,
+                );
+                self.draw_action_btn(
+                    scene, s, pal, card_a, bdr, cx + half + col_gap, y, half, 34.0,
+                    "Open Notification Center", SettingsWinAction::OpenNotificationCenter,
+                );
             }
             SettingsSection::ModulesHub => {
                 let mut y = y0;
@@ -1298,14 +1379,14 @@ impl SettingsWindowState {
                 .recording_preview
                 .as_ref()
                 .filter(|c| !c.is_empty())
-                .map(|c| format!("Holding: {}  —  Release keys to save (Esc cancels)", c.format_human()))
-                .unwrap_or_else(|| format!("Recording [{}] — Hold 1–8 keys (e.g. LCtrl + LAlt), then release to save!", rec_act.label()));
+                .map(|c| format!("Captured: {}  —  CLICK (Right or Left) to save (Esc cancels)", c.format_human()))
+                .unwrap_or_else(|| format!("Recording [{}] — Press 1–8 keys, then CLICK (Right or Left) to save", rec_act.label()));
             (live, TEXT_LIVE, srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.85))
         } else if let Some(ref w) = self.hotkey_warning {
             (w.clone(), TEXT_WARN, srgb_rgba(0xF8, 0x71, 0x71, 0.72))
         } else {
             (
-                "Click any badge, press ANY 1–8 keys (including modifier-only like LCtrl + LAlt), then release to lock!".to_owned(),
+                "Click any badge, press your keys (1–8 keys), then CLICK (Right or Left) to save (Esc cancels).".to_owned(),
                 TEXT_SECONDARY,
                 bdr,
             )
