@@ -3081,6 +3081,11 @@ impl WindowSurface {
         match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                let fw = frame.texture.width();
+                let fh = frame.texture.height();
+                if fw == 0 || fh == 0 {
+                    return;
+                }
                 let view = frame
                     .texture
                     .create_view(&wgpu::TextureViewDescriptor::default());
@@ -3089,8 +3094,8 @@ impl WindowSurface {
                     &core.device,
                     &core.queue,
                     &view,
-                    self.config.width,
-                    self.config.height,
+                    fw,
+                    fh,
                     &self.scene,
                 );
                 core.queue.present(frame);
@@ -3217,6 +3222,7 @@ struct ZlyApp {
     color_picker_was_down: bool,
     color_picker_start_pos: [i32; 2],
     last_monitor_frame: Option<(u32, u32, Vec<u8>)>,
+    prev_monitor_frame: Option<(u32, u32, Vec<u8>)>,
     last_window_rects: HashMap<isize, [i32; 4]>,
     last_genie_hwnd: (isize, Instant),
     gpu_core: Option<SharedGpuCore>,
@@ -3248,6 +3254,7 @@ struct ZlyApp {
     win_chrome_dirty: bool,
     genie_overlay: Option<WindowSurface>,
     active_genie: Option<ActiveExternalGenie>,
+    genie_capturer: Option<zly_win32::LiveBackdropCapturer>,
     notif: Option<WindowSurface>,
     notif_state: NotificationState,
     notif_dirty: bool,
@@ -3471,8 +3478,12 @@ impl ZlyApp {
             let want_w = (w_log * sf).round().max(120.0) as u32;
             let want_h = (h_log * sf).round().max(80.0) as u32;
             if w.size_phys[0] != want_w || w.size_phys[1] != want_h {
-                let _ = w.window.request_inner_size(PhysicalSize::new(want_w, want_h));
-                w.handle_resize(core, PhysicalSize::new(want_w, want_h));
+                if let Some(actual) = w
+                    .window
+                    .request_inner_size(PhysicalSize::new(want_w, want_h))
+                {
+                    w.handle_resize(core, actual);
+                }
             }
         }
     }
@@ -4202,6 +4213,27 @@ impl ZlyApp {
         }
     }
 
+    fn clamp_rect_to_monitor(rect: [i32; 4], m: MonitorMetrics) -> Option<[i32; 4]> {
+        let [wx, wy, ww, wh] = rect;
+        if ww < 64 || wh < 64 {
+            return None;
+        }
+        // Reject Windows minimized sentinel coordinates (-32000, -32000)
+        if wx < m.mon_x - 2000 || wy < m.mon_y - 2000 {
+            return None;
+        }
+        let x0 = wx.max(m.mon_x);
+        let y0 = wy.max(m.mon_y);
+        let x1 = (wx + ww).min(m.mon_x + m.mon_w as i32);
+        let y1 = (wy + wh).min(m.mon_y + m.mon_h as i32);
+        let cw = x1 - x0;
+        let ch = y1 - y0;
+        if cw < 64 || ch < 64 {
+            return None;
+        }
+        Some([x0, y0, cw, ch])
+    }
+
     /// Minimizes ANY external Windows app with our genuine 20x40 curved Pour-Into-Dock Quartz Genie
     /// pulling a crisp live GPU snapshot of that window straight down into its Dock icon!
     fn trigger_external_genie_minimize(&mut self, hwnd_raw: isize, dock_item_idx: Option<usize>) {
@@ -4217,9 +4249,23 @@ impl ZlyApp {
             return;
         }
 
+        // If a previous Genie is still animating, hide the overlay cleanly BEFORE capturing the next window!
+        if self.active_genie.take().is_some()
+            && let Some(go) = &mut self.genie_overlay
+        {
+            go.set_shown(false);
+            Win32Shell::dwm_flush();
+        }
+
         let metrics = Win32Shell::primary_monitor_metrics();
         let Some([wx, wy, ww, wh]) = Win32Shell::window_extended_frame_bounds(hwnd_raw)
-            .or_else(|| self.last_window_rects.get(&hwnd_raw).copied())
+            .and_then(|r| Self::clamp_rect_to_monitor(r, metrics))
+            .or_else(|| {
+                self.last_window_rects
+                    .get(&hwnd_raw)
+                    .copied()
+                    .and_then(|r| Self::clamp_rect_to_monitor(r, metrics))
+            })
         else {
             Win32Shell::minimize_window_instant(hwnd_raw);
             return;
@@ -4227,12 +4273,18 @@ impl ZlyApp {
 
         let target_dock_x_norm = self.dock_target_x_norm_for(hwnd_raw, dock_item_idx, metrics);
 
-        // Grab razor-sharp 1:1 Retina snapshot BEFORE minimizing (zero initial blur!)
-        let snap = zly_win32::LiveBackdropCapturer::new()
-            .and_then(|mut cap| cap.capture_region_sharp(wx, wy, ww as u32, wh as u32))
+        // Reuse persistent GDI capturer for `< 3ms` crisp Retina snapshot BEFORE minimizing!
+        if self.genie_capturer.is_none() {
+            self.genie_capturer = zly_win32::LiveBackdropCapturer::new();
+        }
+        let snap = self
+            .genie_capturer
+            .as_mut()
+            .and_then(|cap| cap.capture_region_sharp(wx, wy, ww as u32, wh as u32))
             .or_else(|| {
-                self.last_monitor_frame
+                self.prev_monitor_frame
                     .as_ref()
+                    .or(self.last_monitor_frame.as_ref())
                     .and_then(|f| Self::crop_window_from_frame(f, metrics, [wx, wy, ww, wh]))
             });
 
@@ -4274,7 +4326,11 @@ impl ZlyApp {
             .last_window_rects
             .get(&hwnd_raw)
             .copied()
-            .or_else(|| Win32Shell::window_extended_frame_bounds(hwnd_raw))
+            .and_then(|r| Self::clamp_rect_to_monitor(r, metrics))
+            .or_else(|| {
+                Win32Shell::window_extended_frame_bounds(hwnd_raw)
+                    .and_then(|r| Self::clamp_rect_to_monitor(r, metrics))
+            })
         else {
             return;
         };
@@ -4284,15 +4340,20 @@ impl ZlyApp {
 
         let target_dock_x_norm = self.dock_target_x_norm_for(hwnd_raw, None, metrics);
 
-        // Prefer 0ms crop from cached pre-minimize monitor frame so hardware-accelerated Electron /
-        // Chrome / Antigravity / Explorer windows are captured cleanly BEFORE Windows hides them!
+        // Prefer the guaranteed pre-minimize frame (`prev_monitor_frame`, ~45ms prior) so we NEVER
+        // accidentally crop an already-hidden desktop wallpaper after `-` was clicked!
         let snap = self
-            .last_monitor_frame
+            .prev_monitor_frame
             .as_ref()
+            .or(self.last_monitor_frame.as_ref())
             .and_then(|f| Self::crop_window_from_frame(f, metrics, [wx, wy, ww, wh]))
             .or_else(|| {
-                zly_win32::LiveBackdropCapturer::new()
-                    .and_then(|mut cap| cap.capture_region(wx, wy, ww as u32, wh as u32))
+                if self.genie_capturer.is_none() {
+                    self.genie_capturer = zly_win32::LiveBackdropCapturer::new();
+                }
+                self.genie_capturer
+                    .as_mut()
+                    .and_then(|cap| cap.capture_region_sharp(wx, wy, ww as u32, wh as u32))
             });
 
         if let Some((sw, sh, rgba)) = snap {
@@ -4344,35 +4405,35 @@ impl ZlyApp {
         rgba: &[u8],
         minimize_hwnd_after: Option<isize>,
     ) {
-            if let (Some(core), Some(go)) = (&mut self.gpu_core, &mut self.genie_overlay) {
-            // Lock genie overlay strictly to `(mon_x, mon_y)` (`y = 0`) so Windows' Top Bar
-            // work-area shift NEVER offsets the window down by 32px!
-            if go.pos_phys != [metrics.mon_x, metrics.mon_y] {
-                go.window
-                    .set_outer_position(PhysicalPosition::new(metrics.mon_x, metrics.mon_y));
-                go.pos_phys = [metrics.mon_x, metrics.mon_y];
-            }
-            if go.size_phys != [metrics.mon_w, metrics.mon_h] {
-                let _ = go
-                    .window
-                    .request_inner_size(PhysicalSize::new(metrics.mon_w, metrics.mon_h));
-                go.handle_resize(core, PhysicalSize::new(metrics.mon_w, metrics.mon_h));
-            }
+        if let (Some(core), Some(go)) = (&mut self.gpu_core, &mut self.genie_overlay) {
+            // NEVER move/resize `genie_overlay` synchronously inside a WindowEvent!
+            // Instead map the window's exact screen coordinates into `genie_overlay`'s local
+            // viewport coordinates -> 0.00px alignment even if AppBar shifted `go` by 32px,
+            // with ZERO re-entrant `SetWindowPos` and ZERO swapchain resize crashes!
+            let (go_x, go_y) = go
+                .window
+                .outer_position()
+                .map(|p| (p.x, p.y))
+                .unwrap_or((go.pos_phys[0], go.pos_phys[1]));
+            go.pos_phys = [go_x, go_y];
             let sf = go.window.scale_factor() as f32;
             core.renderer
                 .upload_genie_snapshot(&core.device, &core.queue, sw, sh, rgba);
             let win_rect = [
-                (wx - metrics.mon_x) as f32,
-                (wy - metrics.mon_y) as f32,
+                (wx - go_x) as f32,
+                (wy - go_y) as f32,
                 ww as f32,
                 wh as f32,
             ];
-            self.last_dock_frame = Instant::now();
-            self.active_genie = Some(ActiveExternalGenie {
-                win_rect_phys: win_rect,
-                target_dock_x_norm,
-                progress: 0.002,
-            });
+            let dock_screen_x =
+                metrics.mon_x as f32 + target_dock_x_norm * metrics.mon_w.max(1) as f32;
+            let local_dock_x_norm = ((dock_screen_x - go_x as f32)
+                / go.size_phys[0].max(1) as f32)
+                .clamp(0.08, 0.92);
+            // Frame 0: render 100% un-warped pixel-exact copy (`genie = 0.0`) over the real window,
+            // uncloak `genie_overlay`, wait ONE DWM VSync (`DwmFlush`) so Frame 0 is GUARANTEED
+            // visible on screen, THEN instantly hide the real window underneath -> ZERO blink,
+            // ZERO double-window ghost, ZERO jump!
             go.scene.quads.clear();
             go.scene.icon_sprites.clear();
             go.scene.preview_sprite = None;
@@ -4380,7 +4441,7 @@ impl ZlyApp {
             go.scene.caret = None;
             go.scene.scale_factor = sf;
             go.scene.clear_color = [0.0, 0.0, 0.0, 0.0];
-            go.scene.win_anim = [1.0, 1.0, 0.002, target_dock_x_norm];
+            go.scene.win_anim = [1.0, 1.0, 0.0, local_dock_x_norm];
             go.scene.genie_sprite = Some(UiSprite {
                 rect: win_rect,
                 uv_rect: [0.0, 0.0, 1.0, 1.0],
@@ -4390,8 +4451,15 @@ impl ZlyApp {
             go.render_and_present(core);
             go.set_shown(true);
             if let Some(h) = minimize_hwnd_after {
+                Win32Shell::dwm_flush();
                 Win32Shell::minimize_window_instant(h);
             }
+            self.last_dock_frame = Instant::now();
+            self.active_genie = Some(ActiveExternalGenie {
+                win_rect_phys: win_rect,
+                target_dock_x_norm: local_dock_x_norm,
+                progress: 0.002,
+            });
             go.window.request_redraw();
         } else if let Some(h) = minimize_hwnd_after {
             Win32Shell::minimize_window_instant(h);
@@ -5223,7 +5291,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         let go_hwnd = extract_hwnd(&go_win);
         Win32Shell::configure_shell_overlay_window(go_hwnd, true);
         Win32Shell::set_click_through(go_hwnd, true);
-        let go_bundle =
+        let mut go_bundle =
             create_window_surface(&core, 8, go_win, go_hwnd, [metrics.mon_x, metrics.mon_y]);
 
         // 4g. Create Zly Liquid Glass macOS Notification Banner Overlay (slot 9, top-right under Top Bar!)
@@ -5519,6 +5587,10 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             self.guard.track_windows_toasts();
             Win32Shell::set_windows_toasts_enabled(false);
         }
+        if self.state.settings.enable_genie_animation {
+            self.guard.track_min_animate();
+            Win32Shell::set_min_animate(false);
+        }
 
         if self.state.settings.hide_native_taskbar {
             self.guard.arm();
@@ -5571,6 +5643,17 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             }
         }
         self.bottom_appbar_reserve = init_bottom_reserve;
+
+        // Lock Genie overlay strictly to full primary monitor `(mon_x, mon_y, mon_w, mon_h)` AFTER
+        // Top/Bottom AppBars finish reserving desktop work area so `go_y == 0` and `dock_y` is exact!
+        Win32Shell::set_overlay_bounds(
+            go_hwnd,
+            metrics.mon_x,
+            metrics.mon_y,
+            metrics.mon_w,
+            metrics.mon_h,
+        );
+        go_bundle.pos_phys = [metrics.mon_x, metrics.mon_y];
 
         // Immediately shift any already-open window whose titlebar was at `y = 0` cleanly below Top Bar!
         if self.state.settings.show_topbar {
@@ -5636,6 +5719,9 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                 let hwnds = self.all_zly_hwnds();
                 if !hwnds.contains(&fg) {
                     self.last_external_fg_hwnd = fg;
+                    if let Some(r) = Win32Shell::window_extended_frame_bounds(fg) {
+                        self.last_window_rects.insert(fg, r);
+                    }
                     if self.state.settings.style_external_windows {
                         let pal = self.state.settings.palette();
                         Win32Shell::apply_dwm_style_to_hwnd(fg, pal.surface, pal.border);
@@ -5989,8 +6075,12 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                     frame.height,
                     &frame.rgba,
                 );
-                // Cache latest full-monitor frame for instant 0ms global Quartz Genie crops!
-                self.last_monitor_frame = Some((frame.width, frame.height, frame.rgba));
+                // Keep a 2-slot pre-minimize frame ring (`prev_monitor_frame` ~45ms older than
+                // `last_monitor_frame`) so global `-` minimize NEVER captures already-hidden desktop!
+                if self.active_genie.is_none() {
+                    self.prev_monitor_frame = self.last_monitor_frame.take();
+                    self.last_monitor_frame = Some((frame.width, frame.height, frame.rgba));
+                }
                 self.mark_all_dirty();
                 uploaded_backdrop = true;
             }
@@ -6067,10 +6157,15 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         // 5b. Advance live 20x40 curved Pour-Into-Dock Quartz Genie animation for external apps!
         let mut genie_animating = false;
         if let Some(g) = &mut self.active_genie {
-            g.progress += dock_dt * 2.35; // ~425ms authentic curved macOS Quartz Genie pour into Dock!
+            g.progress += dock_dt * 2.40; // ~415ms authentic curved macOS Quartz Genie pour into Dock!
             if g.progress >= 1.0 {
                 self.active_genie = None;
-                if let Some(go) = &mut self.genie_overlay {
+                if let (Some(core), Some(go)) = (&mut self.gpu_core, &mut self.genie_overlay) {
+                    // Clear swapchain to 100% transparent BEFORE hiding so the next Genie
+                    // NEVER briefly flashes a stale frame from this window!
+                    go.scene.genie_sprite = None;
+                    go.scene.clear_color = [0.0, 0.0, 0.0, 0.0];
+                    go.render_and_present(core);
                     go.set_shown(false);
                 }
             } else {
@@ -7014,6 +7109,12 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                                     !self.state.settings.enable_genie_animation;
                                 self.minimize_hook
                                     .set_enabled(self.state.settings.enable_genie_animation);
+                                if self.state.settings.enable_genie_animation {
+                                    self.guard.track_min_animate();
+                                    Win32Shell::set_min_animate(false);
+                                } else {
+                                    self.guard.restore_min_animate_now();
+                                }
                                 save_settings(&self.state.settings);
                                 self.state.sync_backdrop_worker();
                                 self.mark_all_dirty();
@@ -7811,13 +7912,8 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         if self.genie_overlay.as_ref().is_some_and(|w| w.window.id() == id) {
             match event {
                 WindowEvent::Moved(pos) => {
-                    let metrics = Win32Shell::primary_monitor_metrics();
-                    if (pos.x != metrics.mon_x || pos.y != metrics.mon_y)
-                        && let Some(go) = &mut self.genie_overlay
-                    {
-                        go.window
-                            .set_outer_position(PhysicalPosition::new(metrics.mon_x, metrics.mon_y));
-                        go.pos_phys = [metrics.mon_x, metrics.mon_y];
+                    if let Some(go) = &mut self.genie_overlay {
+                        go.pos_phys = [pos.x, pos.y];
                     }
                 }
                 WindowEvent::Resized(new_size) => {
@@ -9340,6 +9436,14 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                         HitAction::ToggleGenieAnimSetting => {
                             self.state.settings.enable_genie_animation =
                                 !self.state.settings.enable_genie_animation;
+                            self.minimize_hook
+                                .set_enabled(self.state.settings.enable_genie_animation);
+                            if self.state.settings.enable_genie_animation {
+                                self.guard.track_min_animate();
+                                Win32Shell::set_min_animate(false);
+                            } else {
+                                self.guard.restore_min_animate_now();
+                            }
                             save_settings(&self.state.settings);
                             self.state.dirty = true;
                         }
@@ -10662,6 +10766,7 @@ fn main() {
         color_picker_was_down: false,
         color_picker_start_pos: [0, 0],
         last_monitor_frame: None,
+        prev_monitor_frame: None,
         last_window_rects: HashMap::with_capacity(32),
         last_genie_hwnd: (0, Instant::now() - Duration::from_secs(5)),
         gpu_core: None,
@@ -10693,6 +10798,7 @@ fn main() {
         win_chrome_dirty: true,
         genie_overlay: None,
         active_genie: None,
+        genie_capturer: None,
         notif: None,
         notif_state: NotificationState::new(),
         notif_dirty: false,

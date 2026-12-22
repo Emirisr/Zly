@@ -18,8 +18,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TEXT_COLOR, DWMWA_TRANSITIONS_FORCEDISABLED,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_NONE,
-    DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmGetWindowAttribute,
-    DwmSetWindowAttribute,
+    DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmFlush,
+    DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::Graphics::Gdi::{
@@ -59,19 +59,19 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, EVENT_SYSTEM_MINIMIZESTART, EnumWindows, FindWindowExW, FindWindowW,
-    GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
-    GetMessageW, GetParent, GetWindowLongW, GetWindowRect, GetWindowTextW,
+    ANIMATIONINFO, CallNextHookEx, EVENT_SYSTEM_MINIMIZESTART, EnumWindows, FindWindowExW,
+    FindWindowW, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW,
+    GetForegroundWindow, GetMessageW, GetParent, GetWindowLongW, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, HHOOK, HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, MSG,
-    MSLLHOOKSTRUCT, PostMessageW, PostThreadMessageW, SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_HIDE,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW,
-    SetForegroundWindow, SetWindowLongW, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    SystemParametersInfoW, UnhookWindowsHookEx, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_COMMAND, WM_HOTKEY, WM_QUIT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME, WindowFromPoint, HWND_BROADCAST,
-    SMTO_ABORTIFHUNG,
+    MSLLHOOKSTRUCT, PostMessageW, PostThreadMessageW, SPI_GETANIMATION, SPI_SETANIMATION,
+    SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow,
+    SetWindowLongW, SetWindowPos, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
+    UnhookWindowsHookEx, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE,
+    WM_COMMAND, WM_HOTKEY, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WS_CAPTION,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_THICKFRAME, WindowFromPoint, HWND_BROADCAST, SMTO_ABORTIFHUNG,
 };
 use windows::core::{BOOL, Interface, PCWSTR, PWSTR, w};
 
@@ -1439,6 +1439,67 @@ impl Win32Shell {
     /// Minimizes an external application window instantaneously with ZERO Windows native
     /// duplicate shrink animation (`DWMWA_TRANSITIONS_FORCEDISABLED = 1` during `SW_MINIMIZE`)
     /// so Zly's 12x24 curved macOS Genie funnel is the ONLY animation on screen!
+    /// Waits for one DWM VSync composition pass so newly rendered/uncloaked DirectComposition
+    /// overlays are guaranteed visible on screen before hiding the underlying external window.
+    pub fn dwm_flush() {
+        unsafe {
+            let _ = DwmFlush();
+        }
+    }
+
+    /// Positions a shell overlay window strictly at exact physical screen bounds without activating it.
+    pub fn set_overlay_bounds(hwnd_raw: isize, x: i32, y: i32, w: u32, h: u32) {
+        if hwnd_raw == 0 || w == 0 || h == 0 {
+            return;
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                HWND(hwnd_raw as *mut _),
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                w as i32,
+                h as i32,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+
+    /// Reads Windows' official minimize/maximize window animation setting (`SPI_GETANIMATION`).
+    pub fn get_min_animate() -> bool {
+        let mut info = ANIMATIONINFO {
+            cbSize: std::mem::size_of::<ANIMATIONINFO>() as u32,
+            iMinAnimate: 1,
+        };
+        unsafe {
+            let _ = SystemParametersInfoW(
+                SPI_GETANIMATION,
+                info.cbSize,
+                Some(&mut info as *mut _ as *mut _),
+                windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+        }
+        info.iMinAnimate != 0
+    }
+
+    /// Sets Windows' official minimize/maximize window animation setting (`SPI_SETANIMATION`)
+    /// so Windows' native shrink animation NEVER fights Zly's DX12 Quartz Genie.
+    /// Always saved & restored automatically by `SafeRecoveryGuard` on exit/panic!
+    pub fn set_min_animate(enabled: bool) {
+        let mut info = ANIMATIONINFO {
+            cbSize: std::mem::size_of::<ANIMATIONINFO>() as u32,
+            iMinAnimate: if enabled { 1 } else { 0 },
+        };
+        unsafe {
+            let _ = SystemParametersInfoW(
+                SPI_SETANIMATION,
+                info.cbSize,
+                Some(&mut info as *mut _ as *mut _),
+                windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+        }
+    }
+
     pub fn minimize_window_instant(hwnd_raw: isize) {
         if hwnd_raw == 0 {
             return;
@@ -1454,6 +1515,8 @@ impl Win32Shell {
                 std::mem::size_of::<BOOL>() as u32,
             );
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            // Wait 1 VSync so DWM commits the instant minimize BEFORE re-enabling transitions!
+            let _ = DwmFlush();
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_TRANSITIONS_FORCEDISABLED,

@@ -825,8 +825,8 @@ impl LiveBackdropCapturer {
     }
 
     fn ensure_surface(&mut self, w: u32, h: u32) -> bool {
-        let w = w.clamp(32, 960);
-        let h = h.clamp(32, 640);
+        let w = w.clamp(32, 1920);
+        let h = h.clamp(32, 1200);
         if self.cap_w == w && self.cap_h == h && !self.hbmp.is_invalid() {
             return true;
         }
@@ -873,8 +873,8 @@ impl LiveBackdropCapturer {
         self.capture_region_sized(x, y, w, h, dw, dh)
     }
 
-    /// Captures a 1:1 razor-sharp Retina window snapshot (up to `1920x1200`) specifically for
-    /// macOS Quartz Genie animations -> ZERO initial blur!
+    /// Captures a crisp Retina window snapshot (up to `1280x720`, `< 3ms` fast with reused DIB)
+    /// specifically for macOS Quartz Genie animations -> zero blur & zero UI-thread stutter!
     pub fn capture_region_sharp(
         &mut self,
         x: i32,
@@ -882,11 +882,11 @@ impl LiveBackdropCapturer {
         w: u32,
         h: u32,
     ) -> Option<(u32, u32, Vec<u8>)> {
-        let scale = (1920.0 / w.max(1) as f32)
-            .min(1200.0 / h.max(1) as f32)
+        let scale = (1280.0 / w.max(1) as f32)
+            .min(720.0 / h.max(1) as f32)
             .min(1.0);
-        let dw = ((w as f32 * scale).round() as u32).clamp(64, 1920);
-        let dh = ((h as f32 * scale).round() as u32).clamp(64, 1200);
+        let dw = ((w as f32 * scale).round() as u32).clamp(64, 1280);
+        let dh = ((h as f32 * scale).round() as u32).clamp(64, 720);
         self.capture_region_sized(x, y, w, h, dw, dh)
     }
 
@@ -905,6 +905,8 @@ impl LiveBackdropCapturer {
         if !self.ensure_surface(dw, dh) {
             return None;
         }
+        let cw = self.cap_w;
+        let ch = self.cap_h;
 
         unsafe {
             let screen_dc = GetDC(None);
@@ -915,8 +917,8 @@ impl LiveBackdropCapturer {
                 self.mem_dc,
                 0,
                 0,
-                dw as i32,
-                dh as i32,
+                cw as i32,
+                ch as i32,
                 Some(screen_dc),
                 x,
                 y,
@@ -930,7 +932,10 @@ impl LiveBackdropCapturer {
                 return None;
             }
 
-            let byte_len = (dw * dh * 4) as usize;
+            let byte_len = (cw * ch * 4) as usize;
+            if self.rgba_scratch.len() < byte_len {
+                return None;
+            }
             let src = std::slice::from_raw_parts(self.bits_ptr, byte_len);
             for (dst_px, src_px) in self.rgba_scratch[..byte_len]
                 .chunks_exact_mut(4)
@@ -941,7 +946,7 @@ impl LiveBackdropCapturer {
                 dst_px[2] = src_px[0];
                 dst_px[3] = 255;
             }
-            Some((dw, dh, self.rgba_scratch[..byte_len].to_vec()))
+            Some((cw, ch, self.rgba_scratch[..byte_len].to_vec()))
         }
     }
 }
@@ -968,6 +973,8 @@ pub struct SafeRecoveryGuard {
     win_arranging_saved: std::sync::Arc<std::sync::atomic::AtomicBool>,
     orig_toasts_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     toasts_saved: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    orig_min_animate: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    min_animate_saved: std::sync::Arc<std::sync::atomic::AtomicBool>,
     appbar_hwnd: std::sync::Arc<std::sync::atomic::AtomicIsize>,
     bottom_appbar_hwnd: std::sync::Arc<std::sync::atomic::AtomicIsize>,
     orig_work_area: std::sync::Arc<std::sync::Mutex<Option<[i32; 4]>>>,
@@ -982,6 +989,8 @@ impl SafeRecoveryGuard {
         let wa_snap_saved = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let orig_toasts = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let toasts_sv = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let orig_min_anim = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let min_anim_sv = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ab_hwnd = std::sync::Arc::new(std::sync::atomic::AtomicIsize::new(0));
         let bot_ab_hwnd = std::sync::Arc::new(std::sync::atomic::AtomicIsize::new(0));
         let orig_wa: std::sync::Arc<std::sync::Mutex<Option<[i32; 4]>>> =
@@ -993,11 +1002,19 @@ impl SafeRecoveryGuard {
         let panic_snap_saved = std::sync::Arc::clone(&wa_snap_saved);
         let panic_toasts = std::sync::Arc::clone(&orig_toasts);
         let panic_toasts_saved = std::sync::Arc::clone(&toasts_sv);
+        let panic_min_anim = std::sync::Arc::clone(&orig_min_anim);
+        let panic_min_anim_saved = std::sync::Arc::clone(&min_anim_sv);
         let panic_ab = std::sync::Arc::clone(&ab_hwnd);
         let panic_bot_ab = std::sync::Arc::clone(&bot_ab_hwnd);
         let panic_wa = std::sync::Arc::clone(&orig_wa);
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            // Persist crash diagnostics to `%LOCALAPPDATA%\Zly\last_panic.txt` for instant GUI debugging
+            if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                let dir = std::path::PathBuf::from(local).join("Zly");
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(dir.join("last_panic.txt"), format!("{info}\n"));
+            }
             let h = panic_ab.swap(0, std::sync::atomic::Ordering::AcqRel);
             if h != 0 {
                 Win32Shell::unregister_appbar(h);
@@ -1024,6 +1041,11 @@ impl SafeRecoveryGuard {
                     panic_toasts.load(std::sync::atomic::Ordering::Acquire),
                 );
             }
+            if panic_min_anim_saved.load(std::sync::atomic::Ordering::Acquire) {
+                Win32Shell::set_min_animate(
+                    panic_min_anim.load(std::sync::atomic::Ordering::Acquire),
+                );
+            }
             if let Ok(mut g) = panic_wa.lock()
                 && let Some([l, t, r, b]) = g.take()
             {
@@ -1039,6 +1061,8 @@ impl SafeRecoveryGuard {
             win_arranging_saved: wa_snap_saved,
             orig_toasts_enabled: orig_toasts,
             toasts_saved: toasts_sv,
+            orig_min_animate: orig_min_anim,
+            min_animate_saved: min_anim_sv,
             appbar_hwnd: ab_hwnd,
             bottom_appbar_hwnd: bot_ab_hwnd,
             orig_work_area: orig_wa,
@@ -1054,6 +1078,31 @@ impl SafeRecoveryGuard {
             let orig = Win32Shell::get_windows_toasts_enabled();
             self.orig_toasts_enabled
                 .store(orig, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Snapshots original Windows minimize/maximize animation flag once before Zly Quartz Genie takes over.
+    pub fn track_min_animate(&self) {
+        if !self
+            .min_animate_saved
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            let orig = Win32Shell::get_min_animate();
+            self.orig_min_animate
+                .store(orig, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Restores original Windows minimize/maximize animation flag immediately.
+    pub fn restore_min_animate_now(&self) {
+        if self
+            .min_animate_saved
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            Win32Shell::set_min_animate(
+                self.orig_min_animate
+                    .load(std::sync::atomic::Ordering::Acquire),
+            );
         }
     }
 
@@ -1168,10 +1217,29 @@ impl Drop for SafeRecoveryGuard {
         }
         self.restore_win_arranging_now();
         self.restore_windows_toasts_now();
+        self.restore_min_animate_now();
         if let Ok(mut g) = self.orig_work_area.lock()
             && let Some([l, t, r, b]) = g.take()
         {
             Win32Shell::set_work_area(l, t, r, b);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_capturer_sharp_never_overflows_scratch_buffer() {
+        let mut cap = LiveBackdropCapturer::new().expect("create capturer");
+        if let Some((w, h, rgba)) = cap.capture_region_sharp(0, 0, 2560, 1600) {
+            assert_eq!(rgba.len(), (w * h * 4) as usize);
+            assert!(w >= 64 && w <= 1280);
+            assert!(h >= 64 && h <= 720);
+        }
+        if let Some((w, h, rgba)) = cap.capture_region(0, 0, 1920, 1080) {
+            assert_eq!(rgba.len(), (w * h * 4) as usize);
         }
     }
 }

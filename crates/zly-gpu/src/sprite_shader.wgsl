@@ -206,9 +206,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let r = in.params.x;
     var mask = in.params.y * clamp(globals.win_anim.y, 0.0, 1.0);
     if (globals.win_anim.z > 0.001) {
-        // Soft 6px feather right as the pouring window enters the Dock top rim
+        // Soft 6px feather right as the pouring window enters the Dock top rim + gentle tail fade
+        // so the final 2px thread slips cleanly into the Dock icon with zero harsh glare!
         let dist_to_dock = in.anim_y_clip.y - in.anim_y_clip.x;
         mask *= smoothstep(0.0, 6.0 * globals.scale, dist_to_dock);
+        let tail_fade = 1.0 - smoothstep(0.72, 1.0, globals.win_anim.z) * 0.65;
+        mask *= tail_fade;
     }
     if (r > 0.5) {
         let d = sd_squircle(in.local_pos, in.half_size, r);
