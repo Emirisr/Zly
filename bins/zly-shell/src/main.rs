@@ -6575,11 +6575,8 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         if self.settings_win.as_ref().is_some_and(|w| w.window.id() == id) {
             match event {
                 WindowEvent::Focused(false) => {
-                    if self.settings_win_state.recording_hotkey.is_some() {
-                        self.settings_win_state.recording_hotkey = None;
-                        self.chord_engine.set_recording(false);
-                        self.settings_win_dirty = true;
-                    }
+                    // Do NOT cancel active shortcut recording on temporary focus flicker
+                    // (e.g. when pressing Alt / Win while building a chord) — Right-Click saves, Esc cancels!
                 }
                 WindowEvent::CursorMoved { position, .. } => {
                     if let Some(sf) = self.settings_win.as_ref().map(|sw| sw.window.scale_factor() as f32) {
@@ -6617,12 +6614,51 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
                     ..
                 } => {
                     let [lx, ly] = self.settings_win_state.cursor_log;
-                    // Right-click while recording cancels cleanly (NEVER binds stray keys!)
-                    if self.settings_win_state.recording_hotkey.is_some() {
-                        self.settings_win_state.recording_hotkey = None;
+                    // Right-click while recording ALWAYS commits & saves the pressed keys
+                    // (strictly excluding right-click itself!) — fallback in case winit receives it!
+                    if let Some(target_action) = self.settings_win_state.recording_hotkey.take() {
+                        let committed = self
+                            .chord_engine
+                            .commit_current_recording()
+                            .or_else(|| self.settings_win_state.recording_preview.clone());
                         self.settings_win_state.recording_preview = None;
                         self.chord_engine.set_recording(false);
+                        if let Some(chord) = committed
+                            && !chord.is_empty()
+                        {
+                            if let Some(other) = self
+                                .hotkeys
+                                .iter()
+                                .find(|b| b.action != target_action && b.chord == chord)
+                            {
+                                self.settings_win_state.hotkey_warning = Some(format!(
+                                    "Conflict: '{}' is already bound to {}",
+                                    chord.format_human(),
+                                    other.action.label()
+                                ));
+                            } else {
+                                self.settings_win_state.hotkey_warning =
+                                    chord.os_conflict_warning().map(|w| {
+                                        format!("Bound '{}' — Note: {}", chord.format_human(), w)
+                                    });
+                                if let Some(slot) =
+                                    self.hotkeys.iter_mut().find(|b| b.action == target_action)
+                                {
+                                    slot.chord = chord;
+                                } else {
+                                    self.hotkeys.push(HotkeyBinding {
+                                        action: target_action,
+                                        chord,
+                                    });
+                                }
+                                save_hotkeys(&self.hotkeys);
+                                self.chord_engine.update_bindings(self.hotkeys.clone());
+                            }
+                        }
                         self.settings_win_dirty = true;
+                        if let Some(sw) = &self.settings_win {
+                            sw.window.request_redraw();
+                        }
                         return;
                     }
                     // Right-click directly on any shortcut badge clears it to Unassigned!

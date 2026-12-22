@@ -1379,14 +1379,14 @@ impl SettingsWindowState {
                 .recording_preview
                 .as_ref()
                 .filter(|c| !c.is_empty())
-                .map(|c| format!("Holding: {}  —  Release keys to save (Esc cancels)", c.format_human()))
-                .unwrap_or_else(|| format!("Recording [{}] — Hold 1–8 keys (e.g. LCtrl + LAlt), then release to save!", rec_act.label()));
+                .map(|c| format!("Captured: {}  —  RIGHT-CLICK anywhere to save (Esc cancels)", c.format_human()))
+                .unwrap_or_else(|| format!("Recording [{}] — Press 1–8 keys, then RIGHT-CLICK to save (Esc cancels)", rec_act.label()));
             (live, TEXT_LIVE, srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.85))
         } else if let Some(ref w) = self.hotkey_warning {
             (w.clone(), TEXT_WARN, srgb_rgba(0xF8, 0x71, 0x71, 0.72))
         } else {
             (
-                "Click any badge, press ANY 1–8 keys (including modifier-only like LCtrl + LAlt), then release to lock!".to_owned(),
+                "Click any badge, press your keys (1–8 keys), then RIGHT-CLICK to save (Esc cancels).".to_owned(),
                 TEXT_SECONDARY,
                 bdr,
             )
