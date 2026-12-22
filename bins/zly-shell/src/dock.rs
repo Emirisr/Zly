@@ -16,18 +16,17 @@ use zly_win32::RunningAppInfo;
 use crate::icons::AsyncIconLoader;
 use crate::storage::{DockStyle, UserSettings};
 
-const ICON_GAP: f32 = 8.0;
 const TOOLTIP_H: f32 = 24.0;
 const TOOLTIP_GAP: f32 = 10.0;
 
 #[inline]
+pub fn dock_icon_spacing_log(settings: &UserSettings) -> f32 {
+    (settings.dock_icon_spacing as f32).clamp(0.0, 28.0)
+}
+
+#[inline]
 pub fn dock_bottom_margin_log(settings: &UserSettings) -> f32 {
-    match settings.dock_style {
-        DockStyle::FullWidthFlat => 0.0,
-        DockStyle::FloatingPill | DockStyle::FullWidthGlass => {
-            (settings.dock_bottom_gap as f32).clamp(0.0, 16.0)
-        }
-    }
+    (settings.dock_bottom_gap as f32).clamp(0.0, 40.0)
 }
 
 pub const DOCK_MENU_W_LOGICAL: f32 = 224.0;
@@ -442,11 +441,12 @@ impl DockState {
             return (max_mon_w_log.ceil().max(360.0), h);
         }
         let base = (settings.dock_icon_size as f32).clamp(28.0, 64.0);
+        let icon_gap = dock_icon_spacing_log(settings);
         let cap_h = (settings.dock_capsule_height as f32).clamp(42.0, 84.0);
         let max_possible_boost = (base * 0.96).clamp(24.0, 56.0);
         let count = self.items.len().max(1);
         let sep_count = self.items.iter().filter(|i| i.is_separator_before).count();
-        let rest_icons = count as f32 * (base + ICON_GAP) - ICON_GAP + sep_count as f32 * 16.0;
+        let rest_icons = count as f32 * (base + icon_gap) - icon_gap + sep_count as f32 * 16.0;
         let extra_pad = (cap_h * 0.42).clamp(20.0, 44.0);
         let w = (rest_icons + 56.0 + extra_pad + max_possible_boost * 3.0)
             .clamp(260.0, (max_mon_w_log - 12.0).max(360.0));
@@ -637,13 +637,14 @@ impl DockState {
         self.was_hovered = self.hovered;
 
         let base = (settings.dock_icon_size as f32).clamp(28.0, 64.0);
+        let icon_gap = dock_icon_spacing_log(settings);
         let max_boost = dock_max_boost(settings);
         let pill_h = (settings.dock_capsule_height as f32).clamp(42.0, 84.0);
         let bottom_margin = dock_bottom_margin_log(settings);
         let pill_y = self.height_log - pill_h - bottom_margin;
         let sep_count = self.items.iter().filter(|i| i.is_separator_before).count();
         let rest_total_w =
-            count as f32 * (base + ICON_GAP) - ICON_GAP + sep_count as f32 * 18.0;
+            count as f32 * (base + icon_gap) - icon_gap + sep_count as f32 * 18.0;
         let start_x = (self.width_log - rest_total_w) * 0.5;
 
         let mag_active = (self.hovered || preview_active)
@@ -694,7 +695,7 @@ impl DockState {
                 self.press_pops[i] = (self.press_pops[i] - dt * 7.5).max(0.0);
                 animating = true;
             }
-            x += base + ICON_GAP;
+            x += base + icon_gap;
         }
 
         animating
@@ -769,6 +770,7 @@ impl DockState {
         }
 
         let base = (settings.dock_icon_size as f32).clamp(28.0, 64.0);
+        let icon_gap = dock_icon_spacing_log(settings);
         let mag_factor = (settings.dock_magnification as f32 / 100.0).clamp(0.0, 1.0);
         let max_boost = dock_max_boost(settings);
         let pill_h = (settings.dock_capsule_height as f32).clamp(42.0, 84.0);
@@ -783,7 +785,7 @@ impl DockState {
             let sz = base + max_boost * self.scales[i];
             total_icons_w += sz;
             if i + 1 < self.items.len() {
-                total_icons_w += ICON_GAP;
+                total_icons_w += icon_gap;
             }
         }
         let (pill_x, pill_w) = match settings.dock_style {
@@ -1090,7 +1092,7 @@ impl DockState {
                 ));
             }
 
-            cur_x += sz_slot + ICON_GAP;
+            cur_x += sz_slot + icon_gap;
         }
 
         // 3. Floating macOS Dock Label Pill (respects `settings.show_dock_tooltips` toggle!)

@@ -620,12 +620,20 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let b1 = sd_segment(p, vec2<f32>(0.08, -0.36), vec2<f32>(0.56, 0.0)) - stroke * 0.54;
         let b2 = sd_segment(p, vec2<f32>(0.56, 0.0), vec2<f32>(0.08, 0.36)) - stroke * 0.54;
         d = min(min(a1, a2), min(b1, b2));
-    } else {
+    } else if (kind == 42) {
         // Kind 42: Quick App Launch Bolt / Shortcut Star
         let s1 = sd_segment(p, vec2<f32>(0.12, -0.62), vec2<f32>(-0.34, 0.04)) - stroke * 0.58;
         let s2 = sd_segment(p, vec2<f32>(-0.34, 0.04), vec2<f32>(0.26, 0.04)) - stroke * 0.58;
         let s3 = sd_segment(p, vec2<f32>(0.26, 0.04), vec2<f32>(-0.14, 0.62)) - stroke * 0.58;
         d = min(s1, min(s2, s3));
+    } else {
+        // Kind 43: Crisp Minimal Notification Bell
+        let dome = max(abs(length(p - vec2<f32>(0.0, -0.10)) - 0.42) - stroke * 0.50, p.y + 0.10);
+        let side_l = sd_segment(p, vec2<f32>(-0.42, -0.10), vec2<f32>(-0.54, 0.34)) - stroke * 0.50;
+        let side_r = sd_segment(p, vec2<f32>(0.42, -0.10), vec2<f32>(0.54, 0.34)) - stroke * 0.50;
+        let base = sd_segment(p, vec2<f32>(-0.58, 0.34), vec2<f32>(0.58, 0.34)) - stroke * 0.52;
+        let clapper = length(p - vec2<f32>(0.0, 0.54)) - 0.11;
+        d = min(min(dome, base), min(min(side_l, side_r), clapper));
     }
 
     // Exact 1px analytical antialiasing (eliminates the old 2.4px blurry fringe!)
