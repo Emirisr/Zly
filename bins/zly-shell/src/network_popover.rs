@@ -9,6 +9,7 @@ use zly_win32::{NetworkSnapshot, PingTelemetry};
 
 use crate::health_popover::fmt_rate;
 use crate::storage::UserSettings;
+use crate::ui_kit::HitBox;
 
 pub const NET_W_LOGICAL: f32 = 364.0;
 pub const NET_H_LOGICAL: f32 = 548.0;
@@ -27,20 +28,7 @@ pub enum NetworkAction {
     OpenWindowsBluetooth,
 }
 
-#[derive(Debug, Clone)]
-pub struct NetHit {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub action: NetworkAction,
-}
-
-impl NetHit {
-    pub fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
-    }
-}
+pub type NetHit = HitBox<NetworkAction>;
 
 pub struct NetworkPopoverState {
     pub snapshot: NetworkSnapshot,

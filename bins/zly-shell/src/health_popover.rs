@@ -13,6 +13,7 @@ use zly_gpu::{UiQuad, UiScene, UiTextRun, srgb_rgba};
 use zly_win32::{DiskSpaceInfo, GpuTelemetry, SystemHealthMetrics};
 
 use crate::storage::UserSettings;
+use crate::ui_kit::HitBox;
 
 pub const HEALTH_W_LOGICAL: f32 = 356.0;
 pub const HEALTH_H_LOGICAL: f32 = 474.0;
@@ -26,20 +27,7 @@ pub enum HealthAction {
     OpenCustomize,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct HealthHit {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub action: HealthAction,
-}
-
-impl HealthHit {
-    pub fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
-    }
-}
+pub type HealthHit = HitBox<HealthAction>;
 
 pub struct HealthPopoverState {
     pub metrics: SystemHealthMetrics,

@@ -15,6 +15,7 @@ use zly_win32::RunningAppInfo;
 
 use crate::icons::AsyncIconLoader;
 use crate::storage::{DockStyle, UserSettings};
+use crate::ui_kit::HitBox;
 
 const TOOLTIP_H: f32 = 24.0;
 const TOOLTIP_GAP: f32 = 10.0;
@@ -118,20 +119,7 @@ pub enum DockMenuAction {
     RemoveFromDock(usize),
 }
 
-#[derive(Debug, Clone)]
-pub struct DockMenuRow {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub action: DockMenuAction,
-}
-
-impl DockMenuRow {
-    pub fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
-    }
-}
+pub type DockMenuRow = HitBox<DockMenuAction>;
 
 /// Separate floating Right-Click Context Menu window for Dock icons.
 pub struct DockMenuState {

@@ -10,6 +10,7 @@ use zly_win32::{FpsTelemetry, GpuTelemetry, PingTelemetry, SystemHealthMetrics};
 
 use crate::health_popover::fmt_rate;
 use crate::storage::UserSettings;
+use crate::ui_kit::HitBox;
 
 pub const FPS_W_LOGICAL: f32 = 376.0;
 pub const FPS_H_LOGICAL: f32 = 456.0;
@@ -23,20 +24,7 @@ pub enum FpsAction {
     OpenConfigure,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct FpsHit {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub action: FpsAction,
-}
-
-impl FpsHit {
-    pub fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
-    }
-}
+pub type FpsHit = HitBox<FpsAction>;
 
 pub struct FpsPopoverState {
     pub fps: FpsTelemetry,

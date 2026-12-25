@@ -11,6 +11,7 @@ use zly_win32::{RunningAppInfo, WindowSnapMode};
 
 use crate::icons::AsyncIconLoader;
 use crate::storage::UserSettings;
+use crate::ui_kit::HitBox;
 
 pub const SWITCHER_W_LOGICAL: f32 = 780.0;
 pub const SWITCHER_H_LOGICAL: f32 = 224.0;
@@ -27,20 +28,7 @@ pub enum SwitcherAction {
     MinimizeAll,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct SwitcherHit {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub action: SwitcherAction,
-}
-
-impl SwitcherHit {
-    pub fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
-    }
-}
+pub type SwitcherHit = HitBox<SwitcherAction>;
 
 pub struct SwitcherState {
     pub apps: Vec<RunningAppInfo>,

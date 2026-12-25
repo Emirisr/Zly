@@ -11,6 +11,7 @@
 use zly_gpu::{UiQuad, UiScene, UiTextRun, srgb_rgba};
 
 use crate::storage::UserSettings;
+use crate::ui_kit::{HitBox, reset_glass_scene};
 
 pub const POWER_MENU_W_LOGICAL: f32 = 282.0;
 pub const POWER_MENU_H_LOGICAL: f32 = 344.0;
@@ -32,20 +33,7 @@ pub enum PowerMenuAction {
     QuitZly,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct PowerMenuRow {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub action: PowerMenuAction,
-}
-
-impl PowerMenuRow {
-    pub fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
-    }
-}
+pub type PowerMenuRow = HitBox<PowerMenuAction>;
 
 pub struct PowerMenuState {
     pub cursor_log: [f32; 2],
@@ -81,37 +69,23 @@ impl PowerMenuState {
         anim_opacity: f32,
         scene: &mut UiScene,
     ) {
-        scene.quads.clear();
-        scene.icon_sprites.clear();
-        scene.preview_sprite = None;
-        scene.genie_sprite = None;
-        scene.texts.clear();
-        scene.caret = None;
         self.rows.clear();
 
         let s = scale;
         let glass_mix = settings.popover_glass_mix();
         let pal = settings.palette();
 
-        scene.scale_factor = scale;
-        scene.time_sec = time_sec;
-        scene.cursor_px = [self.cursor_log[0] * s, self.cursor_log[1] * s];
-        scene.win_anim = [anim_scale, anim_opacity, 0.0, 0.0];
-        scene.win_rect_norm = win_rect_norm;
-        scene.glass_mode = if glass_mix > 0.005 { 1 } else { 0 };
-        scene.glass_mix = glass_mix;
-        scene.clear_color = if dcomp_active {
-            [0.0, 0.0, 0.0, 0.0]
-        } else {
-            [0.0056, 0.0056, 0.0070, 1.0]
-        };
-
-        if !dcomp_active {
-            scene.quads.push(UiQuad::backdrop_preview(
-                POWER_MENU_W_LOGICAL * s,
-                POWER_MENU_H_LOGICAL * s,
-            ));
-        }
+        reset_glass_scene(
+            scene,
+            scale,
+            time_sec,
+            self.cursor_log,
+            [anim_scale, anim_opacity, 0.0, 0.0],
+            win_rect_norm,
+            glass_mix,
+            dcomp_active,
+            Some((POWER_MENU_W_LOGICAL * s, POWER_MENU_H_LOGICAL * s)),
+        );
 
         enum Entry {
             Item(&'static str, u32, bool, PowerMenuAction),

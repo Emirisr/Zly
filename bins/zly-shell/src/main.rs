@@ -11,7 +11,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio_popover;
+mod audit_render;
 mod backdrop;
+mod cli;
 mod clipboard_popover;
 mod context_menu;
 mod control_center;
@@ -27,6 +29,7 @@ mod settings_window;
 mod storage;
 mod switcher;
 mod topbar;
+mod ui_kit;
 mod window_chrome;
 
 use std::collections::{HashMap, HashSet};
@@ -47,8 +50,7 @@ use zly_core::math::eval_math;
 use zly_core::spring::{Spring, SpringParams};
 use zly_core::{FileFlags, GenerationCounter, SearchTelemetry};
 use zly_gpu::{
-    FULL_CLIP, GlassRenderer, TextAlign, UiCaret, UiQuad, UiScene, UiSprite, UiTextRun,
-    render_offscreen_png_with, srgb_rgba,
+    FULL_CLIP, GlassRenderer, TextAlign, UiCaret, UiQuad, UiScene, UiSprite, UiTextRun, srgb_rgba,
 };
 use zly_index::{
     FileTable, SearchScratch, active_simd_backend, load_snapshot, save_snapshot,
@@ -66,7 +68,9 @@ use zly_win32::{
 use crate::audio_popover::{
     AUDIO_H_LOGICAL, AUDIO_W_LOGICAL, AudioAction, AudioDragTarget, AudioPopoverState,
 };
+use crate::audit_render::{load_desktop_wallpaper_rgba, try_run_screenshot_audit};
 use crate::backdrop::LiveBackdropWorker;
+use crate::cli::CliOptions;
 use crate::clipboard_popover::{
     CLIP_H_LOGICAL, CLIP_W_LOGICAL, ClipboardAction, ClipboardPopoverState,
 };
@@ -98,7 +102,7 @@ use crate::settings_window::{
     SettingsWinAction, SettingsWindowState,
 };
 use crate::storage::{
-    CustomAppSlot, DockStyle, GlassMode, PlaceKind, SavedPlace, SurfaceTheme, UserSettings,
+    CustomAppSlot, PlaceKind, SavedPlace, SurfaceTheme, UserSettings,
     cycle_app_slot_preset, default_hotkeys, default_places, load_app_slots, load_hotkeys,
     load_places, load_settings, save_app_slots, save_hotkeys, save_places, save_settings,
 };
@@ -106,6 +110,7 @@ use crate::switcher::{
     SWITCHER_H_LOGICAL, SWITCHER_W_LOGICAL, SwitcherAction, SwitcherState,
 };
 use crate::topbar::{TOPBAR_H_LOGICAL, TopBarAction, TopBarState};
+use crate::ui_kit::{format_thousands, lerp_srgb_rgba};
 use crate::window_chrome::{
     CHROME_H_LOGICAL, CHROME_W_LOGICAL, ChromeAction, WindowChromeState,
 };
@@ -113,8 +118,8 @@ use crate::window_chrome::{
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const DEFAULT_W: f32 = 1040.0;
-const DEFAULT_H: f32 = 648.0;
+pub(crate) const DEFAULT_W: f32 = 1040.0;
+pub(crate) const DEFAULT_H: f32 = 648.0;
 const MIN_W: f32 = 760.0;
 const MIN_H: f32 = 460.0;
 
@@ -122,39 +127,13 @@ const SIDEBAR_W: f32 = 204.0;
 const PREVIEW_W: f32 = 312.0;
 const HEADER_H: f32 = 56.0;
 const FOOTER_H: f32 = 30.0;
-const ROW_H: f32 = 46.0;
-const LIST_PAD_Y: f32 = 8.0;
+pub(crate) const ROW_H: f32 = 46.0;
+pub(crate) const LIST_PAD_Y: f32 = 8.0;
 const MAX_SEARCH_RESULTS: usize = 500;
 
 // Exact AegisDL Matte Carbon 2-Tone Typography
 const TEXT_PRIMARY: [u8; 4] = [0xF4, 0xF4, 0xF5, 0xFF];
 const TEXT_SECONDARY: [u8; 4] = [0x84, 0x84, 0x8E, 0xFF];
-
-/// Smoothly interpolates two 8-bit RGB colors (`t` in `0.0..=1.0`) for calm 120ms matte hover transitions.
-#[inline]
-fn lerp_srgb_rgba(a: [u8; 3], b: [u8; 3], t: f32, alpha: f32) -> [f32; 4] {
-    let t = t.clamp(0.0, 1.0);
-    let r = (a[0] as f32 + (b[0] as f32 - a[0] as f32) * t).round() as u8;
-    let g = (a[1] as f32 + (b[1] as f32 - a[1] as f32) * t).round() as u8;
-    let bl = (a[2] as f32 + (b[2] as f32 - a[2] as f32) * t).round() as u8;
-    srgb_rgba(r, g, bl, alpha)
-}
-
-/// Loads the user's real Windows 11 desktop wallpaper and downscales to <= 960x540
-/// RGBA8 for instant (< 0.4 ms) 5-pass GPU Dual Kawase Blur.
-fn load_desktop_wallpaper_rgba() -> Option<(u32, u32, Vec<u8>)> {
-    let path = Win32Platform::desktop_wallpaper_path()?;
-    let bytes = std::fs::read(&path).ok()?;
-    let img = image::load_from_memory(&bytes).ok()?;
-    let resized = if img.width() > 960 || img.height() > 540 {
-        img.resize(960, 540, image::imageops::FilterType::Triangle)
-    } else {
-        img
-    };
-    let rgba = resized.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    Some((w, h, rgba.into_raw()))
-}
 
 fn snapshot_path() -> PathBuf {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
@@ -165,7 +144,7 @@ fn snapshot_path() -> PathBuf {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ViewMode {
+pub(crate) enum ViewMode {
     Spotlight,
     Apps,
     Folder(PathBuf),
@@ -184,11 +163,11 @@ impl ViewMode {
 }
 
 #[derive(Debug, Clone)]
-struct DisplayItem {
+pub(crate) struct DisplayItem {
     name: String,
     subtitle: String,
     right_label: String,
-    full_path: String,
+    pub(crate) full_path: String,
     extension: String,
     flags: FileFlags,
 }
@@ -208,7 +187,7 @@ impl RectF {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SettingsTab {
+pub(crate) enum SettingsTab {
     Appearance = 0,
     Dock = 1,
     TopBarSystem = 2,
@@ -285,7 +264,7 @@ enum PendingWindowOp {
     Close,
 }
 
-struct AppState {
+pub(crate) struct AppState {
     settings: UserSettings,
     platform: Win32Platform,
     table: Arc<Mutex<FileTable>>,
@@ -297,20 +276,20 @@ struct AppState {
 
     places: Vec<SavedPlace>,
     mode: ViewMode,
-    settings_tab: SettingsTab,
+    pub(crate) settings_tab: SettingsTab,
     nav_history: Vec<ViewMode>,
     dragging_place: Option<usize>,
 
-    query: String,
+    pub(crate) query: String,
     math_answer: Option<(f64, String)>,
-    items: Vec<DisplayItem>,
+    pub(crate) items: Vec<DisplayItem>,
     telemetry: SearchTelemetry,
-    selected: usize,
+    pub(crate) selected: usize,
 
     // Smooth virtualized scrolling, macOS spring animations & 120ms hover states
     scroll_y: Spring,
-    selection_visual_y: Spring,
-    sidebar_pill_y: Spring,
+    pub(crate) selection_visual_y: Spring,
+    pub(crate) sidebar_pill_y: Spring,
     view_slide_x: Spring,
     glass_seg_x: Spring,
     win_scale: Spring,
@@ -335,8 +314,8 @@ struct AppState {
     dock_mag_lift_track: RectF,
 
     // Live Quick Look inspector state
-    quick_look: Option<QuickLookInfo>,
-    preview_ready_for: String,
+    pub(crate) quick_look: Option<QuickLookInfo>,
+    pub(crate) preview_ready_for: String,
 
     // Interactive layout state
     win_w: f32,
@@ -346,7 +325,7 @@ struct AppState {
     mon_pos_phys: [i32; 2],
     mon_size_phys: [u32; 2],
     dragging_window_offset: Option<(i32, i32)>,
-    cursor_px: [f32; 2],
+    pub(crate) cursor_px: [f32; 2],
     modifiers: Modifiers,
     hit_boxes: Vec<(RectF, HitAction)>,
     toast: Option<(String, Instant)>,
@@ -362,7 +341,7 @@ struct AppState {
 }
 
 impl AppState {
-    fn new(
+    pub(crate) fn new(
         table: Arc<Mutex<FileTable>>,
         _indexing_done: Arc<std::sync::atomic::AtomicBool>,
         settings: UserSettings,
@@ -470,7 +449,7 @@ impl AppState {
         );
     }
 
-    fn snap_window_animations_settled(&mut self) {
+    pub(crate) fn snap_window_animations_settled(&mut self) {
         self.win_scale.snap_to(1.0);
         self.win_opacity.snap_to(1.0);
         self.win_genie.snap_to(0.0);
@@ -506,7 +485,7 @@ impl AppState {
         }
     }
 
-    fn sidebar_target_y(&self) -> Option<f32> {
+    pub(crate) fn sidebar_target_y(&self) -> Option<f32> {
         if self.mode == ViewMode::Settings {
             return Some(self.win_h - 44.0);
         }
@@ -539,7 +518,7 @@ impl AppState {
         self.dirty = true;
     }
 
-    fn navigate_to(&mut self, next: ViewMode, push_history: bool) {
+    pub(crate) fn navigate_to(&mut self, next: ViewMode, push_history: bool) {
         self.navigate_to_animated(next, push_history, 24.0);
     }
 
@@ -630,7 +609,7 @@ impl AppState {
         (content_h - self.list_viewport_height()).max(0.0)
     }
 
-    fn ensure_selected_visible(&mut self) {
+    pub(crate) fn ensure_selected_visible(&mut self) {
         let vp_h = self.list_viewport_height();
         let row_top = LIST_PAD_Y + self.selected as f32 * ROW_H;
         let row_bot = row_top + ROW_H;
@@ -669,7 +648,7 @@ impl AppState {
         self.dirty = true;
     }
 
-    fn refresh_items(&mut self) {
+    pub(crate) fn refresh_items(&mut self) {
         if self.mode == ViewMode::Settings {
             self.items.clear();
             self.math_answer = None;
@@ -912,7 +891,7 @@ impl AppState {
         self.dirty = true;
     }
 
-    fn update_quick_look(&mut self) {
+    pub(crate) fn update_quick_look(&mut self) {
         if let Some(item) = self.items.get(self.selected) {
             let info = inspect_path(Path::new(&item.full_path), &item.name, &item.extension);
             self.icon_loader.request_preview(&item.full_path);
@@ -1113,7 +1092,7 @@ impl AppState {
         true
     }
 
-    fn build_scene(
+    pub(crate) fn build_scene(
         &mut self,
         renderer: &GlassRenderer,
         scale: f32,
@@ -2988,18 +2967,6 @@ impl AppState {
             },
         ));
     }
-}
-
-fn format_thousands(n: usize) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 #[derive(Debug, Clone)]
@@ -10045,995 +10012,18 @@ fn keycode_to_win32_vk(code: KeyCode) -> Option<u16> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let mut screenshot_out: Option<PathBuf> = None;
-    let mut screenshot_topbar: Option<PathBuf> = None;
-    let mut screenshot_dock: Option<PathBuf> = None;
-    let mut screenshot_cc: Option<PathBuf> = None;
-    let mut screenshot_switcher: Option<PathBuf> = None;
-    let mut screenshot_context_menu: Option<PathBuf> = None;
-    let mut screenshot_chrome: Option<PathBuf> = None;
-    let mut screenshot_notif: Option<PathBuf> = None;
-    let mut screenshot_notif_center: Option<PathBuf> = None;
-    let mut screenshot_settings_win: Option<PathBuf> = None;
-    let mut screenshot_network: Option<PathBuf> = None;
-    let mut screenshot_audio: Option<PathBuf> = None;
-    let mut screenshot_health: Option<PathBuf> = None;
-    let mut screenshot_fps: Option<PathBuf> = None;
-    let mut screenshot_clipboard: Option<PathBuf> = None;
-    let mut screenshot_power: Option<PathBuf> = None;
-    let mut screenshot_genie: Option<PathBuf> = None;
-    let mut genie_progress_override: f32 = 0.55;
-    let mut dock_style_override: Option<DockStyle> = None;
-    let mut settings_section_override: Option<SettingsSection> = None;
-    let mut initial_query: Option<String> = None;
-    let mut browse_folder: Option<PathBuf> = None;
-    let mut open_settings = false;
-    let mut settings_tab_override: Option<SettingsTab> = None;
-    let mut safe_preview = false;
-    let mut glass_override: Option<GlassMode> = None;
-    let mut liquid_override: Option<u8> = None;
-    let mut mag_override: Option<u8> = None;
-    let mut theme_override: Option<SurfaceTheme> = None;
-
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--screenshot" if i + 1 < args.len() => {
-                screenshot_out = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--screenshot-topbar" if i + 1 < args.len() => {
-                screenshot_topbar = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--screenshot-dock" if i + 1 < args.len() => {
-                screenshot_dock = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--screenshot-cc" if i + 1 < args.len() => {
-                screenshot_cc = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--screenshot-switcher" if i + 1 < args.len() => {
-                screenshot_switcher = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--screenshot-context-menu" if i + 1 < args.len() => {
-                screenshot_context_menu = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--screenshot-chrome" if i + 1 < args.len() => {
-                screenshot_chrome = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--screenshot-notifications" if i + 1 < args.len() => {
-                screenshot_notif = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--screenshot-notif-center" if i + 1 < args.len() => {
-                screenshot_notif_center = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--screenshot-settings-win" if i + 1 < args.len() => {
-                screenshot_settings_win = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--screenshot-network" if i + 1 < args.len() => {
-                screenshot_network = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--screenshot-audio" if i + 1 < args.len() => {
-                screenshot_audio = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--screenshot-health" if i + 1 < args.len() => {
-                screenshot_health = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--screenshot-fps" if i + 1 < args.len() => {
-                screenshot_fps = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--screenshot-clipboard" if i + 1 < args.len() => {
-                screenshot_clipboard = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--screenshot-power" if i + 1 < args.len() => {
-                screenshot_power = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--screenshot-genie" if i + 1 < args.len() => {
-                screenshot_genie = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--genie-progress" if i + 1 < args.len() => {
-                if let Ok(v) = args[i + 1].parse::<f32>() {
-                    genie_progress_override = v.clamp(0.0, 0.99);
-                }
-                i += 2;
-            }
-            "--full-width-dock" => {
-                dock_style_override = Some(DockStyle::FullWidthFlat);
-                i += 1;
-            }
-            "--dock-style" if i + 1 < args.len() => {
-                dock_style_override = match args[i + 1].as_str() {
-                    "glass" | "1" => Some(DockStyle::FullWidthGlass),
-                    "flat" | "2" => Some(DockStyle::FullWidthFlat),
-                    _ => Some(DockStyle::FloatingPill),
-                };
-                i += 2;
-            }
-            "--section" if i + 1 < args.len() => {
-                settings_section_override = match args[i + 1].as_str() {
-                    "dock" | "1" => Some(SettingsSection::Dock),
-                    "notifications" | "notif" => Some(SettingsSection::Notifications),
-                    "modules" | "topbar" | "2" => Some(SettingsSection::ModulesHub),
-                    "hardware" => Some(SettingsSection::ModuleDetail(ModuleSubPage::Hardware)),
-                    "fps" => Some(SettingsSection::ModuleDetail(ModuleSubPage::FpsTelemetry)),
-                    "network" => Some(SettingsSection::ModuleDetail(ModuleSubPage::NetworkPing)),
-                    "media" => Some(SettingsSection::ModuleDetail(ModuleSubPage::MediaAudio)),
-                    "capture" => Some(SettingsSection::ModuleDetail(ModuleSubPage::CaptureStudio)),
-                    "dev" => Some(SettingsSection::ModuleDetail(ModuleSubPage::DevAnalyst)),
-                    "apps" => Some(SettingsSection::ModuleDetail(ModuleSubPage::AppShortcuts)),
-                    "clock" => Some(SettingsSection::ModuleDetail(ModuleSubPage::ClockBar)),
-                    "shortcuts" | "keys" | "4" => Some(SettingsSection::Shortcuts),
-                    "system" | "5" => Some(SettingsSection::System),
-                    _ => Some(SettingsSection::Appearance),
-                };
-                i += 2;
-            }
-            "--query" if i + 1 < args.len() => {
-                initial_query = Some(args[i + 1].clone());
-                i += 2;
-            }
-            "--folder" if i + 1 < args.len() => {
-                browse_folder = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--glass" if i + 1 < args.len() => {
-                glass_override = Some(GlassMode::from_str(&args[i + 1]));
-                i += 2;
-            }
-            "--liquid" if i + 1 < args.len() => {
-                if let Ok(v) = args[i + 1].parse::<u8>() {
-                    liquid_override = Some(v.min(100));
-                }
-                i += 2;
-            }
-            "--mag" if i + 1 < args.len() => {
-                if let Ok(v) = args[i + 1].parse::<u8>() {
-                    mag_override = Some(v.min(100));
-                }
-                i += 2;
-            }
-            "--theme" if i + 1 < args.len() => {
-                if let Ok(v) = args[i + 1].parse::<u8>() {
-                    theme_override = Some(SurfaceTheme::from_u8(v));
-                }
-                i += 2;
-            }
-            "--settings" => {
-                open_settings = true;
-                i += 1;
-            }
-            "--tab" if i + 1 < args.len() => {
-                settings_tab_override = match args[i + 1].as_str() {
-                    "1" | "dock" => Some(SettingsTab::Dock),
-                    "2" | "system" | "topbar" => Some(SettingsTab::TopBarSystem),
-                    _ => Some(SettingsTab::Appearance),
-                };
-                i += 2;
-            }
-            "--safe-preview" => {
-                safe_preview = true;
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
+    let opts = CliOptions::parse(&args);
 
     let guard = SafeRecoveryGuard::new(false);
     Win32Platform::init_com_thread();
     let mut settings = load_settings();
-    if safe_preview {
-        settings.hide_native_taskbar = false;
-        settings.block_windows_snap_bar = false;
-        settings.reserve_dock_work_area = false;
-        settings.enable_zly_notifications = false;
-    }
-    if let Some(g) = glass_override {
-        settings.glass_mode = g;
-        settings.liquid_percent = g.default_percent();
-        settings.dock_liquid_percent = g.default_percent();
-    }
-    if let Some(pct) = liquid_override {
-        settings.liquid_percent = pct;
-        settings.dock_liquid_percent = pct;
-        settings.popover_glass_percent = pct;
-        settings.glass_mode = if pct == 0 {
-            GlassMode::Matte
-        } else if pct >= 85 {
-            GlassMode::ClearGlass
-        } else {
-            GlassMode::CarbonGlass
-        };
-    }
-    if let Some(m) = mag_override {
-        settings.dock_magnification = m;
-    }
-    if let Some(th) = theme_override {
-        settings.surface_theme = th;
-        settings.dock_theme = th;
-    }
-    if let Some(ds) = dock_style_override {
-        settings.dock_style = ds;
-    }
+    opts.apply_overrides(&mut settings);
     let places = load_places();
     let platform = Win32Platform;
     let roots = platform.default_user_roots();
     let snap = snapshot_path();
 
-    // Offscreen visual audit: 20x40 Pour-Into-Dock Quartz Genie Animation Frame
-    if let Some(out_png) = screenshot_genie {
-        let w = 1280u32;
-        let h = 720u32;
-        let scale = 1.0f32;
-        let prog = genie_progress_override;
-        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
-            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
-                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
-            }
-            // Synthesize a crisp dark IDE-style app window snapshot for visual curvature verification
-            let sw = 640u32;
-            let sh = 420u32;
-            let mut snap = vec![0u8; (sw * sh * 4) as usize];
-            for y in 0..sh {
-                for x in 0..sw {
-                    let i = ((y * sw + x) * 4) as usize;
-                    let is_hdr = y < 34;
-                    let is_side = x < 140 && y >= 34;
-                    let is_border = x < 2 || y < 2 || x + 2 >= sw || y + 2 >= sh;
-                    let is_grid = (x % 40 == 0 || y % 40 == 0) && y >= 34 && x >= 140;
-                    let (r, g, b) = if is_border {
-                        (0x3F, 0x3F, 0x48)
-                    } else if is_hdr {
-                        (0x1C, 0x1C, 0x22)
-                    } else if is_side {
-                        (0x14, 0x14, 0x18)
-                    } else if is_grid {
-                        (0x22, 0x22, 0x2A)
-                    } else {
-                        (0x10, 0x10, 0x14)
-                    };
-                    snap[i] = r;
-                    snap[i + 1] = g;
-                    snap[i + 2] = b;
-                    snap[i + 3] = 255;
-                }
-            }
-            // Traffic-light dots on synthetic app titlebar so user can verify top stays crisp & un-squashed!
-            for (di, (cr, cg, cb)) in [(255, 95, 86), (255, 189, 46), (39, 201, 63)].into_iter().enumerate() {
-                let cx = 20 + di as i32 * 18;
-                let cy = 17i32;
-                for dy in -5..=5 {
-                    for dx in -5..=5 {
-                        if dx * dx + dy * dy <= 25 {
-                            let px = (cx + dx) as u32;
-                            let py = (cy + dy) as u32;
-                            let i = ((py * sw + px) * 4) as usize;
-                            snap[i] = cr;
-                            snap[i + 1] = cg;
-                            snap[i + 2] = cb;
-                        }
-                    }
-                }
-            }
-            renderer.upload_genie_snapshot(device, queue, sw, sh, &snap);
-
-            let mut scene = UiScene::default();
-            scene.scale_factor = scale;
-            scene.clear_color = [0.005, 0.005, 0.007, 1.0];
-            scene.win_rect_norm = [0.0, 0.0, 1.0, 1.0];
-            scene.win_anim = [1.0, 1.0, prog, 0.56];
-            scene.quads.push(UiQuad::backdrop_preview(w as f32, h as f32));
-            // Subtle target Dock indicator at bottom center-right (0.56)
-            scene.quads.push(UiQuad::glass_capsule(
-                360.0,
-                666.0,
-                560.0,
-                48.0,
-                16.0,
-                srgb_rgba(0x14, 0x14, 0x18, 0.85),
-                srgb_rgba(0xFF, 0xFF, 0xFF, 0.14),
-                1.0,
-                1.0,
-            ));
-            scene.genie_sprite = Some(UiSprite {
-                rect: [220.0, 70.0, 740.0, 480.0],
-                uv_rect: [0.0, 0.0, 1.0, 1.0],
-                clip_rect: FULL_CLIP,
-                params: [12.0, 1.0, 1.0, 0.0],
-            });
-            scene
-        })
-        .expect("render genie audit PNG");
-        return;
-    }
-
-    // Offscreen visual audit: Standalone Dedicated Zly Settings Window
-    if let Some(out_png) = screenshot_settings_win {
-        let scale = 2.0f32;
-        let w = (SETTINGS_W_LOGICAL * scale) as u32;
-        let h = (SETTINGS_H_LOGICAL * scale) as u32;
-        let mut sw = SettingsWindowState::new();
-        if let Some(sec) = settings_section_override {
-            sw.navigate_to(sec);
-        }
-        let audit_hotkeys = load_hotkeys();
-        let audit_slots = load_app_slots();
-        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
-            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
-                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
-            }
-            let mut scene = UiScene::default();
-            sw.build_scene(scale, &settings, &audit_hotkeys, &audit_slots, false, [0.18, 0.14, 0.64, 0.72], false, 0.0, 1.0, 1.0, &mut scene);
-            scene
-        })
-        .expect("render settings window audit PNG");
-        return;
-    }
-
-    // Offscreen visual audit: FPS & Frame-Time Telemetry Popover
-    if let Some(out_png) = screenshot_fps {
-        let scale = 2.0f32;
-        let mut sampler = SystemHealthSampler::new();
-        let nvml = NvmlSampler::try_new();
-        let mut fp = FpsPopoverState::new();
-        fp.health = sampler.sample();
-        fp.gpu = nvml.as_ref().map(|n| n.sample()).unwrap_or_default();
-        fp.fps = zly_win32::FpsTelemetry {
-            fps_avg: 164.2,
-            fps_1_low: 141.0,
-            fps_01_low: 118.4,
-            frame_time_ms: 6.1,
-            refresh_hz: 165.0,
-            stutters_count: 1,
-            dropped_frames: 0,
-            sparkline_ms: vec![
-                6.0, 6.1, 6.2, 5.9, 6.1, 6.4, 6.0, 6.1, 5.8, 6.2, 6.3, 6.1, 9.2, 6.4, 6.0, 6.1,
-                6.1, 5.9, 6.2, 6.0, 6.3, 6.1, 6.0, 6.2, 13.8, 6.5, 6.1, 6.0, 5.9, 6.1, 6.2, 6.1,
-                6.0, 6.2, 6.1, 6.0, 5.9, 6.3, 6.1, 6.0, 6.2, 6.1, 6.0, 6.1, 6.2, 5.9, 6.1, 6.1,
-            ],
-        };
-        fp.ping = zly_win32::PingTelemetry {
-            ping_ms: Some(14),
-            jitter_ms: Some(2),
-            min_ms: Some(12),
-            max_ms: Some(19),
-            packet_loss_pct: 0.0,
-            stutter_spikes: 0,
-            target_label: "1.1.1.1".to_owned(),
-            online: true,
-            history_ms: vec![14, 15, 13, 14, 16, 14],
-        };
-        let w = (FPS_W_LOGICAL * scale) as u32;
-        let h = (fp.preferred_height_log(&settings) * scale) as u32;
-        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
-            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
-                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
-            }
-            let mut scene = UiScene::default();
-            fp.build_scene(scale, &settings, [0.58, 0.05, 0.28, 0.50], false, 0.0, 1.0, 1.0, &mut scene);
-            scene
-        })
-        .expect("render fps popover audit PNG");
-        return;
-    }
-
-    // Offscreen visual audit: Clipboard History Popover
-    if let Some(out_png) = screenshot_clipboard {
-        let scale = 2.0f32;
-        let mut cp = ClipboardPopoverState::new();
-        let entries = vec![
-            zly_win32::ClipboardEntry {
-                text: "cargo build --release && cargo test --workspace".into(),
-                preview: "cargo build --release && cargo test --workspace".into(),
-                chars: 47,
-                lines: 1,
-                pinned: true,
-                time_label: "02:04".into(),
-            },
-            zly_win32::ClipboardEntry {
-                text: "#18181C".into(),
-                preview: "#18181C".into(),
-                chars: 7,
-                lines: 1,
-                pinned: false,
-                time_label: "02:01".into(),
-            },
-            zly_win32::ClipboardEntry {
-                text: "https://github.com/Emirisr/Zly".into(),
-                preview: "https://github.com/Emirisr/Zly".into(),
-                chars: 30,
-                lines: 1,
-                pinned: false,
-                time_label: "01:55".into(),
-            },
-        ];
-        let w = (CLIP_W_LOGICAL * scale) as u32;
-        let h = (ClipboardPopoverState::preferred_height_log(entries.len()) * scale) as u32;
-        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
-            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
-                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
-            }
-            let mut scene = UiScene::default();
-            cp.build_scene(scale, &settings, &entries, [0.64, 0.05, 0.28, 0.48], false, 0.0, 1.0, 1.0, &mut scene);
-            scene
-        })
-        .expect("render clipboard popover audit PNG");
-        return;
-    }
-
-    // Offscreen visual audit: Dedicated Wi-Fi, Ping & Bluetooth Popover
-    if let Some(out_png) = screenshot_network {
-        let scale = 2.0f32;
-        let mut np = NetworkPopoverState::new();
-        np.refresh();
-        np.net_down_kbps = 1840.0;
-        np.net_up_kbps = 260.0;
-        np.ping = zly_win32::PingTelemetry {
-            ping_ms: Some(14),
-            jitter_ms: Some(2),
-            min_ms: Some(12),
-            max_ms: Some(19),
-            packet_loss_pct: 0.0,
-            stutter_spikes: 0,
-            target_label: "1.1.1.1".to_owned(),
-            online: true,
-            history_ms: vec![14, 15, 13, 14],
-        };
-        let w = (NET_W_LOGICAL * scale) as u32;
-        let h = (np.preferred_height_log(&settings) * scale) as u32;
-        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
-            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
-                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
-            }
-            let mut scene = UiScene::default();
-            np.build_scene(scale, &settings, [0.68, 0.05, 0.28, 0.56], false, 0.0, 1.0, 1.0, &mut scene);
-            scene
-        })
-        .expect("render network popover audit PNG");
-        return;
-    }
-
-    // Offscreen visual audit: Dedicated Audio Volume & Per-App Sound Mixer Popover
-    if let Some(out_png) = screenshot_audio {
-        Win32Platform::init_com_thread();
-        let scale = 2.0f32;
-        let w = (AUDIO_W_LOGICAL * scale) as u32;
-        let h = (AUDIO_H_LOGICAL * scale) as u32;
-        let mut ap = AudioPopoverState::new();
-        ap.refresh();
-        let mut icon_loader = AsyncIconLoader::spawn();
-        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
-            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
-                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
-            }
-            for sess in &ap.sessions {
-                if !sess.exe_path.is_empty()
-                    && let Some(bmp) = Win32Platform::extract_shell_bitmap(Path::new(&sess.exe_path), 256, false)
-                {
-                    renderer.upload_icon(queue, sess.exe_path.clone(), bmp.width, bmp.height, &bmp.rgba, bmp.dominant_rgb);
-                }
-            }
-            let mut scene = UiScene::default();
-            ap.build_scene(renderer, &mut icon_loader, scale, &settings, [0.70, 0.05, 0.28, 0.58], false, 0.0, 1.0, 1.0, &mut scene);
-            scene
-        })
-        .expect("render audio popover audit PNG");
-        return;
-    }
-
-    // Offscreen visual audit: Pure Hardware System Monitor Popover (Real NVML GPU!)
-    if let Some(out_png) = screenshot_health {
-        let scale = 2.0f32;
-        let mut sampler = SystemHealthSampler::new();
-        let nvml = NvmlSampler::try_new();
-        let mut hp = HealthPopoverState::new();
-        hp.metrics = sampler.sample();
-        hp.gpu = nvml.as_ref().map(|n| n.sample()).unwrap_or_default();
-        hp.disk = sample_system_disk();
-        let w = (HEALTH_W_LOGICAL * scale) as u32;
-        let h = (hp.preferred_height_log(&settings) * scale) as u32;
-        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
-            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
-                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
-            }
-            let mut scene = UiScene::default();
-            hp.build_scene(scale, &settings, [0.64, 0.05, 0.26, 0.46], false, 0.0, 1.0, 1.0, &mut scene);
-            scene
-        })
-        .expect("render health popover audit PNG");
-        return;
-    }
-
-    // Offscreen visual audit: System & Power Dropdown Menu
-    if let Some(out_png) = screenshot_power {
-        let scale = 2.0f32;
-        let w = (POWER_MENU_W_LOGICAL * scale) as u32;
-        let h = (POWER_MENU_H_LOGICAL * scale) as u32;
-        let mut pm = PowerMenuState::new();
-        pm.hovered = true;
-        pm.cursor_log = [100.0, 140.0];
-        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
-            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
-                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
-            }
-            let mut scene = UiScene::default();
-            pm.build_scene(scale, &settings, [0.02, 0.04, 0.22, 0.42], false, 0.0, 1.0, 1.0, &mut scene);
-            scene
-        })
-        .expect("render power menu audit PNG");
-        return;
-    }
-
-    // Offscreen visual audit: Top Menu Bar
-    if let Some(out_png) = screenshot_topbar {
-        let scale = 2.0f32;
-        let log_w = 1440.0f32;
-        let w = (log_w * scale) as u32;
-        let h = (TOPBAR_H_LOGICAL * scale) as u32;
-        let mut tb = TopBarState::new(log_w);
-        let mut sampler = SystemHealthSampler::new();
-        let nvml = NvmlSampler::try_new();
-        tb.active_app = "Antigravity IDE".to_owned();
-        tb.health = sampler.sample();
-        tb.gpu = nvml.as_ref().map(|n| n.sample()).unwrap_or_default();
-        tb.fps = zly_win32::FpsTelemetry {
-            fps_avg: 165.0,
-            fps_1_low: 142.0,
-            fps_01_low: 121.0,
-            frame_time_ms: 6.1,
-            refresh_hz: 165.0,
-            ..Default::default()
-        };
-        tb.ping = zly_win32::PingTelemetry {
-            ping_ms: Some(14),
-            jitter_ms: Some(2),
-            target_label: "1.1.1.1".to_owned(),
-            online: true,
-            ..Default::default()
-        };
-        tb.hovered = true;
-        tb.cursor_log = [log_w - 220.0, 14.0];
-        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
-            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
-                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
-            }
-            let mut scene = UiScene::default();
-            tb.build_scene(
-                scale,
-                &settings,
-                [0.0, 0.0, 1.0, 0.04],
-                false,
-                0.0,
-                &mut scene,
-            );
-            scene
-        })
-        .expect("render topbar audit PNG");
-        return;
-    }
-
-    // Offscreen visual audit: Control Center Popover
-    if let Some(out_png) = screenshot_cc {
-        let scale = 2.0f32;
-        let w = (CC_W_LOGICAL * scale) as u32;
-        let h = (CC_H_LOGICAL * scale) as u32;
-        let mut cc = ControlCenterState::new();
-        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
-            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
-                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
-            }
-            let mut scene = UiScene::default();
-            cc.build_scene(
-                scale,
-                &settings,
-                [0.72, 0.05, 0.26, 0.55],
-                false,
-                0.0,
-                1.0,
-                1.0,
-                &mut scene,
-            );
-            scene
-        })
-        .expect("render control center audit PNG");
-        return;
-    }
-
-    // Offscreen visual audit: Liquid Glass Window Switcher
-    if let Some(out_png) = screenshot_switcher {
-        Win32Platform::init_com_thread();
-        let scale = 2.0f32;
-        let w = (SWITCHER_W_LOGICAL * scale) as u32;
-        let h = (SWITCHER_H_LOGICAL * scale) as u32;
-        let mut sw = SwitcherState::new();
-        sw.refresh(Win32Shell::list_running_apps(&[]));
-        let mut icon_loader = AsyncIconLoader::spawn();
-        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
-            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
-                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
-            }
-            for app in &sw.apps {
-                if let Some(bmp) =
-                    Win32Platform::extract_shell_bitmap(Path::new(&app.icon_key), 256, false)
-                {
-                    renderer.upload_icon(
-                        queue,
-                        app.icon_key.clone(),
-                        bmp.width,
-                        bmp.height,
-                        &bmp.rgba,
-                        bmp.dominant_rgb,
-                    );
-                }
-            }
-            let mut scene = UiScene::default();
-            sw.build_scene(
-                renderer,
-                &mut icon_loader,
-                scale,
-                &settings,
-                [0.25, 0.42, 0.50, 0.16],
-                false,
-                0.0,
-                &mut scene,
-            );
-            scene
-        })
-        .expect("render switcher audit PNG");
-        return;
-    }
-
-    // Offscreen visual audit: Zly Liquid Glass Desktop Right-Click Menu (`zly-menu`)
-    if let Some(out_png) = screenshot_context_menu {
-        let scale = 2.0f32;
-        let w = (CTX_MENU_W_LOGICAL * scale) as u32;
-        let h = (CTX_MENU_H_LOGICAL * scale) as u32;
-        let mut dm = DesktopContextMenuState::new();
-        dm.hovered = true;
-        dm.cursor_log = [120.0, 96.0];
-        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
-            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
-                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
-            }
-            let mut scene = UiScene::default();
-            dm.build_scene(
-                scale,
-                &settings,
-                [0.35, 0.25, 0.22, 0.36],
-                false,
-                0.0,
-                1.0,
-                1.0,
-                &mut scene,
-            );
-            scene
-        })
-        .expect("render desktop context menu audit PNG");
-        return;
-    }
-
-    // Offscreen visual audit: Zly Liquid Glass macOS Notification Banners
-    if let Some(out_png) = screenshot_notif {
-        let scale = 2.0f32;
-        let w = (NOTIF_W_LOGICAL * scale) as u32;
-        let h = (NOTIF_H_LOGICAL * scale) as u32;
-        let mut ns = NotificationState::new();
-        let wa_key = Win32Shell::resolve_app_icon_key("WhatsApp");
-        let disc_key = Win32Shell::resolve_app_icon_key("Discord");
-        let chrome_key = Win32Shell::resolve_app_icon_key("Chrome");
-        ns.push(
-            CapturedNotification {
-                app_name: "Discord".to_owned(),
-                title: "Design Review".to_owned(),
-                body: "New notification cards look ultra clean!".to_owned(),
-                icon_key: disc_key.clone(),
-            },
-            &settings,
-        );
-        ns.push(
-            CapturedNotification {
-                app_name: "WhatsApp".to_owned(),
-                title: "Umut".to_owned(),
-                body: "Aksama bulusuyor muyuz?".to_owned(),
-                icon_key: wa_key.clone(),
-            },
-            &settings,
-        );
-        for item in &mut ns.items {
-            item.slide_x.snap_to(0.0);
-            item.opacity.snap_to(1.0);
-        }
-        ns.hovered = true;
-        ns.cursor_log = [120.0, 40.0];
-        let mut icon_loader = AsyncIconLoader::spawn();
-        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
-            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
-                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
-            }
-            for key in [wa_key.as_deref(), disc_key.as_deref(), chrome_key.as_deref()]
-                .into_iter()
-                .flatten()
-            {
-                if let Some(bmp) = Win32Platform::extract_shell_bitmap(Path::new(key), 256, false) {
-                    renderer.upload_icon(
-                        queue,
-                        key.to_owned(),
-                        bmp.width,
-                        bmp.height,
-                        &bmp.rgba,
-                        bmp.dominant_rgb,
-                    );
-                }
-            }
-            let mut scene = UiScene::default();
-            ns.build_scene(
-                renderer,
-                &mut icon_loader,
-                scale,
-                &settings,
-                [0.72, 0.04, 0.26, 0.28],
-                false,
-                0.0,
-                &mut scene,
-            );
-            scene
-        })
-        .expect("render notifications audit PNG");
-        return;
-    }
-
-    // Offscreen visual audit: Zly Top Bar Liquid Glass Notification Center Drawer
-    if let Some(out_png) = screenshot_notif_center {
-        let scale = 2.0f32;
-        let w = (NOTIF_W_LOGICAL * scale) as u32;
-        let h = (NOTIF_H_LOGICAL * scale) as u32;
-        let mut ns = NotificationState::new();
-        let wa_key = Win32Shell::resolve_app_icon_key("WhatsApp");
-        let disc_key = Win32Shell::resolve_app_icon_key("Discord");
-        let chrome_key = Win32Shell::resolve_app_icon_key("Chrome");
-        ns.push(
-            CapturedNotification {
-                app_name: "Chrome".to_owned(),
-                title: "GitHub".to_owned(),
-                body: "Pull request #42 merged cleanly.".to_owned(),
-                icon_key: chrome_key.clone(),
-            },
-            &settings,
-        );
-        ns.push(
-            CapturedNotification {
-                app_name: "Discord".to_owned(),
-                title: "Emir".to_owned(),
-                body: "Liquid Glass drawer matches Top Bar tone!".to_owned(),
-                icon_key: disc_key.clone(),
-            },
-            &settings,
-        );
-        ns.push(
-            CapturedNotification {
-                app_name: "WhatsApp".to_owned(),
-                title: "Umut".to_owned(),
-                body: "Aksama bulusuyor muyuz?".to_owned(),
-                icon_key: wa_key.clone(),
-            },
-            &settings,
-        );
-        ns.open_drawer();
-        ns.drawer_scale.snap_to(1.0);
-        ns.drawer_opacity.snap_to(1.0);
-        let mut icon_loader = AsyncIconLoader::spawn();
-        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
-            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
-                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
-            }
-            for key in [wa_key.as_deref(), disc_key.as_deref(), chrome_key.as_deref()]
-                .into_iter()
-                .flatten()
-            {
-                if let Some(bmp) = Win32Platform::extract_shell_bitmap(Path::new(key), 256, false) {
-                    renderer.upload_icon(
-                        queue,
-                        key.to_owned(),
-                        bmp.width,
-                        bmp.height,
-                        &bmp.rgba,
-                        bmp.dominant_rgb,
-                    );
-                }
-            }
-            let mut scene = UiScene::default();
-            ns.build_scene(
-                renderer,
-                &mut icon_loader,
-                scale,
-                &settings,
-                [0.72, 0.04, 0.26, 0.44],
-                false,
-                0.0,
-                &mut scene,
-            );
-            scene
-        })
-        .expect("render notification center audit PNG");
-        return;
-    }
-
-    // Offscreen visual audit: Floating macOS Traffic-Light Window Controls (`● ● ●`)
-    if let Some(out_png) = screenshot_chrome {
-        let scale = 2.0f32;
-        let w = (CHROME_W_LOGICAL * scale) as u32;
-        let h = (CHROME_H_LOGICAL * scale) as u32;
-        let mut wc = WindowChromeState::new();
-        wc.hovered = true;
-        wc.cursor_log = [88.0, 15.0];
-        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
-            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
-                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
-            }
-            let mut scene = UiScene::default();
-            wc.build_scene(
-                scale,
-                &settings,
-                [0.85, 0.08, 0.10, 0.04],
-                false,
-                0.0,
-                &mut scene,
-            );
-            scene
-        })
-        .expect("render macos window chrome audit PNG");
-        return;
-    }
-
-    // Offscreen visual audit: Compact Floating Animated Dock (with guaranteed 10px tooltip air gap!)
-    if let Some(out_png) = screenshot_dock {
-        Win32Platform::init_com_thread();
-        let scale = 2.0f32;
-        let init_h = dock_window_height_log(&settings);
-        let mut dk = DockState::new(760.0, init_h);
-        if args.iter().any(|a| a == "--harmony-preview") {
-            dk.set_app_harmony_active(true);
-            dk.set_app_harmony_color([0x18, 0x18, 0x1B]);
-            dk.app_harmony_mix = 1.0;
-            dk.app_harmony_rgb = [24.0, 24.0, 27.0];
-        }
-        let running = Win32Shell::list_running_apps(&[]);
-        dk.sync_running_apps(&running, &settings);
-        let (log_w, log_h) = dk.preferred_window_size_log(&settings, 1400.0);
-        dk.width_log = log_w;
-        dk.height_log = log_h;
-        dk.hovered = true;
-        dk.cursor_log = [log_w * 0.44, log_h - 32.0];
-        for _ in 0..25 {
-            dk.tick_animation(0.016, &settings);
-        }
-        let w = (log_w * scale) as u32;
-        let h = (log_h * scale) as u32;
-        let mut icon_loader = AsyncIconLoader::spawn();
-        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
-            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
-                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
-            }
-            for item in &dk.items {
-                if let Some(ref key) = item.icon_key
-                    && let Some(bmp) = Win32Platform::extract_shell_bitmap(Path::new(key), 256, false)
-                {
-                    renderer.upload_icon(
-                        queue,
-                        key.clone(),
-                        bmp.width,
-                        bmp.height,
-                        &bmp.rgba,
-                        bmp.dominant_rgb,
-                    );
-                }
-            }
-            let mut scene = UiScene::default();
-            dk.build_scene(
-                renderer,
-                &mut icon_loader,
-                scale,
-                &settings,
-                [0.20, 0.88, 0.60, 0.10],
-                false,
-                0.0,
-                &mut scene,
-            );
-            scene
-        })
-        .expect("render dock audit PNG");
-        return;
-    }
-
-    if let Some(out_png) = screenshot_out {
-        Win32Platform::init_com_thread();
-        let table = load_snapshot(&snap).unwrap_or_else(|_| {
-            let t = scan_roots_parallel(&roots, 8);
-            let _ = save_snapshot(&t, &snap);
-            t
-        });
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let mut st = AppState::new(Arc::new(Mutex::new(table)), done, settings, places);
-        st.snap_window_animations_settled();
-        if open_settings {
-            if let Some(t) = settings_tab_override {
-                st.settings_tab = t;
-            }
-            st.navigate_to(ViewMode::Settings, false);
-            st.snap_window_animations_settled();
-            if let Some(ty) = st.sidebar_target_y() {
-                st.sidebar_pill_y.snap_to(ty);
-            }
-        } else if let Some(dir) = browse_folder {
-            st.navigate_to(ViewMode::Folder(dir), false);
-            st.snap_window_animations_settled();
-        }
-        if let Some(q) = initial_query {
-            st.query = q;
-            st.refresh_items();
-        }
-        if !open_settings && st.items.len() > 2 {
-            st.selected = 2;
-            st.ensure_selected_visible();
-            st.selection_visual_y.snap_to(LIST_PAD_Y + 2.0 * ROW_H);
-            st.update_quick_look();
-        }
-        st.cursor_px = [100.0, 128.0];
-
-        let scale = 2.0f32;
-        let margin = 26.0 * scale;
-        let w = (DEFAULT_W * scale + margin * 2.0) as u32;
-        let h = (DEFAULT_H * scale + margin * 2.0) as u32;
-
-        render_offscreen_png_with(w, h, &out_png, |renderer, device, queue| {
-            if let Some((wp_w, wp_h, wp_rgba)) = load_desktop_wallpaper_rgba() {
-                renderer.upload_backdrop_and_blur(device, queue, wp_w, wp_h, &wp_rgba);
-            } else if let Some(mut cap) = zly_win32::LiveBackdropCapturer::new()
-                && let Some((cw, ch, rgba)) = cap.capture_region(240, 120, 1200, 760)
-            {
-                renderer.upload_backdrop_and_blur(device, queue, cw, ch, &rgba);
-            }
-            for item in st.items.iter().take(16) {
-                if let Some(bmp) =
-                    Win32Platform::extract_shell_bitmap(Path::new(&item.full_path), 256, false)
-                {
-                    renderer.upload_icon(
-                        queue,
-                        item.full_path.clone(),
-                        bmp.width,
-                        bmp.height,
-                        &bmp.rgba,
-                        bmp.dominant_rgb,
-                    );
-                }
-            }
-            if let Some(ql) = &st.quick_look
-                && let Some(bmp) =
-                    Win32Platform::extract_shell_bitmap(Path::new(&ql.path), 256, true)
-            {
-                renderer.upload_preview(queue, bmp.width, bmp.height, &bmp.rgba);
-                st.preview_ready_for = ql.path.clone();
-            }
-
-            let mut scene = UiScene::default();
-            st.build_scene(renderer, scale, true, &mut scene);
-            scene
-        })
-        .expect("render offscreen PNG");
+    if try_run_screenshot_audit(&opts, settings.clone(), places.clone(), &roots, &snap) {
         return;
     }
 
@@ -11054,14 +10044,14 @@ fn main() {
         });
     }
 
-    let start_with_spotlight_open = browse_folder.is_some() || initial_query.is_some();
-    let start_with_settings_open = open_settings;
+    let start_with_spotlight_open = opts.browse_folder.is_some() || opts.initial_query.is_some();
+    let start_with_settings_open = opts.open_settings;
 
     let mut state = AppState::new(table, indexing_done, settings, places);
-    if let Some(dir) = browse_folder {
+    if let Some(dir) = opts.browse_folder {
         state.navigate_to(ViewMode::Folder(dir), false);
     }
-    if let Some(q) = initial_query {
+    if let Some(q) = opts.initial_query {
         state.query = q;
         state.refresh_items();
     }

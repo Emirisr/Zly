@@ -11,26 +11,14 @@ use zly_gpu::{UiQuad, UiScene, UiTextRun, srgb_rgba};
 use zly_win32::{FpsTelemetry, GpuTelemetry, PingTelemetry, SystemHealthMetrics, SystemStatus};
 
 use crate::storage::{CustomAppSlot, UserSettings};
+use crate::ui_kit::HitBox;
 
 pub const TOPBAR_H_LOGICAL: f32 = 32.0;
 
 const TEXT_PRIMARY: [u8; 4] = [0xF4, 0xF4, 0xF5, 0xFF];
 const TEXT_SECONDARY: [u8; 4] = [0xA1, 0xA1, 0xAA, 0xFF];
 
-#[derive(Debug, Clone, Copy)]
-pub struct TopBarHitRect {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub action: TopBarAction,
-}
-
-impl TopBarHitRect {
-    pub fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
-    }
-}
+pub type TopBarHitRect = HitBox<TopBarAction>;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TopBarAction {

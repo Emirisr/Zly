@@ -11,6 +11,7 @@ use zly_win32::{AudioAppSession, AudioOutputDevice, Win32Extras, Win32Shell};
 
 use crate::icons::AsyncIconLoader;
 use crate::storage::UserSettings;
+use crate::ui_kit::{HitBox, reset_glass_scene, slider_frac as kit_slider_frac};
 
 pub const AUDIO_W_LOGICAL: f32 = 364.0;
 pub const AUDIO_H_LOGICAL: f32 = 468.0;
@@ -34,20 +35,7 @@ pub enum AudioDragTarget {
     App(u32),
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct AudioHit {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub action: AudioAction,
-}
-
-impl AudioHit {
-    pub fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
-    }
-}
+pub type AudioHit = HitBox<AudioAction>;
 
 pub struct AudioPopoverState {
     pub master_vol: f32,
@@ -101,10 +89,7 @@ impl AudioPopoverState {
     }
 
     pub fn slider_frac(track: [f32; 4], lx: f32) -> f32 {
-        if track[2] <= 1.0 {
-            return 0.0;
-        }
-        ((lx - track[0]) / track[2]).clamp(0.0, 1.0)
+        kit_slider_frac(track, lx)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -121,12 +106,6 @@ impl AudioPopoverState {
         anim_opacity: f32,
         scene: &mut UiScene,
     ) {
-        scene.quads.clear();
-        scene.icon_sprites.clear();
-        scene.preview_sprite = None;
-        scene.genie_sprite = None;
-        scene.texts.clear();
-        scene.caret = None;
         self.hits.clear();
         self.app_tracks.clear();
 
@@ -142,22 +121,17 @@ impl AudioPopoverState {
             srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
         };
 
-        scene.scale_factor = scale;
-        scene.time_sec = time_sec;
-        scene.cursor_px = [self.cursor_log[0] * s, self.cursor_log[1] * s];
-        scene.win_anim = [anim_scale, anim_opacity, 0.0, 0.0];
-        scene.win_rect_norm = win_rect_norm;
-        scene.glass_mode = if glass_mix > 0.005 { 1 } else { 0 };
-        scene.glass_mix = glass_mix;
-        scene.clear_color = if dcomp_active {
-            [0.0, 0.0, 0.0, 0.0]
-        } else {
-            [0.0056, 0.0056, 0.0070, 1.0]
-        };
-
-        if !dcomp_active {
-            scene.quads.push(UiQuad::backdrop_preview(w, h));
-        }
+        reset_glass_scene(
+            scene,
+            scale,
+            time_sec,
+            self.cursor_log,
+            [anim_scale, anim_opacity, 0.0, 0.0],
+            win_rect_norm,
+            glass_mix,
+            dcomp_active,
+            Some((w, h)),
+        );
 
         // Outer Liquid Glass Panel
         scene.quads.push(UiQuad::squircle(

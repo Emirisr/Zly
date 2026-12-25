@@ -7,6 +7,7 @@
 use zly_gpu::{UiQuad, UiScene, UiTextRun, srgb_rgba};
 
 use crate::storage::{SurfaceTheme, ThemePalette, UserSettings};
+use crate::ui_kit::{HitBox, slider_frac as kit_slider_frac};
 
 pub const CC_W_LOGICAL: f32 = 336.0;
 pub const CC_H_LOGICAL: f32 = 426.0;
@@ -26,20 +27,7 @@ pub enum ControlCenterAction {
     OpenSettings,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct CcHit {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub action: ControlCenterAction,
-}
-
-impl CcHit {
-    pub fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
-    }
-}
+pub type CcHit = HitBox<ControlCenterAction>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CcDragSlider {
@@ -79,10 +67,7 @@ impl ControlCenterState {
     }
 
     pub fn slider_frac(track: [f32; 4], lx: f32) -> f32 {
-        if track[2] <= 1.0 {
-            return 0.0;
-        }
-        ((lx - track[0]) / track[2]).clamp(0.0, 1.0)
+        kit_slider_frac(track, lx)
     }
 
     pub fn preferred_height_log(settings: &UserSettings) -> f32 {

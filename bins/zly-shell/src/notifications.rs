@@ -17,6 +17,7 @@ use zly_win32::{CapturedNotification, Win32Shell};
 
 use crate::icons::AsyncIconLoader;
 use crate::storage::{ThemePalette, UserSettings};
+use crate::ui_kit::HitBox;
 
 pub const NOTIF_W_LOGICAL: f32 = 368.0; // 340px card/panel + 14px clean margin each side
 pub const NOTIF_H_LOGICAL: f32 = 468.0; // Fits full Notification Center drawer OR up to 5 stacked banners
@@ -61,20 +62,7 @@ pub enum NotifAction {
     ToggleDoNotDisturb,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct NotifHit {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub action: NotifAction,
-}
-
-impl NotifHit {
-    pub fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
-    }
-}
+pub type NotifHit = HitBox<NotifAction>;
 
 pub struct NotificationState {
     /// Live floating toast banners currently visible on screen.

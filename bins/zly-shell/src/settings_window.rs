@@ -15,6 +15,7 @@ use zly_gpu::{UiQuad, UiScene, UiTextRun, srgb_rgba};
 use zly_win32::{HotkeyActionId, HotkeyBinding, KeyChord, PingMonitor, Win32Shell};
 
 use crate::storage::{CustomAppSlot, DockStyle, SurfaceTheme, ThemePalette, UserSettings};
+use crate::ui_kit::{HitBox, slider_frac as kit_slider_frac};
 
 pub const SETTINGS_W_LOGICAL: f32 = 856.0;
 pub const SETTINGS_H_LOGICAL: f32 = 636.0;
@@ -306,20 +307,7 @@ pub enum SettingsWinAction {
     QuitShell,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct SettingsHit {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub action: SettingsWinAction,
-}
-
-impl SettingsHit {
-    pub fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
-    }
-}
+pub type SettingsHit = HitBox<SettingsWinAction>;
 
 pub struct SettingsWindowState {
     pub section: SettingsSection,
@@ -406,10 +394,7 @@ impl SettingsWindowState {
     }
 
     pub fn slider_frac(track: [f32; 4], lx: f32) -> f32 {
-        if track[2] <= 1.0 {
-            return 0.0;
-        }
-        ((lx - track[0]) / track[2]).clamp(0.0, 1.0)
+        kit_slider_frac(track, lx)
     }
 
     #[allow(clippy::too_many_arguments)]

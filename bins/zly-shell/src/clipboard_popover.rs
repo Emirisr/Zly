@@ -8,6 +8,7 @@ use zly_gpu::{UiQuad, UiScene, UiTextRun, srgb_rgba};
 use zly_win32::ClipboardEntry;
 
 use crate::storage::UserSettings;
+use crate::ui_kit::{HitBox, reset_glass_scene};
 
 pub const CLIP_W_LOGICAL: f32 = 364.0;
 pub const CLIP_H_LOGICAL: f32 = 448.0;
@@ -22,20 +23,7 @@ pub enum ClipboardAction {
     ClearUnpinned,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct ClipHit {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub action: ClipboardAction,
-}
-
-impl ClipHit {
-    pub fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
-    }
-}
+pub type ClipHit = HitBox<ClipboardAction>;
 
 pub struct ClipboardPopoverState {
     pub cursor_log: [f32; 2],
@@ -81,12 +69,6 @@ impl ClipboardPopoverState {
         anim_opacity: f32,
         scene: &mut UiScene,
     ) {
-        scene.quads.clear();
-        scene.icon_sprites.clear();
-        scene.preview_sprite = None;
-        scene.genie_sprite = None;
-        scene.texts.clear();
-        scene.caret = None;
         self.hits.clear();
 
         let s = scale;
@@ -102,22 +84,17 @@ impl ClipboardPopoverState {
             srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
         };
 
-        scene.scale_factor = scale;
-        scene.time_sec = time_sec;
-        scene.cursor_px = [self.cursor_log[0] * s, self.cursor_log[1] * s];
-        scene.win_anim = [anim_scale, anim_opacity, 0.0, 0.0];
-        scene.win_rect_norm = win_rect_norm;
-        scene.glass_mode = if mix > 0.005 { 1 } else { 0 };
-        scene.glass_mix = mix;
-        scene.clear_color = if dcomp_active {
-            [0.0, 0.0, 0.0, 0.0]
-        } else {
-            [0.0056, 0.0056, 0.0070, 1.0]
-        };
-
-        if !dcomp_active {
-            scene.quads.push(UiQuad::backdrop_preview(w, h));
-        }
+        reset_glass_scene(
+            scene,
+            scale,
+            time_sec,
+            self.cursor_log,
+            [anim_scale, anim_opacity, 0.0, 0.0],
+            win_rect_norm,
+            mix,
+            dcomp_active,
+            Some((w, h)),
+        );
 
         scene.quads.push(UiQuad::squircle(
             0.0,

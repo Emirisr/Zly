@@ -11,6 +11,7 @@
 use zly_gpu::{UiQuad, UiScene, srgb_rgba};
 
 use crate::storage::UserSettings;
+use crate::ui_kit::HitBox;
 
 // Exactly covers Windows 11's native 138px x 30px `─ □ ×` caption strip seamlessly!
 pub const CHROME_W_LOGICAL: f32 = 138.0;
@@ -23,20 +24,7 @@ pub enum ChromeAction {
     MaximizeToggle,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct ChromeHit {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub action: ChromeAction,
-}
-
-impl ChromeHit {
-    pub fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
-    }
-}
+pub type ChromeHit = HitBox<ChromeAction>;
 
 pub struct WindowChromeState {
     pub target_hwnd: isize,
