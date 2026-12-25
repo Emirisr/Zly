@@ -299,9 +299,15 @@ pub struct DockState {
     pub app_harmony_target_rgb: [u8; 3],
     pub items: Vec<DockItem>,
     pub scales: Vec<f32>,
-    /// Smooth macOS launch bounce phase (`0.0` = idle, `> 0.0` = decaying sinusoidal bounce).
+    /// Smooth macOS launch/focus bounce phase (`0.0` = idle, `> 0.0` = active hop timer).
     pub bounce_timers: Vec<f32>,
-    /// Instant 130ms tactile press-squish feedback (`0.0` = idle, `1.0` -> `0.0` crisp click pop).
+    /// Per-icon bounce total duration (`0.56` = double-hop launch, `0.26` = single-hop focus).
+    pub bounce_durations: Vec<f32>,
+    /// Currently pressed Dock icon index (`MouseInput::Pressed` -> `Released` tactile squish).
+    pub pressed_idx: Option<usize>,
+    /// Smooth tactile press depth (`0.0` = rest, `1.0` = fully pressed down).
+    pub press_depths: Vec<f32>,
+    /// Legacy click pop decay vector (kept synced for compatibility).
     pub press_pops: Vec<f32>,
     pub hit_rects: Vec<DockHitRect>,
     pinned_templates: Vec<(String, String)>,
@@ -329,6 +335,9 @@ impl DockState {
             items: Vec::with_capacity(24),
             scales: Vec::with_capacity(24),
             bounce_timers: Vec::with_capacity(24),
+            bounce_durations: Vec::with_capacity(24),
+            pressed_idx: None,
+            press_depths: Vec::with_capacity(24),
             press_pops: Vec::with_capacity(24),
             hit_rects: Vec::with_capacity(24),
             pinned_templates,
@@ -378,14 +387,82 @@ impl DockState {
         ([l, t, r.max(l + 1), b.max(t + 1)], 0)
     }
 
-    pub fn trigger_launch_bounce(&mut self, idx: usize) {
-        if idx < self.bounce_timers.len() {
-            self.bounce_timers[idx] = 0.60;
+    /// Immediate tactile press-down feedback (`2B` Phase 1 on `MouseInput::Pressed`).
+    /// Seeds `press_depths[idx] = 0.58` so the very first rendered frame shows crisp squish!
+    pub fn begin_press(&mut self, idx: usize) {
+        if self.press_depths.len() != self.items.len() {
+            self.press_depths.resize(self.items.len(), 0.0);
         }
-        self.trigger_click_pop(idx);
+        if idx < self.items.len() {
+            self.pressed_idx = Some(idx);
+            self.press_depths[idx] = self.press_depths[idx].max(0.58);
+        }
+    }
+
+    /// Releases the currently pressed Dock icon (`2B` Phase 2 on `MouseInput::Released`).
+    pub fn release_press(&mut self) -> Option<usize> {
+        self.pressed_idx.take()
+    }
+
+    /// Double-hop macOS launch bounce (seeded at 10% progress so frame 0 immediately lifts off!).
+    pub fn trigger_launch_bounce(&mut self, idx: usize) {
+        if self.bounce_durations.len() != self.items.len() {
+            self.bounce_durations.resize(self.items.len(), 0.56);
+        }
+        if idx < self.bounce_timers.len() {
+            let dur = 0.56f32;
+            self.bounce_durations[idx] = dur;
+            self.bounce_timers[idx] = dur * 0.90;
+        }
+    }
+
+    /// Crisp single-hop macOS bounce when focusing/restoring an app or opening Spotlight/Settings.
+    pub fn trigger_focus_bounce(&mut self, idx: usize) {
+        if self.bounce_durations.len() != self.items.len() {
+            self.bounce_durations.resize(self.items.len(), 0.56);
+        }
+        if idx < self.bounce_timers.len() {
+            let dur = 0.26f32;
+            self.bounce_durations[idx] = dur;
+            self.bounce_timers[idx] = dur * 0.86;
+        }
+    }
+
+    /// Evaluates current vertical bounce lift in logical pixels (zero dead initial frame!).
+    pub fn compute_bounce_y(&self, idx: usize) -> f32 {
+        let bt = self.bounce_timers.get(idx).copied().unwrap_or(0.0);
+        if bt <= 0.0 {
+            return 0.0;
+        }
+        let dur = self
+            .bounce_durations
+            .get(idx)
+            .copied()
+            .unwrap_or(0.56)
+            .max(0.1);
+        let phase = (1.0 - (bt / dur)).clamp(0.0, 1.0);
+        if dur <= 0.32 {
+            // Single snappy upward hop (focus / restore / shell toggle)
+            (phase * std::f32::consts::PI).sin() * 10.5
+        } else if phase < 0.56 {
+            // Launch Hop 1: crisp 16px upward jump
+            ((phase / 0.56) * std::f32::consts::PI).sin() * 16.0
+        } else {
+            // Launch Hop 2: smooth dampened follow-through
+            (((phase - 0.56) / 0.44) * std::f32::consts::PI).sin() * 8.5
+        }
+    }
+
+    /// Evaluates current press squish scale multiplier (`1.0` = normal, `0.88` = pressed down).
+    pub fn compute_press_mul(&self, idx: usize) -> f32 {
+        let depth = self.press_depths.get(idx).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+        let pop = self.press_pops.get(idx).copied().unwrap_or(0.0);
+        let pop_squish = (pop * std::f32::consts::PI).sin().abs() * 0.11;
+        1.0 - (depth * 0.12).max(pop_squish)
     }
 
     /// Instant tactile macOS click feedback (zero-lag squish & pop on every Dock icon click!).
+    #[allow(dead_code)]
     pub fn trigger_click_pop(&mut self, idx: usize) {
         if self.press_pops.len() != self.items.len() {
             self.press_pops.resize(self.items.len(), 0.0);
@@ -424,7 +501,8 @@ impl DockState {
     ) -> (f32, f32) {
         let h = dock_window_height_log(settings);
         if settings.dock_style.is_full_width()
-            || (settings.dock_app_harmony && self.app_harmony_active)
+            || (settings.dock_app_harmony
+                && (self.app_harmony_active || self.app_harmony_mix > 0.01))
         {
             return (max_mon_w_log.ceil().max(360.0), h);
         }
@@ -444,11 +522,14 @@ impl DockState {
     /// Synchronizes running Windows apps while preserving STABLE icon slot order and respecting
     /// removable Spotlight / Settings / Pinned items in `settings`!
     pub fn sync_running_apps(&mut self, running: &[RunningAppInfo], settings: &UserSettings) {
-        let mut prev_state: HashMap<String, (f32, f32)> = HashMap::with_capacity(self.items.len());
+        let mut prev_state: HashMap<String, (f32, f32, f32, f32)> =
+            HashMap::with_capacity(self.items.len());
         for (i, it) in self.items.iter().enumerate() {
             let sc = self.scales.get(i).copied().unwrap_or(0.0);
             let bt = self.bounce_timers.get(i).copied().unwrap_or(0.0);
-            prev_state.insert(it.stable_id(), (sc, bt));
+            let bd = self.bounce_durations.get(i).copied().unwrap_or(0.56);
+            let pd = self.press_depths.get(i).copied().unwrap_or(0.0);
+            prev_state.insert(it.stable_id(), (sc, bt, bd, pd));
         }
 
         let mut next: Vec<DockItem> =
@@ -554,24 +635,38 @@ impl DockState {
 
         let mut new_scales = Vec::with_capacity(next.len());
         let mut new_bounces = Vec::with_capacity(next.len());
+        let mut new_durs = Vec::with_capacity(next.len());
+        let mut new_press = Vec::with_capacity(next.len());
         for it in &next {
-            let (sc, bt) = prev_state.get(&it.stable_id()).copied().unwrap_or((0.0, 0.0));
+            let (sc, bt, bd, pd) = prev_state
+                .get(&it.stable_id())
+                .copied()
+                .unwrap_or((0.0, 0.0, 0.56, 0.0));
             new_scales.push(sc);
             new_bounces.push(bt);
+            new_durs.push(bd);
+            new_press.push(pd);
         }
 
         self.scales = new_scales;
         self.bounce_timers = new_bounces;
+        self.bounce_durations = new_durs;
+        self.press_depths = new_press;
         self.press_pops.resize(next.len(), 0.0);
+        if self.pressed_idx.is_some_and(|idx| idx >= next.len()) {
+            self.pressed_idx = None;
+        }
         self.items = next;
     }
 
-    /// Advances smooth raised-cosine macOS magnification, tactile click pop & launch bounce.
+    /// Advances smooth raised-cosine macOS magnification, tactile press squish & launch bounce.
     /// Crisp 144Hz exponential smoothing (`k = 28` / `48`) for instant zero-lag Apple feel!
     pub fn tick_animation(&mut self, dt: f32, settings: &UserSettings) -> bool {
         if self.scales.len() != self.items.len() {
             self.scales.resize(self.items.len(), 0.0);
             self.bounce_timers.resize(self.items.len(), 0.0);
+            self.bounce_durations.resize(self.items.len(), 0.56);
+            self.press_depths.resize(self.items.len(), 0.0);
             self.press_pops.resize(self.items.len(), 0.0);
         }
         let count = self.items.len();
@@ -582,27 +677,38 @@ impl DockState {
         let dt = dt.clamp(0.0005, 0.05);
         let smooth_alpha = 1.0 - (-28.0 * dt).exp();
         let cursor_alpha = 1.0 - (-48.0 * dt).exp();
-        let harmony_alpha = 1.0 - (-10.0 * dt).exp();
-
-        let mut harmony_animating = false;
+        let press_alpha = 1.0 - (-45.0 * dt).exp();
+        // 1A: Asymmetric Adaptive Harmony — smooth fade-in (~200ms), snappy animated fade-out (~150ms)!
         let target_hmix = if settings.dock_app_harmony && self.app_harmony_active {
             1.0
         } else {
             0.0
         };
-        if (self.app_harmony_mix - target_hmix).abs() > 0.004 {
+        let harmony_k = if target_hmix < self.app_harmony_mix {
+            30.0
+        } else {
+            14.0
+        };
+        let harmony_alpha = 1.0 - (-harmony_k * dt).exp();
+
+        let mut harmony_animating = false;
+        if (self.app_harmony_mix - target_hmix).abs() > 0.008 {
             self.app_harmony_mix += (target_hmix - self.app_harmony_mix) * harmony_alpha;
             harmony_animating = true;
         } else {
             self.app_harmony_mix = target_hmix;
         }
-        for ch in 0..3 {
-            let tgt = self.app_harmony_target_rgb[ch] as f32;
-            if (self.app_harmony_rgb[ch] - tgt).abs() > 0.35 {
-                self.app_harmony_rgb[ch] += (tgt - self.app_harmony_rgb[ch]) * harmony_alpha;
-                harmony_animating = true;
-            } else {
-                self.app_harmony_rgb[ch] = tgt;
+        // Only chase live app RGB while harmony is active; lock RGB during fade-out so the strip
+        // cleanly dissolves without muddy wallpaper color shifting or extra trailing frames.
+        if target_hmix > 0.5 {
+            for ch in 0..3 {
+                let tgt = self.app_harmony_target_rgb[ch] as f32;
+                if (self.app_harmony_rgb[ch] - tgt).abs() > 0.35 {
+                    self.app_harmony_rgb[ch] += (tgt - self.app_harmony_rgb[ch]) * harmony_alpha;
+                    harmony_animating = true;
+                } else {
+                    self.app_harmony_rgb[ch] = tgt;
+                }
             }
         }
 
@@ -678,6 +784,16 @@ impl DockState {
             if self.bounce_timers[i] > 0.0 {
                 self.bounce_timers[i] = (self.bounce_timers[i] - dt).max(0.0);
                 animating = true;
+            }
+            if i < self.press_depths.len() {
+                let target_pd = if self.pressed_idx == Some(i) { 1.0 } else { 0.0 };
+                let cur_pd = self.press_depths[i];
+                if (cur_pd - target_pd).abs() > 0.005 {
+                    self.press_depths[i] = cur_pd + (target_pd - cur_pd) * press_alpha;
+                    animating = true;
+                } else {
+                    self.press_depths[i] = target_pd;
+                }
             }
             if i < self.press_pops.len() && self.press_pops[i] > 0.0 {
                 self.press_pops[i] = (self.press_pops[i] - dt * 7.5).max(0.0);
@@ -929,19 +1045,10 @@ impl DockState {
             }
 
             let mag = self.scales[i];
-            let pop = self.press_pops.get(i).copied().unwrap_or(0.0);
-            // Crisp tactile Apple click squish (scales down 11% on press, pops right back!)
-            let press_mul = 1.0 - (pop * std::f32::consts::PI).sin().abs() * 0.11;
+            let press_mul = self.compute_press_mul(i);
             let sz_slot = base + max_boost * mag;
             let sz = sz_slot * press_mul;
-            let bounce_t = self.bounce_timers[i];
-            let bounce_y = if bounce_t > 0.0 {
-                ((bounce_t / 0.60) * std::f32::consts::PI * 2.0).sin().abs()
-                    * 15.0
-                    * (bounce_t / 0.60)
-            } else {
-                0.0
-            };
+            let bounce_y = self.compute_bounce_y(i);
             let lift = (settings.dock_mag_lift as f32) * mag * mag_factor + bounce_y;
             let ix = cur_x + (sz_slot - sz) * 0.5;
             let iy = base_bottom_y - sz - lift;

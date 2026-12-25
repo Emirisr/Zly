@@ -199,6 +199,37 @@ impl ZlyApp {
         }
     }
 
+    /// 1A: Event-driven immediate Adaptive App Harmony check (ZERO 450ms poll wait!).
+    /// Called immediately on foreground window change (app close/switch) and minimize start.
+    pub(crate) fn recheck_dock_harmony_now(&mut self, exclude_extra_hwnd: Option<isize>) {
+        if !self.state.settings.show_dock || !self.state.settings.dock_app_harmony {
+            return;
+        }
+        let mut hwnds = self.all_zly_hwnds();
+        if let Some(extra) = exclude_extra_hwnd
+            && extra != 0
+        {
+            hwnds.push(extra);
+        }
+        let any_max = Win32Shell::is_external_window_maximized(&hwnds);
+        let toggled = self.dock_state.set_app_harmony_active(any_max);
+        if toggled {
+            if any_max {
+                // Expand shelf immediately before fading in
+                self.sync_dock_window_bounds();
+                self.dock_hit_region = None;
+            } else {
+                // Keep shelf full-width during fast ~150ms fade-out; bounds shrink once mix <= 0.01
+                self.dock_dirty = true;
+                if let Some(dk) = &self.dock
+                    && dk.visible
+                {
+                    dk.window.request_redraw();
+                }
+            }
+        }
+    }
+
     pub(crate) fn handle_about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         // 0. Fast 65ms Anti-Peek Guard: prevents Windows auto-hide taskbar from EVER popping up
         //    when moving cursor to bottom-right or bottom edge of the monitor!
@@ -215,20 +246,25 @@ impl ZlyApp {
         //     - Applies themed DWM border ONLY to genuine captioned user apps (never XAML popups/toasts!).
         if !self.game_yield_active {
             let fg = Win32Shell::foreground_hwnd_raw();
-            if fg != 0 && fg != self.last_fg_hwnd {
+            if fg != self.last_fg_hwnd {
                 self.last_fg_hwnd = fg;
-                let hwnds = self.all_zly_hwnds();
-                if !hwnds.contains(&fg) {
-                    self.last_external_fg_hwnd = fg;
-                    self.last_external_fg_was_iconic = Win32Shell::is_window_minimized(fg);
-                    if !self.last_external_fg_was_iconic
-                        && let Some(r) = Win32Shell::window_extended_frame_bounds(fg)
-                    {
-                        self.last_window_rects.insert(fg, r);
-                    }
-                    if self.state.settings.style_external_windows {
-                        let pal = self.state.settings.palette();
-                        Win32Shell::apply_dwm_style_to_hwnd(fg, pal.surface, pal.border);
+                if fg == 0 {
+                    self.recheck_dock_harmony_now(None);
+                } else {
+                    let hwnds = self.all_zly_hwnds();
+                    if !hwnds.contains(&fg) {
+                        self.last_external_fg_hwnd = fg;
+                        self.last_external_fg_was_iconic = Win32Shell::is_window_minimized(fg);
+                        if !self.last_external_fg_was_iconic
+                            && let Some(r) = Win32Shell::window_extended_frame_bounds(fg)
+                        {
+                            self.last_window_rects.insert(fg, r);
+                        }
+                        if self.state.settings.style_external_windows {
+                            let pal = self.state.settings.palette();
+                            Win32Shell::apply_dwm_style_to_hwnd(fg, pal.surface, pal.border);
+                        }
+                        self.recheck_dock_harmony_now(None);
                     }
                 }
             }
@@ -275,6 +311,11 @@ impl ZlyApp {
 
             if !left_down {
                 self.external_drag_lock = false;
+                // Only clear `pressed_idx` if the user dragged OFF the Dock and released outside
+                // (never while `on_dock`, where `WindowEvent::MouseInput::Released` is in flight!).
+                if !on_dock && self.dock_state.pressed_idx.take().is_some() {
+                    self.dock_dirty = true;
+                }
             } else if !on_dock && !self.dock_state.hovered {
                 // User pressed mouse button OUTSIDE Dock (e.g. dragging a file from Desktop to Antigravity)
                 // -> collapse Dock hit region to 0x0 until mouse button is released!
@@ -300,6 +341,7 @@ impl ZlyApp {
             // every single pixel above/beside the pill remains 100% click-through & drag-through!
             let scales_active = self.dock_state.scales.iter().any(|&v| v > 0.01)
                 || self.dock_state.bounce_timers.iter().any(|&v| v > 0.001)
+                || self.dock_state.press_depths.iter().any(|&v| v > 0.005)
                 || self.dock_state.press_pops.iter().any(|&v| v > 0.001)
                 || self.dock_state.preview_timer > 0.001;
             let desired_rgn: Option<([i32; 4], i32)> = if !self.external_drag_lock
@@ -544,7 +586,7 @@ impl ZlyApp {
                     let any_max = self.state.settings.dock_app_harmony
                         && Win32Shell::is_external_window_maximized(&hwnds);
                     let harmony_toggled = self.dock_state.set_app_harmony_active(any_max);
-                    if self.dock_state.items.len() != prev_len || harmony_toggled {
+                    if self.dock_state.items.len() != prev_len || (harmony_toggled && any_max) {
                         self.sync_dock_window_bounds();
                         self.dock_hit_region = None;
                     }
@@ -628,11 +670,21 @@ impl ZlyApp {
         let now = Instant::now();
         let dock_dt = (now - self.last_dock_frame).as_secs_f32().clamp(0.0, 0.05);
         self.last_dock_frame = now;
+        let was_harmony_shelf = self.state.settings.dock_app_harmony
+            && (self.dock_state.app_harmony_active || self.dock_state.app_harmony_mix > 0.01);
         let dock_animating = if self.dock.as_ref().is_some_and(|w| w.visible) {
             self.dock_state.tick_animation(dock_dt, &self.state.settings)
         } else {
             false
         };
+        let now_harmony_shelf = self.state.settings.dock_app_harmony
+            && (self.dock_state.app_harmony_active || self.dock_state.app_harmony_mix > 0.01);
+        let harmony_just_finished = was_harmony_shelf && !now_harmony_shelf;
+        if harmony_just_finished {
+            // Smooth fade-out finished cleanly -> now shrink Dock window back to compact pill!
+            self.sync_dock_window_bounds();
+            self.dock_hit_region = None;
+        }
         if dock_animating {
             self.dock_dirty = true;
         }
@@ -728,9 +780,15 @@ impl ZlyApp {
                 }
             }
         }
-        // While Genie is actively pouring, return immediately into `ControlFlow::Poll` so ZERO
-        // competing Dock/TopBar Fifo swapchains steal VSync slots from the Genie animation!
+        // While Genie is actively pouring, also smoothly present Dock if Adaptive Harmony is fading
+        // out (1A: ~150ms smooth dissolve right alongside Genie instead of freezing 400-520ms!).
         if genie_animating {
+            if self.dock_dirty
+                && (harmony_just_finished
+                    || (!self.dock_state.app_harmony_active && self.dock_state.app_harmony_mix > 0.001))
+            {
+                self.present_dock_now();
+            }
             event_loop.set_control_flow(ControlFlow::Poll);
             return;
         }

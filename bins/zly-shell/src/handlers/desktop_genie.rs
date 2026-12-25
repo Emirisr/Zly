@@ -284,6 +284,7 @@ impl ZlyApp {
     /// Minimizes ANY external Windows app with our genuine 20x40 curved Pour-Into-Dock Quartz Genie
     /// pulling a crisp live GPU snapshot of that window straight down into its Dock icon!
     pub(crate) fn trigger_external_genie_minimize(&mut self, hwnd_raw: isize, dock_item_idx: Option<usize>) {
+        self.recheck_dock_harmony_now(Some(hwnd_raw));
         if hwnd_raw == 0 {
             return;
         }
@@ -357,6 +358,7 @@ impl ZlyApp {
     /// whenever ANY app, browser, Explorer window, file, or software is minimized via its `-` button,
     /// `Win+Down`, `Win+D`, or shortcut!
     pub(crate) fn trigger_global_minimize_genie(&mut self, hwnd_raw: isize) {
+        self.recheck_dock_harmony_now(Some(hwnd_raw));
         if hwnd_raw == 0 || !self.state.settings.enable_genie_animation || self.game_yield_active {
             return;
         }

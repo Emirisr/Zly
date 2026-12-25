@@ -446,6 +446,30 @@ impl ZlyApp {
         }
     }
 
+    /// Immediately renders and presents the Dock swapchain without waiting for low-priority `WM_PAINT`.
+    pub(crate) fn present_dock_now(&mut self) {
+        if let (Some(core), Some(dk)) = (&mut self.gpu_core, &mut self.dock)
+            && dk.visible
+        {
+            let sf = dk.window.scale_factor() as f32;
+            let metrics = Win32Shell::primary_monitor_metrics();
+            let norm = Self::win_rect_norm_for(dk.pos_phys, dk.size_phys, metrics);
+            let t = self.state.start_time.elapsed().as_secs_f32();
+            self.dock_state.build_scene(
+                &core.renderer,
+                &mut self.state.icon_loader,
+                sf,
+                &self.state.settings,
+                norm,
+                core.dcomp_supported,
+                t,
+                &mut dk.scene,
+            );
+            dk.render_and_present(core);
+            self.dock_dirty = false;
+        }
+    }
+
     pub(crate) fn handle_dock_event(&mut self, event: WindowEvent) {
         match event {
             WindowEvent::CursorMoved { position, .. } => {
@@ -496,13 +520,57 @@ impl ZlyApp {
                 }
                 let [lx, ly] = self.dock_state.cursor_log;
                 if let Some(idx) = self.dock_state.hit_test(lx, ly)
-                    && let Some(item) = self.dock_state.items.get(idx).cloned()
+                    && idx < self.dock_state.items.len()
                 {
-                    self.dock_state.trigger_click_pop(idx);
+                    // 2B Phase 1: Instant tactile press-down squish presented directly!
+                    self.dock_state.begin_press(idx);
                     self.dock_dirty = true;
-                    if let Some(dk) = &self.dock {
-                        dk.window.request_redraw();
+                    self.present_dock_now();
+                    self.last_dock_frame = Instant::now();
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let Some(pressed_idx) = self.dock_state.release_press() else {
+                    return;
+                };
+                let [lx, ly] = self.dock_state.cursor_log;
+                // Real macOS Dock drag-off cancel: releasing outside the pressed icon cancels launch cleanly!
+                if self.dock_state.hit_test(lx, ly) != Some(pressed_idx) {
+                    self.dock_dirty = true;
+                    self.present_dock_now();
+                    self.last_dock_frame = Instant::now();
+                    return;
+                }
+                if let Some(item) = self.dock_state.items.get(pressed_idx).cloned() {
+                    // 2B Phase 2: Spring upward IMMEDIATELY and present Frame 0 BEFORE any OS call!
+                    match &item.kind {
+                        DockItemKind::PinnedApp { .. } if item.running_hwnd.is_none() => {
+                            self.dock_state.trigger_launch_bounce(pressed_idx);
+                        }
+                        DockItemKind::PinnedApp { .. } | DockItemKind::RunningApp { .. } => {
+                            let is_active = item.running_hwnd.is_some_and(|h| {
+                                Win32Shell::is_window_active_for_toggle(
+                                    h,
+                                    self.last_external_fg_hwnd,
+                                )
+                            });
+                            if !is_active {
+                                self.dock_state.trigger_focus_bounce(pressed_idx);
+                            }
+                        }
+                        DockItemKind::Spotlight | DockItemKind::Settings => {
+                            self.dock_state.trigger_focus_bounce(pressed_idx);
+                        }
                     }
+                    self.dock_dirty = true;
+                    self.present_dock_now();
+                    self.last_dock_frame = Instant::now();
+
+                    // Dispatch OS action AFTER Frame 0 is already presented (and spawn ShellExecuteW async!)
                     match item.kind {
                         DockItemKind::Spotlight => self.toggle_spotlight(),
                         DockItemKind::Settings => self.toggle_settings_window(),
@@ -512,16 +580,18 @@ impl ZlyApp {
                                     hwnd,
                                     self.last_external_fg_hwnd,
                                 ) {
-                                    self.trigger_external_genie_minimize(hwnd, Some(idx));
+                                    self.trigger_external_genie_minimize(hwnd, Some(pressed_idx));
                                 } else {
                                     Win32Shell::restore_and_focus_window(hwnd);
                                     self.last_external_fg_hwnd = hwnd;
                                     self.last_external_fg_was_iconic = false;
                                 }
                             } else {
-                                self.dock_state.trigger_launch_bounce(idx);
-                                self.dock_dirty = true;
-                                let _ = self.state.platform.open_path(Path::new(&exe_path));
+                                // Non-blocking launch: eliminates 200-600ms ShellExecuteW UI-thread freeze!
+                                std::thread::spawn(move || {
+                                    Win32Platform::init_com_thread();
+                                    let _ = Win32Platform.open_path(Path::new(&exe_path));
+                                });
                             }
                         }
                         DockItemKind::RunningApp { hwnd, .. } => {
@@ -529,7 +599,7 @@ impl ZlyApp {
                                 hwnd,
                                 self.last_external_fg_hwnd,
                             ) {
-                                self.trigger_external_genie_minimize(hwnd, Some(idx));
+                                self.trigger_external_genie_minimize(hwnd, Some(pressed_idx));
                             } else {
                                 Win32Shell::restore_and_focus_window(hwnd);
                                 self.last_external_fg_hwnd = hwnd;
@@ -573,24 +643,7 @@ impl ZlyApp {
                 self.sync_dock_window_bounds();
             }
             WindowEvent::RedrawRequested => {
-                if let (Some(core), Some(dk)) = (&mut self.gpu_core, &mut self.dock) {
-                    let sf = dk.window.scale_factor() as f32;
-                    let metrics = Win32Shell::primary_monitor_metrics();
-                    let norm = Self::win_rect_norm_for(dk.pos_phys, dk.size_phys, metrics);
-                    let t = self.state.start_time.elapsed().as_secs_f32();
-                    self.dock_state.build_scene(
-                        &core.renderer,
-                        &mut self.state.icon_loader,
-                        sf,
-                        &self.state.settings,
-                        norm,
-                        core.dcomp_supported,
-                        t,
-                        &mut dk.scene,
-                    );
-                    dk.render_and_present(core);
-                    self.dock_dirty = false;
-                }
+                self.present_dock_now();
             }
             _ => {}
         }
