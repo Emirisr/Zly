@@ -240,18 +240,21 @@ impl ZlyApp {
         self.topbar_state = TopBarState::new(metrics.mon_w as f32 / sf);
         self.topbar_state.status = Win32Shell::system_status();
 
-        // 4. Create compact macOS Floating Animated Dock Window (tightly sized to pill + 10px tooltip gap!)
+        // 4. Create full-width transparent macOS Floating Animated Dock Window (1A: permanently
+        //    full monitor width so Floating Pill & Adaptive App Harmony never resize/reconfigure
+        //    swapchains or desync Win32 HRGN on minimize/restore; side space is 100% click-through!)
         let init_dock_h = dock_window_height_log(&self.state.settings);
-        let mut init_dock_state = DockState::new(640.0, init_dock_h);
+        let mut init_dock_state = DockState::new(metrics.mon_w as f32 / sf, init_dock_h);
         let init_running = Win32Shell::list_running_apps(&[spot_hwnd, tb_hwnd]);
         init_dock_state.sync_running_apps(&init_running, &self.state.settings);
         let (dock_w_log, dock_h_log) = init_dock_state
             .preferred_window_size_log(&self.state.settings, metrics.mon_w as f32 / sf);
-        init_dock_state.width_log = dock_w_log;
-        init_dock_state.height_log = dock_h_log;
-        let dock_w_phys = (dock_w_log * sf).round() as u32;
-        let dock_h_phys = (dock_h_log * sf).round() as u32;
-        let dock_x = metrics.mon_x + ((metrics.mon_w as i32 - dock_w_phys as i32) / 2);
+        let dock_w_phys = metrics.mon_w.max(360);
+        let dock_h_phys = (dock_h_log * sf).round().max(80.0) as u32;
+        init_dock_state.width_log = dock_w_phys as f32 / sf;
+        init_dock_state.height_log = dock_h_phys as f32 / sf;
+        let _ = dock_w_log;
+        let dock_x = metrics.mon_x;
         let dock_y = if self.state.settings.hide_native_taskbar {
             metrics.mon_y + metrics.mon_h as i32 - dock_h_phys as i32
         } else {
@@ -618,7 +621,9 @@ impl ZlyApp {
                 cap.capture_region(metrics.mon_x, metrics.mon_y, metrics.mon_w, metrics.mon_h)
             })
             .or_else(load_desktop_wallpaper_rgba);
+        let mut init_harmony_rgb: Option<[u8; 3]> = None;
         if let Some((bw, bh, rgba)) = seed_backdrop {
+            init_harmony_rgb = Some(crate::backdrop::sample_bottom_app_rgb(&rgba, bw, bh));
             core.renderer
                 .upload_backdrop_and_blur(&core.device, &core.queue, bw, bh, &rgba);
         }
@@ -654,10 +659,15 @@ impl ZlyApp {
             }
         }
         self.dock_state.sync_running_apps(&running, &self.state.settings);
+        if let Some(rgb) = init_harmony_rgb {
+            self.dock_state.set_app_harmony_color(rgb);
+            self.dock_state.app_harmony_rgb = [rgb[0] as f32, rgb[1] as f32, rgb[2] as f32];
+        }
         if self.state.settings.dock_app_harmony
             && Win32Shell::is_external_window_maximized(&zly_hwnds)
         {
             self.dock_state.set_app_harmony_active(true);
+            self.dock_state.app_harmony_mix = 1.0;
         }
 
         // Render Frame 1 offscreen on active windows, THEN uncloak & show -> ZERO startup white flash!
@@ -713,11 +723,24 @@ impl ZlyApp {
             Win32Shell::set_min_animate(false);
         }
 
+        crate::diag::log_desktop_checkpoint("STARTUP_BASELINE");
+        // If a previous session was hard-killed (TerminateProcess), recover its saved icon layout first!
+        if let Some(prev_crash_icons) = Win32Shell::read_desktop_icon_backup_file() {
+            let recovered = Win32Shell::restore_desktop_icon_layout(&prev_crash_icons);
+            if crate::diag::is_enabled() {
+                crate::diag::log("ICON_RESTORE_CRASH_RECOVERY", &format!("recovered={recovered}"));
+            }
+        }
+        let startup_desktop_icons = Win32Shell::snapshot_desktop_icon_layout();
+        self.startup_desktop_icons = startup_desktop_icons.clone();
+        self.guard
+            .save_desktop_icon_layout(startup_desktop_icons.clone());
         if self.state.settings.hide_native_taskbar {
             self.guard.arm();
             // Step 1: Set Shell_TrayWnd to ABS_AUTOHIDE so Windows NEVER re-reserves the 48px bottom gap
             Win32Shell::set_taskbar_autohide(true);
             Win32Shell::set_native_taskbar_visible(false);
+            crate::diag::log_desktop_checkpoint("STARTUP_AFTER_HIDE_TASKBAR");
         }
         if self.state.settings.show_topbar {
             tb_bundle.set_shown(true);
@@ -735,6 +758,7 @@ impl ZlyApp {
                 .window
                 .set_outer_position(PhysicalPosition::new(metrics.mon_x, metrics.mon_y));
             tb_bundle.pos_phys = [metrics.mon_x, metrics.mon_y];
+            crate::diag::log_desktop_checkpoint("STARTUP_AFTER_TOP_APPBAR");
         }
         let mut init_bottom_reserve = 0u32;
         if self.state.settings.show_dock {
@@ -761,9 +785,20 @@ impl ZlyApp {
                     .window
                     .set_outer_position(PhysicalPosition::new(dock_x, dock_y));
                 dock_bundle.pos_phys = [dock_x, dock_y];
+                crate::diag::log_desktop_checkpoint("STARTUP_AFTER_BOT_APPBAR");
             }
         }
         self.bottom_appbar_reserve = init_bottom_reserve;
+        // 2A: Immediately restore any desktop icons displaced by TopBar/Bottom AppBar work-area shift
+        // and start non-blocking quiescence verification (3 consecutive 0-drift checks up to 1200ms).
+        if !startup_desktop_icons.is_empty() {
+            let restored = Win32Shell::restore_desktop_icon_layout(&startup_desktop_icons);
+            if crate::diag::is_enabled() {
+                crate::diag::log("ICON_RESTORE_STARTUP", &format!("restored={restored}"));
+                crate::diag::log_desktop_checkpoint("STARTUP_AFTER_ICON_RESTORE");
+            }
+            self.pending_icon_restore = Some(crate::PendingIconRestore::start(startup_desktop_icons));
+        }
 
         // Lock Genie overlay strictly to full primary monitor `(mon_x, mon_y, mon_w, mon_h)` AFTER
         // Top/Bottom AppBars finish reserving desktop work area so `go_y == 0` and `dock_y` is exact!

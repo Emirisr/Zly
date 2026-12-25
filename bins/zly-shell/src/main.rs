@@ -17,6 +17,7 @@ mod cli;
 mod clipboard_popover;
 mod context_menu;
 mod control_center;
+mod diag;
 mod dock;
 mod fps_popover;
 mod handlers;
@@ -83,6 +84,25 @@ fn snapshot_path() -> PathBuf {
         PathBuf::from(local).join("Zly").join("zly_index.bin")
     } else {
         std::env::temp_dir().join("zly_index.bin")
+    }
+}
+
+pub(crate) struct PendingIconRestore {
+    pub next_check: Instant,
+    pub deadline: Instant,
+    pub stable_streak: u8,
+    pub snapshot: Vec<(String, i32, i32)>,
+}
+
+impl PendingIconRestore {
+    pub fn start(snapshot: Vec<(String, i32, i32)>) -> Self {
+        let now = Instant::now();
+        Self {
+            next_check: now + Duration::from_millis(85),
+            deadline: now + Duration::from_millis(1200),
+            stable_streak: 0,
+            snapshot,
+        }
     }
 }
 
@@ -187,6 +207,9 @@ pub(crate) struct ZlyApp {
     pub(crate) last_notif_poll: Instant,
     pub(crate) last_toast_hide_poll: Instant,
     pub(crate) bottom_appbar_reserve: u32,
+    pub(crate) pending_work_area_sync: bool,
+    pub(crate) startup_desktop_icons: Vec<(String, i32, i32)>,
+    pub(crate) pending_icon_restore: Option<PendingIconRestore>,
     pub(crate) last_indexed_count: usize,
     pub(crate) last_fg_hwnd: isize,
     pub(crate) last_external_fg_hwnd: isize,
@@ -286,6 +309,7 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let opts = CliOptions::parse(&args);
+    diag::init(opts.diag_trace);
 
     let guard = SafeRecoveryGuard::new(false);
     Win32Platform::init_com_thread();
@@ -470,6 +494,9 @@ fn main() {
         last_notif_poll: Instant::now(),
         last_toast_hide_poll: Instant::now(),
         bottom_appbar_reserve: 0,
+        pending_work_area_sync: false,
+        startup_desktop_icons: Vec::new(),
+        pending_icon_restore: None,
         last_indexed_count: 0,
         last_fg_hwnd: 0,
         last_external_fg_hwnd: 0,

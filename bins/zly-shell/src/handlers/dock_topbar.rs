@@ -451,6 +451,7 @@ impl ZlyApp {
         if let (Some(core), Some(dk)) = (&mut self.gpu_core, &mut self.dock)
             && dk.visible
         {
+            let t0 = Instant::now();
             let sf = dk.window.scale_factor() as f32;
             let metrics = Win32Shell::primary_monitor_metrics();
             let norm = Self::win_rect_norm_for(dk.pos_phys, dk.size_phys, metrics);
@@ -467,6 +468,27 @@ impl ZlyApp {
             );
             dk.render_and_present(core);
             self.dock_dirty = false;
+            if crate::diag::is_enabled() {
+                let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let w_actual = dk.window.inner_size();
+                let p_actual = dk.window.outer_position().ok().map(|p| [p.x, p.y]);
+                crate::diag::log(
+                    "DOCK_PRESENT",
+                    &format!(
+                        "render={dt_ms:.2}ms dk_pos={:?} actual_pos={:?} dk_sz={:?} actual_sz={}x{} w_log={:.1} pill={:?} h_act={} h_mix={:.3} rgn={:?}",
+                        dk.pos_phys,
+                        p_actual,
+                        dk.size_phys,
+                        w_actual.width,
+                        w_actual.height,
+                        self.dock_state.width_log,
+                        self.dock_state.pill_rect_log,
+                        self.dock_state.app_harmony_active,
+                        self.dock_state.app_harmony_mix,
+                        self.dock_hit_region
+                    ),
+                );
+            }
         }
     }
 
@@ -571,6 +593,19 @@ impl ZlyApp {
                     self.last_dock_frame = Instant::now();
 
                     // Dispatch OS action AFTER Frame 0 is already presented (and spawn ShellExecuteW async!)
+                    if crate::diag::is_enabled() {
+                        crate::diag::log(
+                            "DOCK_CLICK_RELEASE",
+                            &format!(
+                                "idx={pressed_idx} label={} hwnd={:?} last_ext_fg={} h_act={} h_mix={:.3}",
+                                item.label,
+                                item.running_hwnd,
+                                self.last_external_fg_hwnd,
+                                self.dock_state.app_harmony_active,
+                                self.dock_state.app_harmony_mix
+                            ),
+                        );
+                    }
                     match item.kind {
                         DockItemKind::Spotlight => self.toggle_spotlight(),
                         DockItemKind::Settings => self.toggle_settings_window(),
@@ -610,6 +645,12 @@ impl ZlyApp {
                 }
             }
             WindowEvent::Moved(pos) => {
+                if crate::diag::is_enabled() {
+                    crate::diag::log(
+                        "DOCK_WM_MOVED",
+                        &format!("reported=({},{}) tracked={:?}", pos.x, pos.y, self.dock.as_ref().map(|d| d.pos_phys)),
+                    );
+                }
                 // Windows shifts top-level windows upward when `ABE_BOTTOM` AppBar reserves
                 // the bottom work area — immediately snap Dock right back to monitor bottom!
                 let metrics = Win32Shell::primary_monitor_metrics();
@@ -629,6 +670,19 @@ impl ZlyApp {
                 }
             }
             WindowEvent::Resized(new_size) => {
+                if crate::diag::is_enabled() {
+                    crate::diag::log(
+                        "DOCK_WM_RESIZED",
+                        &format!(
+                            "reported={}x{} tracked={:?} w_log_before={:.1} pill={:?}",
+                            new_size.width,
+                            new_size.height,
+                            self.dock.as_ref().map(|d| d.size_phys),
+                            self.dock_state.width_log,
+                            self.dock_state.pill_rect_log
+                        ),
+                    );
+                }
                 if let (Some(core), Some(dk)) = (&self.gpu_core, &mut self.dock) {
                     if dk.handle_resize(core, new_size) {
                         let sf = dk.window.scale_factor() as f32;

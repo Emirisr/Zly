@@ -214,23 +214,74 @@ impl ZlyApp {
         let any_max = Win32Shell::is_external_window_maximized(&hwnds);
         let toggled = self.dock_state.set_app_harmony_active(any_max);
         if toggled {
-            if any_max {
-                // Expand shelf immediately before fading in
-                self.sync_dock_window_bounds();
-                self.dock_hit_region = None;
-            } else {
-                // Keep shelf full-width during fast ~150ms fade-out; bounds shrink once mix <= 0.01
-                self.dock_dirty = true;
-                if let Some(dk) = &self.dock
-                    && dk.visible
-                {
-                    dk.window.request_redraw();
-                }
+            if crate::diag::is_enabled() {
+                crate::diag::log(
+                    "HARMONY_TOGGLE",
+                    &format!(
+                        "any_max={any_max} exclude={exclude_extra_hwnd:?} h_mix={:.3} dk_sz={:?} dk_pos={:?}",
+                        self.dock_state.app_harmony_mix,
+                        self.dock.as_ref().map(|d| d.size_phys),
+                        self.dock.as_ref().map(|d| d.pos_phys)
+                    ),
+                );
             }
+            // 1A: Dock window is permanently full monitor width — zero resize/reconfigure needed!
+            self.dock_hit_region = None;
+            self.dock_dirty = true;
+            if let Some(dk) = &self.dock
+                && dk.visible
+            {
+                dk.window.request_redraw();
+            }
+            self.sync_backdrop_exclude_rects();
         }
     }
 
     pub(crate) fn handle_about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // 0.0 Non-blocking quiescence-verified Desktop Icon Restore pass:
+        //     Polls Explorer every 85ms (up to 1200ms) until 3 consecutive 0-drift checks confirm
+        //     Explorer has truly finished reflowing desktop icons (never relies on a blind sleep!).
+        if let Some(pending) = &mut self.pending_icon_restore {
+            let now = Instant::now();
+            if now >= pending.next_check {
+                let restored = Win32Shell::restore_desktop_icon_layout(&pending.snapshot);
+                if restored > 0 {
+                    pending.stable_streak = 0;
+                    pending.next_check = now + Duration::from_millis(85);
+                    if crate::diag::is_enabled() {
+                        crate::diag::log(
+                            "ICON_RESTORE_QUIESCE",
+                            &format!("restored={restored} streak=0"),
+                        );
+                    }
+                } else {
+                    pending.stable_streak += 1;
+                    pending.next_check = now + Duration::from_millis(85);
+                }
+                if pending.stable_streak >= 3 || now >= pending.deadline {
+                    let streak = pending.stable_streak;
+                    self.pending_icon_restore = None;
+                    if crate::diag::is_enabled() {
+                        crate::diag::log(
+                            "ICON_RESTORE_SETTLED",
+                            &format!("stable_streak={streak}"),
+                        );
+                        crate::diag::log_desktop_checkpoint("AFTER_SETTLED_ICON_RESTORE");
+                    }
+                }
+            }
+        }
+        // Safety release guard: if user dragged a Dock slider outside Settings and released mouse outside
+        if self.settings_win_state.dragging_slider.is_some() && !Win32Platform::is_left_mouse_down()
+        {
+            self.settings_win_state.dragging_slider = None;
+            self.settings_saver.flush_now(&self.state.settings);
+            if self.pending_work_area_sync {
+                self.pending_work_area_sync = false;
+                self.sync_desktop_work_area();
+            }
+        }
+
         // 0. Fast 65ms Anti-Peek Guard: prevents Windows auto-hide taskbar from EVER popping up
         //    when moving cursor to bottom-right or bottom edge of the monitor!
         if self.state.settings.hide_native_taskbar
@@ -339,9 +390,9 @@ impl ZlyApp {
             // CRITICAL: NEVER set `[0, 0, 0, 0]` during `external_drag_lock` because `SetWindowRgn`
             // also clips visuals — keeping `idle_hit_region_phys` keeps the Dock 100% visible while
             // every single pixel above/beside the pill remains 100% click-through & drag-through!
-            let scales_active = self.dock_state.scales.iter().any(|&v| v > 0.01)
+            let scales_active = self.dock_state.scales.iter().any(|&v| v > 0.002)
                 || self.dock_state.bounce_timers.iter().any(|&v| v > 0.001)
-                || self.dock_state.press_depths.iter().any(|&v| v > 0.005)
+                || self.dock_state.press_depths.iter().any(|&v| v > 0.003)
                 || self.dock_state.press_pops.iter().any(|&v| v > 0.001)
                 || self.dock_state.preview_timer > 0.001;
             let desired_rgn: Option<([i32; 4], i32)> = if !self.external_drag_lock
@@ -352,6 +403,15 @@ impl ZlyApp {
                 Some(self.dock_state.idle_hit_region_phys(sf, &self.state.settings))
             };
             if self.dock_hit_region != Some(desired_rgn) {
+                if crate::diag::is_enabled() {
+                    crate::diag::log(
+                        "DOCK_RGN_SET",
+                        &format!(
+                            "desired={desired_rgn:?} hovered={} scales_active={scales_active} dk_pos={:?} dk_sz={:?} pill={:?}",
+                            self.dock_state.hovered, dk.pos_phys, dk.size_phys, self.dock_state.pill_rect_log
+                        ),
+                    );
+                }
                 Win32Shell::set_window_round_hit_region(dk.hwnd_raw, desired_rgn);
                 self.dock_hit_region = Some(desired_rgn);
             }
@@ -539,13 +599,47 @@ impl ZlyApp {
         }
 
         // 3. Periodic lightweight OS Shell sync (~450ms) — paused during active window drags or
-        //    minimize/open animations so window motion stays locked at silky 144Hz with ZERO stutter!
+        //    minimize/open animations so window motion stays locked at silky 60-240Hz with ZERO stutter!
         let busy_animating = self.state.dragging_window_offset.is_some()
             || self.state.dragging_settings_slider.is_some()
+            || self.settings_win_state.dragging_window_offset.is_some()
+            || self.settings_win_state.dragging_slider.is_some()
             || self.state.pending_op != PendingWindowOp::None
             || self.active_genie.is_some();
         if !busy_animating && self.last_shell_poll.elapsed() >= Duration::from_millis(450) {
             self.last_shell_poll = Instant::now();
+            // Hot-detect monitor resolution / display scale changes (1080p <-> 1440p <-> 1600p <-> 4K)
+            let mon = Win32Shell::primary_monitor_metrics();
+            if [mon.mon_x, mon.mon_y] != self.state.mon_pos_phys
+                || [mon.mon_w, mon.mon_h] != self.state.mon_size_phys
+            {
+                self.state.mon_pos_phys = [mon.mon_x, mon.mon_y];
+                self.state.mon_size_phys = [mon.mon_w, mon.mon_h];
+                self.state.sync_backdrop_worker();
+                if let (Some(core), Some(tb)) = (&self.gpu_core, &mut self.topbar) {
+                    let sf = (tb.window.scale_factor() as f32).max(1.0);
+                    let tb_h = (TOPBAR_H_LOGICAL * sf).round().max(26.0) as u32;
+                    let _ = tb.window.request_inner_size(PhysicalSize::new(mon.mon_w, tb_h));
+                    tb.handle_resize(core, PhysicalSize::new(mon.mon_w, tb_h));
+                    tb.window.set_outer_position(PhysicalPosition::new(mon.mon_x, mon.mon_y));
+                    tb.pos_phys = [mon.mon_x, mon.mon_y];
+                    if self.state.settings.show_topbar {
+                        Win32Shell::register_top_appbar(tb.hwnd_raw, mon.mon_x, mon.mon_y, mon.mon_w, tb_h);
+                    }
+                    self.topbar_state.width_log = mon.mon_w as f32 / sf;
+                    self.topbar_dirty = true;
+                }
+                if let (Some(core), Some(go)) = (&self.gpu_core, &mut self.genie_overlay) {
+                    Win32Shell::set_overlay_bounds(go.hwnd_raw, mon.mon_x, mon.mon_y, mon.mon_w, mon.mon_h);
+                    go.handle_resize(core, PhysicalSize::new(mon.mon_w, mon.mon_h));
+                    go.pos_phys = [mon.mon_x, mon.mon_y];
+                }
+                self.sync_dock_window_bounds();
+                self.bottom_appbar_reserve = 0;
+                self.sync_desktop_work_area();
+                self.reposition_dock();
+                self.dock_hit_region = None;
+            }
             let hwnds = self.all_zly_hwnds();
 
             let fs_game = Win32Shell::is_external_fullscreen_3d(&hwnds);
@@ -586,9 +680,9 @@ impl ZlyApp {
                     let any_max = self.state.settings.dock_app_harmony
                         && Win32Shell::is_external_window_maximized(&hwnds);
                     let harmony_toggled = self.dock_state.set_app_harmony_active(any_max);
-                    if self.dock_state.items.len() != prev_len || (harmony_toggled && any_max) {
-                        self.sync_dock_window_bounds();
+                    if self.dock_state.items.len() != prev_len || harmony_toggled {
                         self.dock_hit_region = None;
+                        self.sync_backdrop_exclude_rects();
                     }
                     self.dock_dirty = true;
                 }
@@ -681,9 +775,21 @@ impl ZlyApp {
             && (self.dock_state.app_harmony_active || self.dock_state.app_harmony_mix > 0.01);
         let harmony_just_finished = was_harmony_shelf && !now_harmony_shelf;
         if harmony_just_finished {
-            // Smooth fade-out finished cleanly -> now shrink Dock window back to compact pill!
-            self.sync_dock_window_bounds();
+            if crate::diag::is_enabled() {
+                crate::diag::log(
+                    "HARMONY_FADEOUT_DONE",
+                    &format!(
+                        "genie_active={} dk_sz={:?} dk_pos={:?} pill={:?}",
+                        self.active_genie.is_some(),
+                        self.dock.as_ref().map(|d| d.size_phys),
+                        self.dock.as_ref().map(|d| d.pos_phys),
+                        self.dock_state.pill_rect_log
+                    ),
+                );
+            }
+            // 1A: Dock window stays full width (zero resize/clip!), just tighten click-through HRGN!
             self.dock_hit_region = None;
+            self.sync_backdrop_exclude_rects();
         }
         if dock_animating {
             self.dock_dirty = true;
@@ -745,6 +851,9 @@ impl ZlyApp {
         if let Some(g) = &mut self.active_genie {
             g.progress += dock_dt * 2.55; // ~390ms authentic curved macOS Quartz Genie pour into Dock!
             if g.progress >= 1.0 {
+                if crate::diag::is_enabled() {
+                    crate::diag::log("GENIE_END", &format!("final_dt={:.2}ms", dock_dt * 1000.0));
+                }
                 self.active_genie = None;
                 if let (Some(core), Some(go)) = (&mut self.gpu_core, &mut self.genie_overlay) {
                     // Clear swapchain to 100% transparent BEFORE hiding so the next Genie
@@ -777,6 +886,18 @@ impl ZlyApp {
                         params: [10.0 * sf, 1.0, 1.0, 0.0],
                     });
                     go.render_and_present(core);
+                    if crate::diag::is_enabled() {
+                        crate::diag::log(
+                            "GENIE_FRAME",
+                            &format!(
+                                "prog={progress:.3} dt={:.2}ms dock_dirty={} h_act={} h_mix={:.3} harm_done={harmony_just_finished}",
+                                dock_dt * 1000.0,
+                                self.dock_dirty,
+                                self.dock_state.app_harmony_active,
+                                self.dock_state.app_harmony_mix
+                            ),
+                        );
+                    }
                 }
             }
         }
@@ -946,8 +1067,6 @@ impl ZlyApp {
                 w.window.request_redraw();
             }
         }
-        let _ = extra_anim;
-
         let live_glass_running = self.state.settings.any_live_glass()
             && (spot_visible
                 || self.topbar.as_ref().is_some_and(|w| w.visible)
@@ -956,10 +1075,20 @@ impl ZlyApp {
                 || self.cc.as_ref().is_some_and(|w| w.visible)
                 || self.switcher.as_ref().is_some_and(|w| w.visible)
                 || self.desktop_menu.as_ref().is_some_and(|w| w.visible)
-                || self.notif.as_ref().is_some_and(|w| w.visible));
+                || self.notif.as_ref().is_some_and(|w| w.visible)
+                || self.settings_win.as_ref().is_some_and(|w| w.visible)
+                || self.net_pop.as_ref().is_some_and(|w| w.visible)
+                || self.audio_pop.as_ref().is_some_and(|w| w.visible)
+                || self.health_pop.as_ref().is_some_and(|w| w.visible)
+                || self.power_menu.as_ref().is_some_and(|w| w.visible)
+                || self.fps_pop.as_ref().is_some_and(|w| w.visible)
+                || self.clip_pop.as_ref().is_some_and(|w| w.visible));
         let is_dragging = self.state.dragging_window_offset.is_some()
             || self.state.dragging_settings_slider.is_some()
-            || self.cc_state.dragging_slider.is_some();
+            || self.cc_state.dragging_slider.is_some()
+            || self.settings_win_state.dragging_slider.is_some()
+            || self.settings_win_state.dragging_window_offset.is_some()
+            || self.audio_pop_state.dragging.is_some();
 
         self.settings_saver.flush_if_due(&self.state.settings);
 
@@ -970,15 +1099,17 @@ impl ZlyApp {
             || desktop_menu_animating
             || notif_animating
             || genie_animating
+            || extra_anim
             || self.color_picking_active
             || uploaded_icons
             || is_dragging
         {
             event_loop.set_control_flow(ControlFlow::Poll);
         } else if self.dock.as_ref().is_some_and(|w| w.visible) {
-            // Razor-instant 8ms (120Hz) OS cursor check so hovering onto the Dock has ZERO lag!
+            // Crisp 4ms (240Hz-ready) low-overhead OS cursor check so hovering onto Dock has 0ms lag
+            // on 60Hz, 75Hz, 144Hz, 165Hz, and 240Hz+ monitors alike!
             event_loop.set_control_flow(ControlFlow::WaitUntil(
-                Instant::now() + Duration::from_millis(8),
+                Instant::now() + Duration::from_millis(4),
             ));
         } else if live_glass_running || uploaded_backdrop {
             event_loop.set_control_flow(ControlFlow::WaitUntil(

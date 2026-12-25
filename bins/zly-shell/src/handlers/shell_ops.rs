@@ -239,22 +239,51 @@ impl ZlyApp {
         }
     }
 
-    pub(crate) fn sync_popover_height(
+    /// Dynamically sizes AND positions a Top Bar popover directly below the Top Bar,
+    /// clamped safely inside live monitor dimensions for any resolution (1080p/1440p/1600p/4K)
+    /// and any Windows DPI scale (100%–200%).
+    pub(crate) fn sync_popover_bounds(
         core: &Option<SharedGpuCore>,
         surf: &mut Option<WindowSurface>,
         w_log: f32,
         h_log: f32,
+        right_inset_log: Option<f32>,
     ) {
         if let (Some(core), Some(w)) = (core, surf) {
-            let sf = w.window.scale_factor() as f32;
-            let want_w = (w_log * sf).round().max(120.0) as u32;
-            let want_h = (h_log * sf).round().max(80.0) as u32;
+            let sf = (w.window.scale_factor() as f32).max(1.0);
+            let metrics = Win32Shell::primary_monitor_metrics();
+            let mon_w_log = metrics.mon_w as f32 / sf;
+            let mon_h_log = metrics.mon_h as f32 / sf;
+            let max_h_log = (mon_h_log - TOPBAR_H_LOGICAL - 18.0).max(120.0);
+            let clamped_h = h_log.clamp(80.0, max_h_log);
+            let clamped_w = w_log.min((mon_w_log - 16.0).max(180.0));
+
+            let want_w = (clamped_w * sf).round().max(120.0) as u32;
+            let want_h = (clamped_h * sf).round().max(80.0) as u32;
             if w.size_phys[0] != want_w || w.size_phys[1] != want_h {
                 if let Some(actual) = w
                     .window
                     .request_inner_size(PhysicalSize::new(want_w, want_h))
                 {
                     w.handle_resize(core, actual);
+                } else {
+                    w.handle_resize(core, PhysicalSize::new(want_w, want_h));
+                }
+            }
+            if let Some(inset_r) = right_inset_log {
+                let tb_h_phys = (TOPBAR_H_LOGICAL * sf).round() as i32;
+                let gap_phys = (6.0 * sf).round() as i32;
+                let pad_edge = (8.0 * sf).round() as i32;
+                let raw_x = metrics.mon_x + metrics.mon_w as i32
+                    - want_w as i32
+                    - (inset_r * sf).round() as i32;
+                let max_x = (metrics.mon_x + metrics.mon_w as i32 - want_w as i32 - pad_edge)
+                    .max(metrics.mon_x + pad_edge);
+                let px = raw_x.clamp(metrics.mon_x + pad_edge, max_x);
+                let py = metrics.mon_y + tb_h_phys + gap_phys;
+                if w.pos_phys != [px, py] {
+                    w.window.set_outer_position(PhysicalPosition::new(px, py));
+                    w.pos_phys = [px, py];
                 }
             }
         }
@@ -269,7 +298,7 @@ impl ZlyApp {
             self.net_pop_state.net_down_kbps = self.topbar_state.health.net_down_kbps;
             self.net_pop_state.net_up_kbps = self.topbar_state.health.net_up_kbps;
             let want_h = self.net_pop_state.preferred_height_log(&self.state.settings);
-            Self::sync_popover_height(&self.gpu_core, &mut self.net_pop, NET_W_LOGICAL, want_h);
+            Self::sync_popover_bounds(&self.gpu_core, &mut self.net_pop, NET_W_LOGICAL, want_h, Some(120.0));
             self.net_pop_scale.snap_to(0.95);
             self.net_pop_scale.set_target(1.0);
             self.net_pop_opacity.snap_to(0.0);
@@ -289,6 +318,8 @@ impl ZlyApp {
         self.close_all_top_popovers();
         if !was_open {
             self.audio_pop_state.refresh();
+            let want_h = self.audio_pop_state.preferred_height_log();
+            Self::sync_popover_bounds(&self.gpu_core, &mut self.audio_pop, AUDIO_W_LOGICAL, want_h, Some(84.0));
             self.audio_pop_scale.snap_to(0.95);
             self.audio_pop_scale.set_target(1.0);
             self.audio_pop_opacity.snap_to(0.0);
@@ -315,7 +346,7 @@ impl ZlyApp {
             self.topbar_state.health = m;
             self.topbar_state.gpu = gpu;
             let want_h = self.health_pop_state.preferred_height_log(&self.state.settings);
-            Self::sync_popover_height(&self.gpu_core, &mut self.health_pop, HEALTH_W_LOGICAL, want_h);
+            Self::sync_popover_bounds(&self.gpu_core, &mut self.health_pop, HEALTH_W_LOGICAL, want_h, Some(210.0));
             self.health_pop_scale.snap_to(0.95);
             self.health_pop_scale.set_target(1.0);
             self.health_pop_opacity.snap_to(0.0);
@@ -339,7 +370,7 @@ impl ZlyApp {
             self.fps_pop_state.gpu = self.topbar_state.gpu.clone();
             self.fps_pop_state.ping = self.ping_monitor.latest();
             let want_h = self.fps_pop_state.preferred_height_log(&self.state.settings);
-            Self::sync_popover_height(&self.gpu_core, &mut self.fps_pop, FPS_W_LOGICAL, want_h);
+            Self::sync_popover_bounds(&self.gpu_core, &mut self.fps_pop, FPS_W_LOGICAL, want_h, Some(260.0));
             self.fps_pop_scale.snap_to(0.95);
             self.fps_pop_scale.set_target(1.0);
             self.fps_pop_opacity.snap_to(0.0);
@@ -360,7 +391,7 @@ impl ZlyApp {
         if !was_open {
             let _ = self.clipboard_history.poll();
             let want_h = ClipboardPopoverState::preferred_height_log(self.clipboard_history.entries.len());
-            Self::sync_popover_height(&self.gpu_core, &mut self.clip_pop, CLIP_W_LOGICAL, want_h);
+            Self::sync_popover_bounds(&self.gpu_core, &mut self.clip_pop, CLIP_W_LOGICAL, want_h, Some(170.0));
             self.clip_pop_scale.snap_to(0.95);
             self.clip_pop_scale.set_target(1.0);
             self.clip_pop_opacity.snap_to(0.0);
@@ -529,16 +560,17 @@ impl ZlyApp {
         let was_open = self.power_menu.as_ref().is_some_and(|w| w.visible);
         self.close_all_top_popovers();
         if !was_open {
+            let want_h = crate::power_menu::PowerMenuState::preferred_height_log();
+            Self::sync_popover_bounds(&self.gpu_core, &mut self.power_menu, POWER_MENU_W_LOGICAL, want_h, None);
             let metrics = Win32Shell::primary_monitor_metrics();
             if let Some(pm) = &mut self.power_menu {
-                let sf = pm.window.scale_factor() as f32;
+                let sf = (pm.window.scale_factor() as f32).max(1.0);
                 let tb_h = (TOPBAR_H_LOGICAL * sf).round() as i32;
-                let pad_x = (16.0 * sf).round() as i32;
-                let pad_y = (12.0 * sf).round() as i32;
                 let pw = pm.size_phys[0] as i32;
-                let px = (metrics.mon_x + (anchor_x_log * sf).round() as i32 - pad_x)
-                    .clamp(metrics.mon_x - pad_x + 4, metrics.mon_x + metrics.mon_w as i32 - pw + pad_x - 4);
-                let py = metrics.mon_y + tb_h - pad_y + (4.0 * sf).round() as i32;
+                let edge_pad = (8.0 * sf).round() as i32;
+                let px = (metrics.mon_x + (anchor_x_log * sf).round() as i32)
+                    .clamp(metrics.mon_x + edge_pad, (metrics.mon_x + metrics.mon_w as i32 - pw - edge_pad).max(metrics.mon_x + edge_pad));
+                let py = metrics.mon_y + tb_h + (6.0 * sf).round() as i32;
                 pm.window.set_outer_position(PhysicalPosition::new(px, py));
                 pm.pos_phys = [px, py];
                 self.power_menu_scale.snap_to(0.95);
@@ -558,21 +590,23 @@ impl ZlyApp {
     /// inpaints them from surrounding live screen + wallpaper (ZERO mirror feedback AND
     /// ZERO `WDA_EXCLUDEFROMCAPTURE`, keeping Zly 100% visible in screenshots & recordings!).
     pub(crate) fn sync_backdrop_exclude_rects(&self) {
-        let mut rects = Vec::with_capacity(14);
+        let mut rects = Vec::with_capacity(17);
         for opt in [
             &self.spotlight,
             &self.topbar,
-            &self.dock,
             &self.dock_menu,
             &self.cc,
             &self.switcher,
             &self.desktop_menu,
             &self.win_chrome,
+            &self.notif,
             &self.settings_win,
             &self.net_pop,
             &self.audio_pop,
             &self.health_pop,
             &self.power_menu,
+            &self.fps_pop,
+            &self.clip_pop,
         ] {
             if let Some(w) = opt
                 && w.visible
@@ -585,46 +619,83 @@ impl ZlyApp {
                 ]);
             }
         }
+        // Only exclude the actually visible Dock capsule / harmony strip (never the empty transparent
+        // side gutters of the permanent full-width Dock window!) so live desktop/app pixels stay sharp.
+        if let Some(dk) = &self.dock
+            && dk.visible
+        {
+            let sf = dk.window.scale_factor() as f32;
+            let ([l, t, r, b], _) = self.dock_state.idle_hit_region_phys(sf, &self.state.settings);
+            let rw = (r - l).max(1);
+            let rh = (b - t).max(1);
+            rects.push([dk.pos_phys[0] + l, dk.pos_phys[1] + t, rw, rh]);
+        }
         self.state.backdrop_worker.update_exclude_rects(rects);
     }
 
-    /// Resizes & centers the compact Dock window whenever icon scale, magnification, or item count changes.
-    /// Zero `SetWindowRgn` calls -> ZERO cursor flicker, ZERO black cursor glitch, ZERO clipped tooltips!
+    /// Synchronizes the permanent full-width Dock window whenever height (capsule/icon/gap),
+    /// monitor resolution, or DPI scale changes. Width stays locked to `metrics.mon_w` (1A) so
+    /// minimize/restore and Adaptive App Harmony NEVER resize the swapchain or desync `SetWindowRgn`!
     pub(crate) fn sync_dock_window_bounds(&mut self) {
-        let Some(core) = &self.gpu_core else {
-            return;
-        };
-        let Some(dk) = &mut self.dock else {
-            return;
-        };
-        let sf = dk.window.scale_factor() as f32;
-        let metrics = Win32Shell::primary_monitor_metrics();
-        let (want_w_log, want_h_log) = self
-            .dock_state
-            .preferred_window_size_log(&self.state.settings, metrics.mon_w as f32 / sf);
-        let want_w_phys = (want_w_log * sf).round().max(260.0) as u32;
-        let want_h_phys = (want_h_log * sf).round().max(80.0) as u32;
-        if want_w_phys != dk.size_phys[0] || want_h_phys != dk.size_phys[1] {
-            let x = metrics.mon_x + ((metrics.mon_w as i32 - want_w_phys as i32) / 2);
-            let y = if self.state.settings.hide_native_taskbar {
-                metrics.mon_y + metrics.mon_h as i32 - want_h_phys as i32
-            } else {
-                metrics.work_y + metrics.work_h as i32 - want_h_phys as i32
+        let mut resized_now = false;
+        {
+            let Some(core) = &self.gpu_core else {
+                return;
             };
-            let _ = dk
-                .window
-                .request_inner_size(PhysicalSize::new(want_w_phys, want_h_phys));
-            dk.window.set_outer_position(PhysicalPosition::new(x, y));
-            dk.pos_phys = [x, y];
-            dk.size_phys = [want_w_phys, want_h_phys];
-            dk.config.width = want_w_phys;
-            dk.config.height = want_h_phys;
-            dk.surface.configure(&core.device, &dk.config);
-            self.dock_state.width_log = want_w_phys as f32 / sf;
-            self.dock_state.height_log = want_h_phys as f32 / sf;
+            let Some(dk) = &mut self.dock else {
+                return;
+            };
+            let sf = dk.window.scale_factor() as f32;
+            let metrics = Win32Shell::primary_monitor_metrics();
+            let (_, want_h_log) = self
+                .dock_state
+                .preferred_window_size_log(&self.state.settings, metrics.mon_w as f32 / sf);
+            let want_w_phys = metrics.mon_w.max(360);
+            let want_h_phys = (want_h_log * sf).round().max(80.0) as u32;
+            if want_w_phys != dk.size_phys[0] || want_h_phys != dk.size_phys[1] {
+                let old_pos = dk.pos_phys;
+                let old_sz = dk.size_phys;
+                let x = metrics.mon_x;
+                let y = if self.state.settings.hide_native_taskbar {
+                    metrics.mon_y + metrics.mon_h as i32 - want_h_phys as i32
+                } else {
+                    metrics.work_y + metrics.work_h as i32 - want_h_phys as i32
+                };
+                // Clear stale Win32 HRGN BEFORE resizing so no frame can ever clip to old bounds!
+                Win32Shell::set_window_round_hit_region(dk.hwnd_raw, None);
+                self.dock_hit_region = Some(None);
+                let req_ret = dk
+                    .window
+                    .request_inner_size(PhysicalSize::new(want_w_phys, want_h_phys));
+                dk.window.set_outer_position(PhysicalPosition::new(x, y));
+                dk.pos_phys = [x, y];
+                dk.size_phys = [want_w_phys, want_h_phys];
+                dk.config.width = want_w_phys;
+                dk.config.height = want_h_phys;
+                dk.surface.configure(&core.device, &dk.config);
+                self.dock_state.width_log = want_w_phys as f32 / sf;
+                self.dock_state.height_log = want_h_phys as f32 / sf;
+                resized_now = true;
+                if crate::diag::is_enabled() {
+                    crate::diag::log(
+                        "DOCK_SYNC_BOUNDS",
+                        &format!(
+                            "old_pos={old_pos:?} old_sz={old_sz:?} -> new_pos=({x},{y}) new_sz=({want_w_phys},{want_h_phys}) req_ret={req_ret:?} h_act={} h_mix={:.3} rgn={:?} genie={}",
+                            self.dock_state.app_harmony_active,
+                            self.dock_state.app_harmony_mix,
+                            self.dock_hit_region,
+                            self.active_genie.is_some()
+                        ),
+                    );
+                }
+            }
+            self.dock_dirty = true;
+            dk.window.request_redraw();
         }
-        self.dock_dirty = true;
-        dk.window.request_redraw();
+        if resized_now {
+            self.present_dock_now();
+            self.dock_hit_region = None;
+        }
         self.sync_backdrop_exclude_rects();
     }
 
@@ -721,6 +792,8 @@ impl ZlyApp {
             self.topbar_state.unread_notifs = self.notif_state.unread_count;
             self.topbar_dirty = true;
             self.notif_dirty = true;
+            let want_h = self.notif_state.preferred_window_height_log(&self.state.settings);
+            Self::sync_popover_bounds(&self.gpu_core, &mut self.notif, NOTIF_W_LOGICAL, want_h, Some(0.0));
             if let Some(nw) = &mut self.notif {
                 let sf = nw.window.scale_factor() as f32;
                 Win32Shell::set_window_hit_region(
@@ -737,14 +810,12 @@ impl ZlyApp {
     }
 
     pub(crate) fn toggle_notification_center(&mut self) {
-        if let Some(cc) = &mut self.cc
-            && cc.visible
-        {
-            cc.set_shown(false);
-        }
-        if self.notif_state.drawer_open {
-            self.notif_state.close_drawer();
+        let was_open = self.notif_state.drawer_open;
+        self.close_all_top_popovers();
+        if was_open {
             self.notif_dirty = true;
+            let want_h = self.notif_state.preferred_window_height_log(&self.state.settings);
+            Self::sync_popover_bounds(&self.gpu_core, &mut self.notif, NOTIF_W_LOGICAL, want_h, Some(0.0));
             if let Some(nw) = &mut self.notif {
                 let sf = nw.window.scale_factor() as f32;
                 Win32Shell::set_window_hit_region(
@@ -762,8 +833,14 @@ impl ZlyApp {
             self.topbar_state.unread_notifs = 0;
             self.topbar_dirty = true;
             self.notif_dirty = true;
+            let want_h = self.notif_state.preferred_window_height_log(&self.state.settings);
+            Self::sync_popover_bounds(&self.gpu_core, &mut self.notif, NOTIF_W_LOGICAL, want_h, Some(0.0));
             if let Some(nw) = &mut self.notif {
-                Win32Shell::set_window_hit_region(nw.hwnd_raw, None);
+                let sf = nw.window.scale_factor() as f32;
+                Win32Shell::set_window_hit_region(
+                    nw.hwnd_raw,
+                    self.notif_state.hit_region_phys(sf, &self.state.settings),
+                );
                 nw.set_shown(true);
                 nw.window.focus_window();
                 nw.window.request_redraw();
@@ -786,7 +863,7 @@ impl ZlyApp {
         self.close_all_top_popovers();
         if !was_open {
             let want_h = ControlCenterState::preferred_height_log(&self.state.settings);
-            Self::sync_popover_height(&self.gpu_core, &mut self.cc, CC_W_LOGICAL, want_h);
+            Self::sync_popover_bounds(&self.gpu_core, &mut self.cc, CC_W_LOGICAL, want_h, Some(10.0));
             self.cc_scale.snap_to(0.94);
             self.cc_scale.set_target(1.0);
             self.cc_opacity.snap_to(0.0);
@@ -824,6 +901,13 @@ impl ZlyApp {
     }
 
     pub(crate) fn quit_shell(&mut self, event_loop: &ActiveEventLoop) {
+        crate::diag::log_desktop_checkpoint("QUIT_BEFORE_CLEANUP");
+        // 2A: Always restore the TRUE pre-Zly `startup_desktop_icons` baseline (NOT the
+        // work-area-shifted positions while Zly's TopBar/Bottom AppBar were active!).
+        let _ = self.pending_icon_restore.take();
+        let quit_desktop_icons = self.startup_desktop_icons.clone();
+        self.guard
+            .save_desktop_icon_layout(quit_desktop_icons.clone());
         self.settings_saver.flush_now(&self.state.settings);
         if let Some(w) = &mut self.spotlight {
             w.set_shown(false);
@@ -838,6 +922,7 @@ impl ZlyApp {
             self.guard.track_bottom_appbar(0);
             w.set_shown(false);
         }
+        crate::diag::log_desktop_checkpoint("QUIT_AFTER_UNREGISTER_APPBAR");
         if let Some(w) = &mut self.dock_menu {
             w.set_shown(false);
         }
@@ -884,9 +969,24 @@ impl ZlyApp {
         let hwnds = self.all_zly_hwnds();
         Win32Shell::reset_macos_dwm_style_on_apps(&hwnds);
         self.guard.restore_taskbar_now();
+        crate::diag::log_desktop_checkpoint("QUIT_AFTER_RESTORE_TASKBAR");
         self.guard.restore_win_arranging_now();
         self.guard.restore_windows_toasts_now();
         self.guard.restore_work_area_now();
+        crate::diag::log_desktop_checkpoint("QUIT_AFTER_RESTORE_WORKAREA");
+        // 2A: Quiescence-verified restore (waits until Explorer proves 3 consecutive 0-drift checks, max 650ms).
+        if !quit_desktop_icons.is_empty() {
+            let (total_restored, checks) =
+                Win32Shell::restore_desktop_icon_layout_settled(&quit_desktop_icons, 650);
+            if crate::diag::is_enabled() {
+                crate::diag::log(
+                    "ICON_RESTORE_QUIT",
+                    &format!("total_restored={total_restored} checks={checks}"),
+                );
+                crate::diag::log_desktop_checkpoint("QUIT_AFTER_ICON_RESTORE");
+            }
+        }
+        self.guard.clear_saved_desktop_icons();
         event_loop.exit();
     }
 
@@ -970,6 +1070,16 @@ impl ZlyApp {
         if want_reserve == self.bottom_appbar_reserve {
             return;
         }
+        crate::diag::log_desktop_checkpoint(&format!(
+            "WORKAREA_BEFORE_BOT_APPBAR(prev={}->want={want_reserve})",
+            self.bottom_appbar_reserve
+        ));
+        let icon_snap = self
+            .pending_icon_restore
+            .take()
+            .map(|p| p.snapshot)
+            .unwrap_or_else(Win32Shell::snapshot_desktop_icon_layout);
+        self.guard.save_desktop_icon_layout(icon_snap.clone());
         let dock_hwnd = dk.hwnd_raw;
         if want_reserve > 0 {
             Win32Shell::register_bottom_appbar(
@@ -986,6 +1096,16 @@ impl ZlyApp {
             self.guard.track_bottom_appbar(0);
         }
         self.bottom_appbar_reserve = want_reserve;
+        if !icon_snap.is_empty() {
+            let restored = Win32Shell::restore_desktop_icon_layout(&icon_snap);
+            if crate::diag::is_enabled() {
+                crate::diag::log("ICON_RESTORE_WORKAREA", &format!("restored={restored}"));
+            }
+            self.pending_icon_restore = Some(crate::PendingIconRestore::start(icon_snap));
+        }
+        crate::diag::log_desktop_checkpoint(&format!(
+            "WORKAREA_AFTER_BOT_APPBAR(want={want_reserve})"
+        ));
         // Keep Dock anchored flush at the monitor bottom after AppBar registration!
         self.reposition_dock();
     }
@@ -1048,6 +1168,12 @@ impl ZlyApp {
     }
 
     pub(crate) fn apply_taskbar_setting(&mut self) {
+        let icon_snap = self
+            .pending_icon_restore
+            .take()
+            .map(|p| p.snapshot)
+            .unwrap_or_else(Win32Shell::snapshot_desktop_icon_layout);
+        self.guard.save_desktop_icon_layout(icon_snap.clone());
         let metrics = Win32Shell::primary_monitor_metrics();
         if self.state.settings.hide_native_taskbar {
             self.guard.arm();
@@ -1090,6 +1216,10 @@ impl ZlyApp {
                 self.guard.track_appbar(tb.hwnd_raw);
                 self.topbar_dirty = true;
             }
+        }
+        if !icon_snap.is_empty() {
+            let _ = Win32Shell::restore_desktop_icon_layout(&icon_snap);
+            self.pending_icon_restore = Some(crate::PendingIconRestore::start(icon_snap));
         }
         self.reposition_dock();
     }

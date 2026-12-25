@@ -49,18 +49,19 @@ pub fn dock_max_boost(settings: &UserSettings) -> f32 {
     (base * 0.96).clamp(28.0, 60.0) * mag_factor
 }
 
-/// Computes a STABLE Dock logical window height based on BOTH `dock_capsule_height` and `dock_icon_size`.
+/// Computes a STABLE Dock logical window height using the full `40px` bottom-gap ceiling so
+/// dragging `Dock Bottom Gap` NEVER resizes the Dock window or recreates the swapchain (0 resizes!).
 /// All transparent pixels above/beside the visible Dock pill are 100% excluded via kernel `SetWindowRgn`!
 pub fn dock_window_height_log(settings: &UserSettings) -> f32 {
     let base = (settings.dock_icon_size as f32).clamp(28.0, 64.0);
     let cap_h = (settings.dock_capsule_height as f32).clamp(42.0, 84.0);
-    let bottom_margin = dock_bottom_margin_log(settings);
+    let max_bottom_margin = 40.0f32;
     let max_possible_boost = (base * 0.96).clamp(24.0, 56.0);
     let max_possible_lift = 20.0f32;
-    let base_bottom_from_bot = bottom_margin + ((cap_h - base) * 0.5).max(5.0);
+    let base_bottom_from_bot = max_bottom_margin + ((cap_h - base) * 0.5).max(5.0);
     let max_icon_top_from_bottom =
         (base_bottom_from_bot + base + max_possible_boost + max_possible_lift)
-            .max(bottom_margin + cap_h + 10.0);
+            .max(max_bottom_margin + cap_h + 10.0);
     (max_icon_top_from_bottom + TOOLTIP_GAP + TOOLTIP_H + 10.0).ceil()
 }
 
@@ -176,6 +177,7 @@ impl DockMenuState {
         scene.cursor_px = [self.cursor_log[0] * s, self.cursor_log[1] * s];
         scene.win_anim = [1.0, 1.0, 0.0, 0.0];
         scene.win_rect_norm = win_rect_norm;
+        scene.rim_optics = settings.dock_rim_optics();
         scene.glass_mode = if mix > 0.005 { 1 } else { 0 };
         scene.glass_mix = mix;
         scene.clear_color = if dcomp_active {
@@ -365,9 +367,11 @@ impl DockState {
     /// shaved off when idle (and ZERO dark shadow exists outside the pill -> 100% invisible margin!).
     pub fn idle_hit_region_phys(&self, scale: f32, settings: &UserSettings) -> ([i32; 4], i32) {
         let [px, py, pw, ph] = self.pill_rect_log;
-        let harmony_shelf =
-            settings.dock_app_harmony && (self.app_harmony_active || self.app_harmony_mix > 0.02);
-        if settings.dock_style.is_full_width() || harmony_shelf {
+        let bottom_margin = dock_bottom_margin_log(settings);
+        let draw_harmony_strip = settings.dock_app_harmony
+            && (self.app_harmony_active || self.app_harmony_mix > 0.02)
+            && (settings.dock_style.is_full_width() || bottom_margin <= 4.0);
+        if settings.dock_style.is_full_width() || draw_harmony_strip {
             let t = ((py - 4.0) * scale).floor().max(0.0) as i32;
             let r = (self.width_log * scale).ceil() as i32;
             let b = (self.height_log * scale).ceil() as i32;
@@ -379,7 +383,8 @@ impl DockState {
                 top = r.y;
             }
         }
-        let pad = 4.0;
+        // 6px margin protects 3D bevel, AA edge, and micro-settle tails from ever being shaved.
+        let pad = 6.0;
         let l = ((px - pad) * scale).floor().max(0.0) as i32;
         let t = ((top - pad) * scale).floor().max(0.0) as i32;
         let r = ((px + pw + pad) * scale).ceil() as i32;
@@ -499,24 +504,13 @@ impl DockState {
         settings: &UserSettings,
         max_mon_w_log: f32,
     ) -> (f32, f32) {
+        // 1A Architectural Lock: Keep the transparent DirectComposition Dock window permanently
+        // full monitor width from startup so Floating Pill, Full-Width Glass, Full-Width Flat,
+        // and Adaptive App Harmony NEVER resize/reconfigure the swapchain or shift Win32 HRGN
+        // coordinates on minimize/restore! All empty space outside the visible Floating Pill is
+        // 100% transparent and kernel click-through via `idle_hit_region_phys()`.
         let h = dock_window_height_log(settings);
-        if settings.dock_style.is_full_width()
-            || (settings.dock_app_harmony
-                && (self.app_harmony_active || self.app_harmony_mix > 0.01))
-        {
-            return (max_mon_w_log.ceil().max(360.0), h);
-        }
-        let base = (settings.dock_icon_size as f32).clamp(28.0, 64.0);
-        let icon_gap = dock_icon_spacing_log(settings);
-        let cap_h = (settings.dock_capsule_height as f32).clamp(42.0, 84.0);
-        let max_possible_boost = (base * 0.96).clamp(24.0, 56.0);
-        let count = self.items.len().max(1);
-        let sep_count = self.items.iter().filter(|i| i.is_separator_before).count();
-        let rest_icons = count as f32 * (base + icon_gap) - icon_gap + sep_count as f32 * 16.0;
-        let extra_pad = (cap_h * 0.42).clamp(20.0, 44.0);
-        let w = (rest_icons + 56.0 + extra_pad + max_possible_boost * 3.0)
-            .clamp(260.0, (max_mon_w_log - 12.0).max(360.0));
-        (w.ceil(), h)
+        (max_mon_w_log.ceil().max(360.0), h)
     }
 
     /// Synchronizes running Windows apps while preserving STABLE icon slot order and respecting
@@ -848,6 +842,7 @@ impl DockState {
         scene.cursor_px = [self.cursor_log[0] * s, self.cursor_log[1] * s];
         scene.win_anim = [1.0, 1.0, 0.0, 0.0];
         scene.win_rect_norm = win_rect_norm;
+        scene.rim_optics = settings.dock_rim_optics();
         scene.glass_mode = if dock_mix > 0.005 { 1 } else { 0 };
         scene.glass_mix = dock_mix;
         scene.clear_color = if dcomp_active {
@@ -924,16 +919,14 @@ impl DockState {
             blend_ch(pal.surface[2], self.app_harmony_rgb[2], hmix * 0.92),
         ];
 
-        // 0. Adaptive App Harmony Backing Strip (works across ALL 3 Dock styles — FloatingPill,
-        //    FullWidthGlass, AND FullWidthFlat — whenever an external app like Antigravity IDE or
-        //    Chrome is maximized!): neutralizes clashing bright blue desktop wallpaper underneath
-        //    the bottom bar so the Dock feels like a seamless Liquid Glass continuation of the app!
-        if hmix > 0.01 {
+        // 0. Adaptive App Harmony Backing Strip:
+        //    In Full-Width modes or grounded Floating Pill (`bottom_gap <= 4px`), draws a seamless
+        //    edge-to-edge bottom strip matching the maximized app. When the user intentionally floats
+        //    the pill higher (`bottom_gap > 4px`), NEVER paint an awkward dark wall under the pill —
+        //    the pill itself still harmonizes its glass color with the active app cleanly!
+        if hmix > 0.01 && (settings.dock_style.is_full_width() || bottom_margin <= 4.0) {
             let shelf_y = (pill_y - 2.0).max(0.0);
             let shelf_h = (self.height_log - shelf_y).max(pill_h + 2.0);
-            // High harmonized opacity (0.94) eliminates bright blue wallpaper bleed even when
-            // Dock Liquid Glass % is at 80-100%, while the 3D glass capsule on top provides crisp
-            // curved bevel refraction & Fresnel specular reflections!
             let shelf_alpha = 0.94 * hmix;
             scene.quads.push(UiQuad::squircle(
                 0.0,
@@ -1112,12 +1105,13 @@ impl DockState {
                             params: [tile_rad * 0.65 * s, 1.0, 0.0, 0.0],
                         });
                     } else {
-                        // Crisp full-size Retina 256x256 icon floating directly over 3D glass!
+                        // Crisp full-size Retina 256x256 icon floating directly over 3D glass
+                        // (`params.x = 0.0` avoids squircle-shaving circular icons like Chrome!).
                         scene.icon_sprites.push(UiSprite {
                             rect: [ix * s, iy * s, sz * s, sz * s],
                             uv_rect: uv,
                             clip_rect: FULL_CLIP,
-                            params: [tile_rad * 0.72 * s, 1.0, 0.0, 0.0],
+                            params: [0.0, 1.0, 0.0, 0.0],
                         });
                     }
                 } else {

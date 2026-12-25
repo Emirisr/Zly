@@ -284,6 +284,12 @@ impl ZlyApp {
     /// Minimizes ANY external Windows app with our genuine 20x40 curved Pour-Into-Dock Quartz Genie
     /// pulling a crisp live GPU snapshot of that window straight down into its Dock icon!
     pub(crate) fn trigger_external_genie_minimize(&mut self, hwnd_raw: isize, dock_item_idx: Option<usize>) {
+        if crate::diag::is_enabled() {
+            crate::diag::log(
+                "GENIE_TRIGGER_EXT",
+                &format!("hwnd={hwnd_raw} dock_idx={dock_item_idx:?} h_act={} h_mix={:.3}", self.dock_state.app_harmony_active, self.dock_state.app_harmony_mix),
+            );
+        }
         self.recheck_dock_harmony_now(Some(hwnd_raw));
         if hwnd_raw == 0 {
             return;
@@ -358,6 +364,12 @@ impl ZlyApp {
     /// whenever ANY app, browser, Explorer window, file, or software is minimized via its `-` button,
     /// `Win+Down`, `Win+D`, or shortcut!
     pub(crate) fn trigger_global_minimize_genie(&mut self, hwnd_raw: isize) {
+        if crate::diag::is_enabled() {
+            crate::diag::log(
+                "GENIE_TRIGGER_GLOBAL",
+                &format!("hwnd={hwnd_raw} h_act={} h_mix={:.3}", self.dock_state.app_harmony_active, self.dock_state.app_harmony_mix),
+            );
+        }
         self.recheck_dock_harmony_now(Some(hwnd_raw));
         if hwnd_raw == 0 || !self.state.settings.enable_genie_animation || self.game_yield_active {
             return;
@@ -500,11 +512,34 @@ impl ZlyApp {
                 clip_rect: FULL_CLIP,
                 params: [10.0 * sf, 1.0, 1.0, 0.0],
             });
+            let t_start = Instant::now();
             go.render_and_present(core);
             go.set_shown(true);
+            let t_f0 = t_start.elapsed().as_secs_f64() * 1000.0;
             if let Some(h) = minimize_hwnd_after {
+                let t_fl0 = Instant::now();
                 Win32Shell::dwm_flush();
+                let flush_ms = t_fl0.elapsed().as_secs_f64() * 1000.0;
+                let t_m0 = Instant::now();
                 Win32Shell::minimize_window_instant(h);
+                let min_ms = t_m0.elapsed().as_secs_f64() * 1000.0;
+                if crate::diag::is_enabled() {
+                    crate::diag::log(
+                        "GENIE_START_FRAME0",
+                        &format!(
+                            "win_rect={win_rect:?} go_pos=({go_x},{go_y}) go_sz={:?} f0={t_f0:.2}ms dwm_flush={flush_ms:.2}ms min_win={min_ms:.2}ms",
+                            go.size_phys
+                        ),
+                    );
+                }
+            } else if crate::diag::is_enabled() {
+                crate::diag::log(
+                    "GENIE_START_FRAME0",
+                    &format!(
+                        "win_rect={win_rect:?} go_pos=({go_x},{go_y}) go_sz={:?} f0={t_f0:.2}ms (global_hook)",
+                        go.size_phys
+                    ),
+                );
             }
             self.last_dock_frame = Instant::now();
             self.active_genie = Some(ActiveExternalGenie {

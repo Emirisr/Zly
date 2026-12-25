@@ -95,6 +95,7 @@ impl ZlyApp {
                 self.state.sync_backdrop_worker();
             }
             SettingsSliderKind::PopoverGlass => {
+                self.state.settings.sync_popover_with_topbar = false;
                 self.state.settings.popover_glass_percent = (f * 100.0).round() as u8;
                 self.state.sync_backdrop_worker();
             }
@@ -103,14 +104,32 @@ impl ZlyApp {
                 self.state.sync_backdrop_worker();
             }
             SettingsSliderKind::NotifGlass => {
+                self.state.settings.sync_popover_with_topbar = false;
                 self.state.settings.notif_glass_percent = (f * 100.0).round() as u8;
                 self.state.sync_backdrop_worker();
                 self.notif_dirty = true;
             }
+            SettingsSliderKind::RimRefract => {
+                self.state.settings.rim_refract_pct = (f * 100.0).round() as u8;
+                self.state.settings.sync_rim_preset_from_sliders();
+            }
+            SettingsSliderKind::RimBevel => {
+                self.state.settings.rim_bevel_pct = (f * 100.0).round() as u8;
+                self.state.settings.sync_rim_preset_from_sliders();
+            }
+            SettingsSliderKind::RimSpecular => {
+                self.state.settings.rim_specular_pct = (f * 100.0).round() as u8;
+                self.state.settings.sync_rim_preset_from_sliders();
+            }
+            SettingsSliderKind::RimDepth => {
+                self.state.settings.rim_depth_pct = (f * 100.0).round() as u8;
+                self.state.settings.sync_rim_preset_from_sliders();
+            }
             SettingsSliderKind::DockCapsuleHeight => {
                 self.state.settings.dock_capsule_height = (42.0 + f * 42.0).round() as u8;
                 self.sync_dock_window_bounds();
-                self.sync_desktop_work_area();
+                // 2A: Defer OS AppBar work-area update until mouse release -> ZERO drag storm!
+                self.pending_work_area_sync = true;
                 self.dock_hit_region = None;
             }
             SettingsSliderKind::DockIconSize => {
@@ -126,7 +145,8 @@ impl ZlyApp {
             SettingsSliderKind::DockBottomGap => {
                 self.state.settings.dock_bottom_gap = (f * 40.0).round() as u8;
                 self.sync_dock_window_bounds();
-                self.sync_desktop_work_area();
+                // 2A: Defer OS AppBar work-area update until mouse release -> ZERO drag storm!
+                self.pending_work_area_sync = true;
                 self.dock_hit_region = None;
             }
             SettingsSliderKind::DockMagStrength => {
@@ -202,6 +222,10 @@ impl ZlyApp {
             WindowEvent::Focused(false) => {
                 // Do NOT cancel active shortcut recording on temporary focus flicker
                 // (e.g. when pressing Alt / Win while building a chord) — Right-Click saves, Esc cancels!
+                if self.pending_work_area_sync && self.settings_win_state.dragging_slider.is_none() {
+                    self.pending_work_area_sync = false;
+                    self.sync_desktop_work_area();
+                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some(sf) = self.settings_win.as_ref().map(|sw| sw.window.scale_factor() as f32) {
@@ -233,6 +257,10 @@ impl ZlyApp {
                 self.settings_win_state.dragging_slider = None;
                 self.settings_win_state.dragging_window_offset = None;
                 self.settings_saver.flush_now(&self.state.settings);
+                if self.pending_work_area_sync {
+                    self.pending_work_area_sync = false;
+                    self.sync_desktop_work_area();
+                }
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
@@ -334,6 +362,28 @@ impl ZlyApp {
                         }
                         SettingsWinAction::SetUnifiedTheme(theme) => {
                             self.apply_unified_theme(theme);
+                        }
+                        SettingsWinAction::SetRimOpticsPreset(preset) => {
+                            self.state.settings.apply_rim_preset(preset);
+                            save_settings(&self.state.settings);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::SetRimOpticsScope(scope) => {
+                            self.state.settings.rim_optics_scope = scope;
+                            save_settings(&self.state.settings);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::SetPopoverStyle(mode) => {
+                            self.state.settings.popover_style = mode;
+                            save_settings(&self.state.settings);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleSyncPopoverWithTopBar => {
+                            self.state.settings.sync_popover_with_topbar =
+                                !self.state.settings.sync_popover_with_topbar;
+                            save_settings(&self.state.settings);
+                            self.state.sync_backdrop_worker();
+                            self.mark_all_dirty();
                         }
                         SettingsWinAction::StartSlider(kind) => {
                             self.settings_win_state.dragging_slider = Some(kind);
@@ -1047,6 +1097,19 @@ impl ZlyApp {
                     if sw.handle_resize(core, new_size) {
                         self.settings_win_dirty = true;
                     }
+                }
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                if let (Some(core), Some(sw)) = (&self.gpu_core, &mut self.settings_win) {
+                    let sf = (sw.window.scale_factor() as f32).max(1.0);
+                    let want_w = (SETTINGS_W_LOGICAL * sf).round().max(480.0) as u32;
+                    let want_h = (SETTINGS_H_LOGICAL * sf).round().max(360.0) as u32;
+                    let sz = sw
+                        .window
+                        .request_inner_size(PhysicalSize::new(want_w, want_h))
+                        .unwrap_or(PhysicalSize::new(want_w, want_h));
+                    sw.handle_resize(core, sz);
+                    self.settings_win_dirty = true;
                 }
             }
             WindowEvent::RedrawRequested => {

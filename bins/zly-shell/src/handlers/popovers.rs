@@ -128,6 +128,8 @@ impl ZlyApp {
                     self.topbar_state.unread_notifs = self.notif_state.unread_count;
                     self.topbar_dirty = true;
                     self.notif_dirty = true;
+                    let want_h = self.notif_state.preferred_window_height_log(&self.state.settings);
+                    Self::sync_popover_bounds(&self.gpu_core, &mut self.notif, NOTIF_W_LOGICAL, want_h, Some(0.0));
                     if let Some(nw) = &mut self.notif {
                         let sf = nw.window.scale_factor() as f32;
                         Win32Shell::set_window_hit_region(
@@ -161,6 +163,11 @@ impl ZlyApp {
                         self.notif_dirty = true;
                     }
                 }
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                let want_h = self.notif_state.preferred_window_height_log(&self.state.settings);
+                Self::sync_popover_bounds(&self.gpu_core, &mut self.notif, NOTIF_W_LOGICAL, want_h, Some(0.0));
+                self.notif_dirty = true;
             }
             WindowEvent::RedrawRequested => {
                 if let (Some(core), Some(nw)) = (&mut self.gpu_core, &mut self.notif) {
@@ -285,6 +292,11 @@ impl ZlyApp {
                         self.net_pop_dirty = true;
                     }
                 }
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                let want_h = self.net_pop_state.preferred_height_log(&self.state.settings);
+                Self::sync_popover_bounds(&self.gpu_core, &mut self.net_pop, NET_W_LOGICAL, want_h, Some(120.0));
+                self.net_pop_dirty = true;
             }
             WindowEvent::RedrawRequested => {
                 if let (Some(core), Some(np)) = (&mut self.gpu_core, &mut self.net_pop) {
@@ -448,6 +460,11 @@ impl ZlyApp {
                     }
                 }
             }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                let want_h = self.audio_pop_state.preferred_height_log();
+                Self::sync_popover_bounds(&self.gpu_core, &mut self.audio_pop, AUDIO_W_LOGICAL, want_h, Some(84.0));
+                self.audio_pop_dirty = true;
+            }
             WindowEvent::RedrawRequested => {
                 if let (Some(core), Some(ap)) = (&mut self.gpu_core, &mut self.audio_pop) {
                     let sf = ap.window.scale_factor() as f32;
@@ -532,6 +549,11 @@ impl ZlyApp {
                     }
                 }
             }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                let want_h = self.health_pop_state.preferred_height_log(&self.state.settings);
+                Self::sync_popover_bounds(&self.gpu_core, &mut self.health_pop, HEALTH_W_LOGICAL, want_h, Some(210.0));
+                self.health_pop_dirty = true;
+            }
             WindowEvent::RedrawRequested => {
                 if let (Some(core), Some(hp)) = (&mut self.gpu_core, &mut self.health_pop) {
                     let sf = hp.window.scale_factor() as f32;
@@ -613,6 +635,11 @@ impl ZlyApp {
                     }
                 }
             }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                let want_h = self.fps_pop_state.preferred_height_log(&self.state.settings);
+                Self::sync_popover_bounds(&self.gpu_core, &mut self.fps_pop, FPS_W_LOGICAL, want_h, Some(260.0));
+                self.fps_pop_dirty = true;
+            }
             WindowEvent::RedrawRequested => {
                 if let (Some(core), Some(fp)) = (&mut self.gpu_core, &mut self.fps_pop) {
                     let sf = fp.window.scale_factor() as f32;
@@ -686,6 +713,16 @@ impl ZlyApp {
                         }
                         ClipboardAction::ClearUnpinned => {
                             self.clipboard_history.clear_unpinned();
+                            let want_h = ClipboardPopoverState::preferred_height_log(
+                                self.clipboard_history.entries.len(),
+                            );
+                            Self::sync_popover_bounds(
+                                &self.gpu_core,
+                                &mut self.clip_pop,
+                                CLIP_W_LOGICAL,
+                                want_h,
+                                Some(170.0),
+                            );
                             self.clip_pop_dirty = true;
                         }
                     }
@@ -705,6 +742,11 @@ impl ZlyApp {
                         self.clip_pop_dirty = true;
                     }
                 }
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                let want_h = ClipboardPopoverState::preferred_height_log(self.clipboard_history.entries.len());
+                Self::sync_popover_bounds(&self.gpu_core, &mut self.clip_pop, CLIP_W_LOGICAL, want_h, Some(170.0));
+                self.clip_pop_dirty = true;
             }
             WindowEvent::RedrawRequested => {
                 if let (Some(core), Some(cp)) = (&mut self.gpu_core, &mut self.clip_pop) {
@@ -791,6 +833,11 @@ impl ZlyApp {
                         self.power_menu_dirty = true;
                     }
                 }
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                let want_h = crate::power_menu::PowerMenuState::preferred_height_log();
+                Self::sync_popover_bounds(&self.gpu_core, &mut self.power_menu, POWER_MENU_W_LOGICAL, want_h, None);
+                self.power_menu_dirty = true;
             }
             WindowEvent::RedrawRequested => {
                 if let (Some(core), Some(pm)) = (&mut self.gpu_core, &mut self.power_menu) {
