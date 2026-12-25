@@ -29,10 +29,13 @@ impl GlassRenderer {
         let gx = slot_idx % ATLAS_GRID;
         let gy = slot_idx / ATLAS_GRID;
 
-        // Normalize into crisp 256x256 cell and upload full 5-level premultiplied mipmap pyramid
-        // (256 -> 128 -> 64 -> 32 -> 16) so icons are Retina-sharp at EVERY size with zero aliasing!
+        // Place icon inside a centered 240x240 inner frame with an 8px transparent gutter on all
+        // 4 sides of each 256x256 cell. Even at mip level 3 (32x32 -> 1 texel = 8 base px), the
+        // gutter provides a full 1-texel transparent wall so adjacent icons NEVER bleed 1px color
+        // into neighbors AND circular icons (like Chrome) NEVER get their top edge shaved!
+        const CELL_GUTTER: u32 = 8;
         let mut cur_dim = ICON_CELL;
-        let mut cur_rgba = fit_rgba_to_square(rgba, width, height, ICON_CELL);
+        let mut cur_rgba = fit_rgba_to_square_with_gutter(rgba, width, height, ICON_CELL, CELL_GUTTER);
         for mip in 0..ICON_MIPS {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -63,9 +66,10 @@ impl GlassRenderer {
             }
         }
 
-        // Inset UV cleanly to prevent adjacent atlas cell bleeding across all 5 mip levels.
+        // Map UV tightly to the inner 240x240 content box (leaving 8px transparent gutter outside
+        // so full icon silhouettes render 100% unclipped with ZERO cross-cell mip bleeding!).
         let inv = 1.0 / (ATLAS_SIZE as f32);
-        let pad_px = 1.5;
+        let pad_px = CELL_GUTTER as f32;
         let u0 = ((gx * ICON_CELL) as f32 + pad_px) * inv;
         let v0 = ((gy * ICON_CELL) as f32 + pad_px) * inv;
         let u1 = (((gx + 1) * ICON_CELL) as f32 - pad_px) * inv;
@@ -216,6 +220,55 @@ fn downsample_2x_box_premul(src: &[u8], dim: u32) -> Vec<u8> {
                 out[di + 1] = (pg / a_sum).round().clamp(0.0, 255.0) as u8;
                 out[di + 2] = (pb / a_sum).round().clamp(0.0, 255.0) as u8;
                 out[di + 3] = (avg_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Bilinearly resizes and letterboxes an RGBA image into the inner `(target - 2*gutter)` square
+/// centered inside a `target x target` atlas cell, keeping an opaque-free transparent gutter border.
+fn fit_rgba_to_square_with_gutter(
+    src: &[u8],
+    sw: u32,
+    sh: u32,
+    target: u32,
+    gutter: u32,
+) -> Vec<u8> {
+    let mut out = vec![0u8; (target * target * 4) as usize];
+    if sw == 0 || sh == 0 || src.len() < (sw * sh * 4) as usize {
+        return out;
+    }
+    let inner = target.saturating_sub(gutter * 2).max(1);
+    let scale = (inner as f32 / sw as f32).min(inner as f32 / sh as f32);
+    let dw = ((sw as f32 * scale).round() as u32).clamp(1, inner);
+    let dh = ((sh as f32 * scale).round() as u32).clamp(1, inner);
+    let ox = gutter + (inner - dw) / 2;
+    let oy = gutter + (inner - dh) / 2;
+
+    for dy in 0..dh {
+        let sy_f = (dy as f32 + 0.5) * (sh as f32 / dh as f32) - 0.5;
+        let y0 = sy_f.floor().clamp(0.0, (sh - 1) as f32) as u32;
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = (sy_f - y0 as f32).clamp(0.0, 1.0);
+
+        for dx in 0..dw {
+            let sx_f = (dx as f32 + 0.5) * (sw as f32 / dw as f32) - 0.5;
+            let x0 = sx_f.floor().clamp(0.0, (sw - 1) as f32) as u32;
+            let x1 = (x0 + 1).min(sw - 1);
+            let fx = (sx_f - x0 as f32).clamp(0.0, 1.0);
+
+            let idx = |x: u32, y: u32| ((y * sw + x) * 4) as usize;
+            let c00 = &src[idx(x0, y0)..idx(x0, y0) + 4];
+            let c10 = &src[idx(x1, y0)..idx(x1, y0) + 4];
+            let c01 = &src[idx(x0, y1)..idx(x0, y1) + 4];
+            let c11 = &src[idx(x1, y1)..idx(x1, y1) + 4];
+
+            let dst_i = (((oy + dy) * target + (ox + dx)) * 4) as usize;
+            for ch in 0..4 {
+                let top = c00[ch] as f32 * (1.0 - fx) + c10[ch] as f32 * fx;
+                let bot = c01[ch] as f32 * (1.0 - fx) + c11[ch] as f32 * fx;
+                out[dst_i + ch] = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
             }
         }
     }

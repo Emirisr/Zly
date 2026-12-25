@@ -14,5 +14,6 @@ mod scene;
 pub use offscreen::render_offscreen_png_with;
 pub use renderer::GlassRenderer;
 pub use scene::{
-    FULL_CLIP, IconSlot, TextAlign, UiCaret, UiQuad, UiScene, UiSprite, UiTextRun, srgb_rgba,
+    DEFAULT_RIM_OPTICS, FULL_CLIP, IconSlot, TextAlign, UiCaret, UiQuad, UiScene, UiSprite,
+    UiTextRun, srgb_rgba,
 };

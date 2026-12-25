@@ -14,6 +14,7 @@ struct Globals {
     cursor: vec2<f32>,
     win_anim: vec4<f32>,      // scale, opacity, genie_progress (0..1), target_dock_x_norm (0..1)
     win_rect_norm: vec4<f32>,
+    rim_optics: vec4<f32>,
     time: f32,
     scale: f32,
     glass_mode: f32,
