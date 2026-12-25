@@ -445,6 +445,8 @@ impl ZlyApp {
                                 !self.state.settings.reserve_dock_work_area;
                             save_settings(&self.state.settings);
                             self.sync_desktop_work_area();
+                            self.dock_hit_region = None;
+                            self.sync_backdrop_exclude_rects();
                             self.mark_all_dirty();
                         }
                         SettingsWinAction::ToggleHideNativeTaskbar => {

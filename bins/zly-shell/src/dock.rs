@@ -367,10 +367,15 @@ impl DockState {
     /// shaved off when idle (and ZERO dark shadow exists outside the pill -> 100% invisible margin!).
     pub fn idle_hit_region_phys(&self, scale: f32, settings: &UserSettings) -> ([i32; 4], i32) {
         let [px, py, pw, ph] = self.pill_rect_log;
-        let bottom_margin = dock_bottom_margin_log(settings);
+        // Option 1: Draw & cover full-width Adaptive Harmony strip whenever a bottom strip is
+        // actually reserved (`FullWidth*` or `reserve_dock_work_area`) for ANY `dock_bottom_gap`
+        // (0..=40px). When `FloatingPill` has `reserve_dock_work_area = false`, apps extend all
+        // the way to `mon_h` (0px gap) so no full-width backing strip is needed or hit-tested!
+        let has_reserved_strip =
+            settings.dock_style.is_full_width() || settings.reserve_dock_work_area;
         let draw_harmony_strip = settings.dock_app_harmony
-            && (self.app_harmony_active || self.app_harmony_mix > 0.02)
-            && (settings.dock_style.is_full_width() || bottom_margin <= 4.0);
+            && has_reserved_strip
+            && (self.app_harmony_active || self.app_harmony_mix > 0.02);
         if settings.dock_style.is_full_width() || draw_harmony_strip {
             let t = ((py - 4.0) * scale).floor().max(0.0) as i32;
             let r = (self.width_log * scale).ceil() as i32;
@@ -919,12 +924,15 @@ impl DockState {
             blend_ch(pal.surface[2], self.app_harmony_rgb[2], hmix * 0.92),
         ];
 
-        // 0. Adaptive App Harmony Backing Strip:
-        //    In Full-Width modes or grounded Floating Pill (`bottom_gap <= 4px`), draws a seamless
-        //    edge-to-edge bottom strip matching the maximized app. When the user intentionally floats
-        //    the pill higher (`bottom_gap > 4px`), NEVER paint an awkward dark wall under the pill —
-        //    the pill itself still harmonizes its glass color with the active app cleanly!
-        if hmix > 0.01 && (settings.dock_style.is_full_width() || bottom_margin <= 4.0) {
+        // 0. Adaptive App Harmony Backing Strip (Option 1):
+        //    Whenever a bottom work-area strip is reserved (`FullWidth*` or `reserve_dock_work_area`),
+        //    seamlessly paint the entire reserved bottom strip at EVERY `dock_bottom_gap` (0..=40px)
+        //    so bright desktop wallpaper NEVER leaks beneath maximized apps!
+        //    When `FloatingPill` has `reserve_dock_work_area = false`, maximized apps fill all the
+        //    way to `mon_h` (0px bottom gap) and the pill floats cleanly above the app with zero strip!
+        let has_reserved_strip =
+            settings.dock_style.is_full_width() || settings.reserve_dock_work_area;
+        if hmix > 0.01 && has_reserved_strip {
             let shelf_y = (pill_y - 2.0).max(0.0);
             let shelf_h = (self.height_log - shelf_y).max(pill_h + 2.0);
             let shelf_alpha = 0.94 * hmix;
