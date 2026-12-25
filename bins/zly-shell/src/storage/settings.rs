@@ -4,7 +4,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::persistence::save_settings;
-use super::theme::{DockStyle, GlassMode, SurfaceTheme, ThemePalette};
+use super::theme::{
+    DockStyle, GlassMode, PopoverStyleMode, RimOpticsPreset, RimOpticsScope, SurfaceTheme,
+    ThemePalette,
+};
 
 #[derive(Debug, Clone)]
 pub struct UserSettings {
@@ -16,6 +19,23 @@ pub struct UserSettings {
     pub dock_liquid_percent: u8,
     /// Independent Liquid Glass percentage for Top Bar popovers & Desktop Right-Click Menu (`0..=100`, default `52`).
     pub popover_glass_percent: u8,
+    /// When enabled (default `true`), Top Bar popovers & Notification Center automatically harmonize
+    /// their glass translucency with the Top Bar for a seamless unified chrome look.
+    pub sync_popover_with_topbar: bool,
+    /// Top Bar popover design language (`Monolith` hairline dividers vs `FlatCards` borderless flat cards).
+    pub popover_style: PopoverStyleMode,
+    /// Optical edge reflection / refraction preset (`macOS Classic`, `macOS Tahoe`, `3D Crystal`, `Flat Clean`, `Custom`).
+    pub rim_optics_preset: RimOpticsPreset,
+    /// Surface scope where custom Rim Reflection / Refraction optics apply (`Dock Only`, `Dock & Popovers`, `All Glass`).
+    pub rim_optics_scope: RimOpticsScope,
+    /// Rim Snell refraction & reflection strength (`0..=100`).
+    pub rim_refract_pct: u8,
+    /// Rim curved bevel thickness (`0..=100`).
+    pub rim_bevel_pct: u8,
+    /// Rim specular edge highlight & macOS top-lit hairline strength (`0..=100`).
+    pub rim_specular_pct: u8,
+    /// Rim chromatic dispersion & inner TIR optical depth (`0..=100`).
+    pub rim_depth_pct: u8,
     /// SINGLE unified Theme Color applied across EVERY Zly window, Top Bar, Dock, Popovers, Menus,
     /// Notifications, AND external app DWM titlebars/borders!
     pub surface_theme: SurfaceTheme,
@@ -161,7 +181,15 @@ impl Default for UserSettings {
             glass_mode: GlassMode::CarbonGlass,
             liquid_percent: 28,
             dock_liquid_percent: 34,
-            popover_glass_percent: 52,
+            popover_glass_percent: 28,
+            sync_popover_with_topbar: true,
+            popover_style: PopoverStyleMode::Monolith,
+            rim_optics_preset: RimOpticsPreset::MacOsTahoe,
+            rim_optics_scope: RimOpticsScope::DockOnly,
+            rim_refract_pct: 42,
+            rim_bevel_pct: 42,
+            rim_specular_pct: 72,
+            rim_depth_pct: 22,
             surface_theme: SurfaceTheme::AegisCarbon,
             dock_theme: SurfaceTheme::AegisCarbon,
             dock_style: DockStyle::FloatingPill,
@@ -280,7 +308,11 @@ impl UserSettings {
 
     #[inline]
     pub fn popover_glass_mix(&self) -> f32 {
-        (self.popover_glass_percent as f32 / 100.0).clamp(0.0, 1.0)
+        if self.sync_popover_with_topbar {
+            self.topbar_glass_mix()
+        } else {
+            (self.popover_glass_percent as f32 / 100.0).clamp(0.0, 1.0)
+        }
     }
 
     #[inline]
@@ -290,7 +322,76 @@ impl UserSettings {
 
     #[inline]
     pub fn notif_glass_mix(&self) -> f32 {
-        (self.notif_glass_percent as f32 / 100.0).clamp(0.0, 1.0)
+        if self.sync_popover_with_topbar {
+            self.topbar_glass_mix()
+        } else {
+            (self.notif_glass_percent as f32 / 100.0).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Applies one of the 4 built-in Rim Reflection/Refraction presets and syncs all 4 sliders.
+    pub fn apply_rim_preset(&mut self, preset: RimOpticsPreset) {
+        self.rim_optics_preset = preset;
+        if preset != RimOpticsPreset::Custom {
+            let (r, b, s, d) = preset.slider_values();
+            self.rim_refract_pct = r;
+            self.rim_bevel_pct = b;
+            self.rim_specular_pct = s;
+            self.rim_depth_pct = d;
+        }
+    }
+
+    /// Detects whether current sliders match a preset or `Custom`.
+    pub fn sync_rim_preset_from_sliders(&mut self) {
+        let cur = (
+            self.rim_refract_pct,
+            self.rim_bevel_pct,
+            self.rim_specular_pct,
+            self.rim_depth_pct,
+        );
+        for p in RimOpticsPreset::SELECTABLE {
+            if p.slider_values() == cur {
+                self.rim_optics_preset = p;
+                return;
+            }
+        }
+        self.rim_optics_preset = RimOpticsPreset::Custom;
+    }
+
+    #[inline]
+    pub fn raw_rim_optics(&self) -> [f32; 4] {
+        [
+            (self.rim_refract_pct as f32 / 100.0).clamp(0.0, 1.0),
+            (self.rim_bevel_pct as f32 / 100.0).clamp(0.0, 1.0),
+            (self.rim_specular_pct as f32 / 100.0).clamp(0.0, 1.0),
+            (self.rim_depth_pct as f32 / 100.0).clamp(0.0, 1.0),
+        ]
+    }
+
+    /// Clean calm macOS Classic hairline fallback for surfaces excluded by `rim_optics_scope`.
+    pub const CALM_CLASSIC_RIM: [f32; 4] = [0.0, 0.12, 0.48, 0.0];
+
+    #[inline]
+    pub fn dock_rim_optics(&self) -> [f32; 4] {
+        self.raw_rim_optics()
+    }
+
+    #[inline]
+    pub fn popover_rim_optics(&self) -> [f32; 4] {
+        if self.rim_optics_scope.applies_to_popovers() {
+            self.raw_rim_optics()
+        } else {
+            Self::CALM_CLASSIC_RIM
+        }
+    }
+
+    #[inline]
+    pub fn window_rim_optics(&self) -> [f32; 4] {
+        if self.rim_optics_scope.applies_to_windows() {
+            self.raw_rim_optics()
+        } else {
+            Self::CALM_CLASSIC_RIM
+        }
     }
 
     #[inline]
@@ -438,5 +539,37 @@ mod tests {
         assert!((0.0..=1.0).contains(&s.popover_glass_mix()));
         assert!((0.0..=1.0).contains(&s.topbar_glass_mix()));
         assert!((0.0..=1.0).contains(&s.notif_glass_mix()));
+        assert_eq!(s.popover_glass_mix(), s.topbar_glass_mix());
+    }
+
+    #[test]
+    fn rim_optics_presets_and_scope_routing_work() {
+        let mut s = UserSettings::default();
+        s.apply_rim_preset(RimOpticsPreset::MacOsClassic);
+        assert_eq!(s.rim_refract_pct, 0);
+        assert_eq!(s.rim_depth_pct, 0);
+        assert_eq!(s.rim_optics_preset, RimOpticsPreset::MacOsClassic);
+
+        s.apply_rim_preset(RimOpticsPreset::ZlyCrystal);
+        assert_eq!(s.rim_refract_pct, 100);
+        s.rim_optics_scope = RimOpticsScope::DockOnly;
+        assert_eq!(s.dock_rim_optics()[0], 1.0);
+        assert_eq!(s.popover_rim_optics(), UserSettings::CALM_CLASSIC_RIM);
+        assert_eq!(s.window_rim_optics(), UserSettings::CALM_CLASSIC_RIM);
+
+        s.rim_optics_scope = RimOpticsScope::DockAndPopovers;
+        assert_eq!(s.popover_rim_optics()[0], 1.0);
+        assert_eq!(s.window_rim_optics(), UserSettings::CALM_CLASSIC_RIM);
+
+        s.rim_optics_scope = RimOpticsScope::AllGlass;
+        assert_eq!(s.window_rim_optics()[0], 1.0);
+
+        s.rim_refract_pct = 55;
+        s.sync_rim_preset_from_sliders();
+        assert_eq!(s.rim_optics_preset, RimOpticsPreset::Custom);
+
+        assert_eq!(s.popover_style, PopoverStyleMode::Monolith);
+        assert_eq!(PopoverStyleMode::from_u8(1), PopoverStyleMode::FlatCards);
+        assert_eq!(PopoverStyleMode::from_u8(0), PopoverStyleMode::Monolith);
     }
 }

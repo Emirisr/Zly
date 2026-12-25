@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use zly_win32::{HotkeyActionId, HotkeyBinding, KeyChord, Win32Platform};
 
 use super::settings::{CustomAppSlot, PlaceKind, SavedPlace, UserSettings, default_app_slots};
-use super::theme::{DockStyle, GlassMode, SurfaceTheme};
+use super::theme::{
+    DockStyle, GlassMode, PopoverStyleMode, RimOpticsPreset, RimOpticsScope, SurfaceTheme,
+};
 
 fn config_dir() -> PathBuf {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
@@ -41,7 +43,32 @@ pub fn load_settings() -> UserSettings {
                     s.dock_liquid_percent = v.trim().parse::<u8>().unwrap_or(34).min(100)
                 }
                 "popover_glass_percent" => {
-                    s.popover_glass_percent = v.trim().parse::<u8>().unwrap_or(52).min(100)
+                    s.popover_glass_percent = v.trim().parse::<u8>().unwrap_or(28).min(100)
+                }
+                "sync_popover_with_topbar" => s.sync_popover_with_topbar = b,
+                "popover_style" => {
+                    s.popover_style =
+                        PopoverStyleMode::from_u8(v.trim().parse::<u8>().unwrap_or(0));
+                }
+                "rim_optics_preset" => {
+                    s.rim_optics_preset =
+                        RimOpticsPreset::from_u8(v.trim().parse::<u8>().unwrap_or(1));
+                }
+                "rim_optics_scope" => {
+                    s.rim_optics_scope =
+                        RimOpticsScope::from_u8(v.trim().parse::<u8>().unwrap_or(1));
+                }
+                "rim_refract_pct" => {
+                    s.rim_refract_pct = v.trim().parse::<u8>().unwrap_or(42).min(100)
+                }
+                "rim_bevel_pct" => {
+                    s.rim_bevel_pct = v.trim().parse::<u8>().unwrap_or(42).min(100)
+                }
+                "rim_specular_pct" => {
+                    s.rim_specular_pct = v.trim().parse::<u8>().unwrap_or(72).min(100)
+                }
+                "rim_depth_pct" => {
+                    s.rim_depth_pct = v.trim().parse::<u8>().unwrap_or(22).min(100)
                 }
                 "surface_theme" => {
                     let th = SurfaceTheme::from_u8(v.trim().parse().unwrap_or(0));
@@ -299,7 +326,7 @@ pub fn save_settings(s: &UserSettings) {
         b(s.show_net_ip),
     ));
     body.push_str(&format!(
-        "show_health_footer={}\nshow_fps_footer={}\nshow_net_footer={}\nshow_cc_footer={}\ndock_icon_spacing={}\nsuppress_windows_native_toasts={}\nnotif_show_banners={}\nnotif_show_app_icon={}\nnotif_glass_percent={}\nnotif_compact_mode={}\nnotif_duration_secs={}\nnotif_max_banners={}\n",
+        "show_health_footer={}\nshow_fps_footer={}\nshow_net_footer={}\nshow_cc_footer={}\ndock_icon_spacing={}\nsuppress_windows_native_toasts={}\nnotif_show_banners={}\nnotif_show_app_icon={}\nnotif_glass_percent={}\nnotif_compact_mode={}\nnotif_duration_secs={}\nnotif_max_banners={}\nsync_popover_with_topbar={}\npopover_style={}\nrim_optics_preset={}\nrim_optics_scope={}\nrim_refract_pct={}\nrim_bevel_pct={}\nrim_specular_pct={}\nrim_depth_pct={}\n",
         b(s.show_health_footer),
         b(s.show_fps_footer),
         b(s.show_net_footer),
@@ -312,6 +339,14 @@ pub fn save_settings(s: &UserSettings) {
         b(s.notif_compact_mode),
         s.notif_duration_secs,
         s.notif_max_banners,
+        b(s.sync_popover_with_topbar),
+        s.popover_style.as_u8(),
+        s.rim_optics_preset.as_u8(),
+        s.rim_optics_scope.as_u8(),
+        s.rim_refract_pct,
+        s.rim_bevel_pct,
+        s.rim_specular_pct,
+        s.rim_depth_pct,
     ));
     let _ = fs::write(dir.join("settings.txt"), body);
 }

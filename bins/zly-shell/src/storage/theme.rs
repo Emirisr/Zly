@@ -75,6 +75,143 @@ impl DockStyle {
     }
 }
 
+/// Customizable optical rim reflection / refraction presets (plus automatic `Custom` when sliders move).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RimOpticsPreset {
+    /// Authentic macOS Sequoia/Sonoma Frosted Dock: crisp 1px top-lit inner hairline, zero lens distortion.
+    MacOsClassic = 0,
+    /// Authentic macOS Tahoe Liquid Glass: gentle curved edge refraction + soft specular lip.
+    MacOsTahoe = 1,
+    /// Sculpted 3D Crystal: bold curved bevel, Snell refraction, subtle chromatic dispersion & TIR depth.
+    ZlyCrystal = 2,
+    /// Minimal architectural flat frosted/matte surface with whisper-thin hairline.
+    FlatClean = 3,
+    /// User fine-tuned custom slider values.
+    Custom = 4,
+}
+
+impl RimOpticsPreset {
+    pub const SELECTABLE: [RimOpticsPreset; 4] = [
+        Self::MacOsClassic,
+        Self::MacOsTahoe,
+        Self::ZlyCrystal,
+        Self::FlatClean,
+    ];
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::MacOsClassic,
+            1 => Self::MacOsTahoe,
+            2 => Self::ZlyCrystal,
+            3 => Self::FlatClean,
+            4 => Self::Custom,
+            _ => Self::MacOsTahoe,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MacOsClassic => "macOS Classic",
+            Self::MacOsTahoe => "macOS Tahoe",
+            Self::ZlyCrystal => "3D Crystal",
+            Self::FlatClean => "Flat Clean",
+            Self::Custom => "Custom",
+        }
+    }
+
+    /// Returns `(refract_pct, bevel_pct, specular_pct, depth_pct)` in `0..=100`.
+    pub fn slider_values(self) -> (u8, u8, u8, u8) {
+        match self {
+            Self::MacOsClassic => (0, 12, 55, 0),
+            Self::MacOsTahoe => (42, 42, 72, 22),
+            Self::ZlyCrystal => (100, 68, 100, 100),
+            Self::FlatClean => (0, 0, 15, 0),
+            Self::Custom => (42, 42, 72, 22),
+        }
+    }
+}
+
+/// Target surface scope where custom Rim Reflection / Refraction optics apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RimOpticsScope {
+    DockOnly = 0,
+    DockAndPopovers = 1,
+    AllGlass = 2,
+}
+
+impl RimOpticsScope {
+    pub const ALL: [RimOpticsScope; 3] = [
+        Self::DockOnly,
+        Self::DockAndPopovers,
+        Self::AllGlass,
+    ];
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::DockOnly,
+            2 => Self::AllGlass,
+            _ => Self::DockAndPopovers,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DockOnly => "Dock Only",
+            Self::DockAndPopovers => "Dock & Popovers",
+            Self::AllGlass => "All Glass",
+        }
+    }
+
+    #[inline]
+    pub fn applies_to_popovers(self) -> bool {
+        matches!(self, Self::DockAndPopovers | Self::AllGlass)
+    }
+
+    #[inline]
+    pub fn applies_to_windows(self) -> bool {
+        matches!(self, Self::AllGlass)
+    }
+}
+
+/// Top Bar popover visual design language (100% zero gradients, calm 1-2 flat matte/smoked tones):
+/// - `Monolith`: Seamless TopBar flat surface with subtle 1px hairline dividers and zero inner card boxes.
+/// - `FlatCards`: Borderless soft flat 2nd-tone cards on TopBar surface with zero gradients or outlines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopoverStyleMode {
+    Monolith = 0,
+    FlatCards = 1,
+}
+
+impl PopoverStyleMode {
+    pub const ALL: [PopoverStyleMode; 2] = [Self::Monolith, Self::FlatCards];
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::FlatCards,
+            _ => Self::Monolith,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Monolith => "Monolith (Dividers)",
+            Self::FlatCards => "Flat Cards",
+        }
+    }
+}
+
 /// Complete coherent color hierarchy derived from ONE single universal Zly theme.
 /// EVERY surface — Top Bar, Dock, Dock Menu, Settings, Spotlight, Control Center,
 /// Network/BT Popover, Audio Mixer Popover, System Health Popover, Notifications,

@@ -4,7 +4,9 @@ use std::path::PathBuf;
 
 use crate::settings_window::{ModuleSubPage, SettingsSection};
 use crate::spotlight::SettingsTab;
-use crate::storage::{DockStyle, GlassMode, SurfaceTheme, UserSettings};
+use crate::storage::{
+    DockStyle, GlassMode, PopoverStyleMode, RimOpticsPreset, SurfaceTheme, UserSettings,
+};
 
 #[derive(Debug, Default)]
 pub struct CliOptions {
@@ -28,12 +30,15 @@ pub struct CliOptions {
     pub genie_progress_override: f32,
     pub harmony_preview: bool,
     pub dock_style_override: Option<DockStyle>,
+    pub rim_preset_override: Option<RimOpticsPreset>,
+    pub popover_style_override: Option<PopoverStyleMode>,
     pub settings_section_override: Option<SettingsSection>,
     pub initial_query: Option<String>,
     pub browse_folder: Option<PathBuf>,
     pub open_settings: bool,
     pub settings_tab_override: Option<SettingsTab>,
     pub safe_preview: bool,
+    pub diag_trace: bool,
     pub glass_override: Option<GlassMode>,
     pub liquid_override: Option<u8>,
     pub mag_override: Option<u8>,
@@ -137,8 +142,26 @@ impl CliOptions {
                     };
                     i += 2;
                 }
+                "--rim-preset" if i + 1 < args.len() => {
+                    opts.rim_preset_override = match args[i + 1].as_str() {
+                        "classic" | "macos" | "0" => Some(RimOpticsPreset::MacOsClassic),
+                        "tahoe" | "1" => Some(RimOpticsPreset::MacOsTahoe),
+                        "crystal" | "3d" | "2" => Some(RimOpticsPreset::ZlyCrystal),
+                        "flat" | "3" => Some(RimOpticsPreset::FlatClean),
+                        _ => None,
+                    };
+                    i += 2;
+                }
+                "--popover-style" if i + 1 < args.len() => {
+                    opts.popover_style_override = match args[i + 1].as_str() {
+                        "cards" | "flat" | "1" => Some(PopoverStyleMode::FlatCards),
+                        _ => Some(PopoverStyleMode::Monolith),
+                    };
+                    i += 2;
+                }
                 "--section" if i + 1 < args.len() => {
                     opts.settings_section_override = match args[i + 1].as_str() {
+                        "rim" | "optics" => Some(SettingsSection::RimOptics),
                         "dock" | "1" => Some(SettingsSection::Dock),
                         "notifications" | "notif" => Some(SettingsSection::Notifications),
                         "modules" | "topbar" | "2" => Some(SettingsSection::ModulesHub),
@@ -206,6 +229,10 @@ impl CliOptions {
                     opts.safe_preview = true;
                     i += 1;
                 }
+                "--diag" => {
+                    opts.diag_trace = true;
+                    i += 1;
+                }
                 _ => i += 1,
             }
         }
@@ -245,6 +272,12 @@ impl CliOptions {
         }
         if let Some(ds) = self.dock_style_override {
             settings.dock_style = ds;
+        }
+        if let Some(rp) = self.rim_preset_override {
+            settings.apply_rim_preset(rp);
+        }
+        if let Some(ps) = self.popover_style_override {
+            settings.popover_style = ps;
         }
     }
 }

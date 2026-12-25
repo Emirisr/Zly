@@ -1037,6 +1037,7 @@ impl AppState {
         let canvas = pal.canvas;
         let border = pal.border;
 
+        scene.rim_optics = self.settings.window_rim_optics();
         scene.glass_mode = if glass_mix > 0.005 { 1 } else { 0 };
         scene.glass_mix = glass_mix;
 

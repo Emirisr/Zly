@@ -12,4 +12,7 @@ pub use settings::{
     CustomAppSlot, PlaceKind, SavedPlace, SettingsSaveScheduler, UserSettings,
     cycle_app_slot_preset,
 };
-pub use theme::{DockStyle, GlassMode, SurfaceTheme, ThemePalette};
+pub use theme::{
+    DockStyle, GlassMode, PopoverStyleMode, RimOpticsPreset, RimOpticsScope, SurfaceTheme,
+    ThemePalette,
+};

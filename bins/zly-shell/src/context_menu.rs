@@ -108,6 +108,7 @@ impl DesktopContextMenuState {
         scene.cursor_px = [self.cursor_log[0] * s, self.cursor_log[1] * s];
         scene.win_anim = [anim_scale, anim_opacity, 0.0, 0.5];
         scene.win_rect_norm = win_rect_norm;
+        scene.rim_optics = settings.popover_rim_optics();
         scene.glass_mode = if glass_mix > 0.005 { 1 } else { 0 };
         scene.glass_mix = glass_mix;
         scene.clear_color = if dcomp_active {

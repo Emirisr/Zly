@@ -13,18 +13,18 @@ use zly_win32::{
     sample_system_disk,
 };
 
-use crate::audio_popover::{AUDIO_H_LOGICAL, AUDIO_W_LOGICAL, AudioPopoverState};
+use crate::audio_popover::{AUDIO_W_LOGICAL, AudioPopoverState};
 use crate::cli::CliOptions;
 use crate::clipboard_popover::{CLIP_W_LOGICAL, ClipboardPopoverState};
 use crate::context_menu::{CTX_MENU_H_LOGICAL, CTX_MENU_W_LOGICAL, DesktopContextMenuState};
-use crate::control_center::{CC_H_LOGICAL, CC_W_LOGICAL, ControlCenterState};
+use crate::control_center::{CC_W_LOGICAL, ControlCenterState};
 use crate::dock::{DockState, dock_window_height_log};
 use crate::fps_popover::{FPS_W_LOGICAL, FpsPopoverState};
 use crate::health_popover::{HEALTH_W_LOGICAL, HealthPopoverState};
 use crate::icons::AsyncIconLoader;
 use crate::network_popover::{NET_W_LOGICAL, NetworkPopoverState};
 use crate::notifications::{NOTIF_H_LOGICAL, NOTIF_W_LOGICAL, NotificationState};
-use crate::power_menu::{POWER_MENU_H_LOGICAL, POWER_MENU_W_LOGICAL, PowerMenuState};
+use crate::power_menu::{POWER_MENU_W_LOGICAL, PowerMenuState};
 use crate::settings_window::{SETTINGS_H_LOGICAL, SETTINGS_W_LOGICAL, SettingsWindowState};
 use crate::storage::{SavedPlace, UserSettings, load_app_slots, load_hotkeys};
 use crate::switcher::{SWITCHER_H_LOGICAL, SWITCHER_W_LOGICAL, SwitcherState};
@@ -338,10 +338,10 @@ pub fn try_run_screenshot_audit(
     if let Some(out_png) = &opts.screenshot_audio {
         Win32Platform::init_com_thread();
         let scale = 2.0f32;
-        let w = (AUDIO_W_LOGICAL * scale) as u32;
-        let h = (AUDIO_H_LOGICAL * scale) as u32;
         let mut ap = AudioPopoverState::new();
         ap.refresh();
+        let w = (AUDIO_W_LOGICAL * scale) as u32;
+        let h = (ap.preferred_height_log() * scale) as u32;
         let mut icon_loader = AsyncIconLoader::spawn();
         render_offscreen_png_with(w, h, out_png, |renderer, device, queue| {
             upload_wallpaper_backdrop(renderer, device, queue);
@@ -413,7 +413,7 @@ pub fn try_run_screenshot_audit(
     if let Some(out_png) = &opts.screenshot_power {
         let scale = 2.0f32;
         let w = (POWER_MENU_W_LOGICAL * scale) as u32;
-        let h = (POWER_MENU_H_LOGICAL * scale) as u32;
+        let h = (PowerMenuState::preferred_height_log() * scale) as u32;
         let mut pm = PowerMenuState::new();
         pm.hovered = true;
         pm.cursor_log = [100.0, 140.0];
@@ -487,7 +487,7 @@ pub fn try_run_screenshot_audit(
     if let Some(out_png) = &opts.screenshot_cc {
         let scale = 2.0f32;
         let w = (CC_W_LOGICAL * scale) as u32;
-        let h = (CC_H_LOGICAL * scale) as u32;
+        let h = (ControlCenterState::preferred_height_log(&settings) * scale) as u32;
         let mut cc = ControlCenterState::new();
         render_offscreen_png_with(w, h, out_png, |renderer, device, queue| {
             upload_wallpaper_backdrop(renderer, device, queue);
@@ -653,7 +653,6 @@ pub fn try_run_screenshot_audit(
     if let Some(out_png) = &opts.screenshot_notif_center {
         let scale = 2.0f32;
         let w = (NOTIF_W_LOGICAL * scale) as u32;
-        let h = (NOTIF_H_LOGICAL * scale) as u32;
         let mut ns = NotificationState::new();
         let wa_key = Win32Shell::resolve_app_icon_key("WhatsApp");
         let disc_key = Win32Shell::resolve_app_icon_key("Discord");
@@ -694,6 +693,7 @@ pub fn try_run_screenshot_audit(
         ns.open_drawer();
         ns.drawer_scale.snap_to(1.0);
         ns.drawer_opacity.snap_to(1.0);
+        let h = (ns.preferred_window_height_log(&settings) * scale) as u32;
         let mut icon_loader = AsyncIconLoader::spawn();
         render_offscreen_png_with(w, h, out_png, |renderer, device, queue| {
             upload_wallpaper_backdrop(renderer, device, queue);
