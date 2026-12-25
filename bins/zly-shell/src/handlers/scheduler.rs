@@ -1,0 +1,941 @@
+//! Event-loop tick scheduler: global hooks, telemetry polling, springs, and backdrop sync.
+
+#[allow(unused_imports)]
+use std::fs;
+#[allow(unused_imports)]
+use std::path::{Path, PathBuf};
+#[allow(unused_imports)]
+use std::sync::Arc;
+#[allow(unused_imports)]
+use std::time::{Duration, Instant};
+
+#[allow(unused_imports)]
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+#[allow(unused_imports)]
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+#[allow(unused_imports)]
+use winit::event_loop::{ActiveEventLoop, ControlFlow};
+#[allow(unused_imports)]
+use winit::keyboard::{Key, NamedKey, PhysicalKey};
+#[allow(unused_imports)]
+use winit::platform::windows::WindowAttributesExtWindows;
+#[allow(unused_imports)]
+use winit::window::Window;
+#[allow(unused_imports)]
+use zly_gpu::{FULL_CLIP, GlassRenderer, UiSprite};
+#[allow(unused_imports)]
+use zly_pal::FsIndexBackend;
+#[allow(unused_imports)]
+use zly_win32::{
+    CapturedNotification, GlobalChordEngine, HotkeyActionId, KeyChord, MonitorMetrics,
+    ScreenRecorder, Win32Extras, Win32Platform, Win32Shell, WindowSnapMode, local_ipv4_address,
+    pick_color_under_cursor, sample_system_disk,
+};
+
+#[allow(unused_imports)]
+use crate::audio_popover::{AUDIO_H_LOGICAL, AUDIO_W_LOGICAL, AudioAction, AudioDragTarget, AudioPopoverState};
+#[allow(unused_imports)]
+use crate::audit_render::load_desktop_wallpaper_rgba;
+#[allow(unused_imports)]
+use crate::clipboard_popover::{CLIP_H_LOGICAL, CLIP_W_LOGICAL, ClipboardAction, ClipboardPopoverState};
+#[allow(unused_imports)]
+use crate::context_menu::{CTX_MENU_H_LOGICAL, CTX_MENU_W_LOGICAL, DesktopMenuAction};
+#[allow(unused_imports)]
+use crate::control_center::{CC_H_LOGICAL, CC_W_LOGICAL, CcDragSlider, ControlCenterAction, ControlCenterState};
+#[allow(unused_imports)]
+use crate::dock::{DOCK_MENU_H_LOGICAL, DOCK_MENU_W_LOGICAL, DockItemKind, DockMenuAction, dock_window_height_log};
+#[allow(unused_imports)]
+use crate::fps_popover::{FPS_H_LOGICAL, FPS_W_LOGICAL, FpsAction};
+#[allow(unused_imports)]
+use crate::health_popover::{HEALTH_H_LOGICAL, HEALTH_W_LOGICAL, HealthAction};
+#[allow(unused_imports)]
+use crate::network_popover::{NET_H_LOGICAL, NET_W_LOGICAL, NetworkAction};
+#[allow(unused_imports)]
+use crate::notifications::{NOTIF_H_LOGICAL, NOTIF_W_LOGICAL};
+#[allow(unused_imports)]
+use crate::power_menu::{POWER_MENU_H_LOGICAL, POWER_MENU_W_LOGICAL, PowerMenuAction};
+#[allow(unused_imports)]
+use crate::settings_window::{
+    ModuleSubPage, SETTINGS_H_LOGICAL, SETTINGS_W_LOGICAL, SettingsSection, SettingsSliderKind,
+    SettingsWinAction, SettingsWindowState,
+};
+#[allow(unused_imports)]
+use crate::spotlight::{
+    DEFAULT_H, DEFAULT_W, FOOTER_H, HEADER_H, HitAction, LIST_PAD_Y, MIN_H, MIN_W, PREVIEW_W,
+    PendingWindowOp, ROW_H, SIDEBAR_W, SettingsDragSlider, ViewMode,
+};
+#[allow(unused_imports)]
+use crate::storage::{
+    PlaceKind, SurfaceTheme, cycle_app_slot_preset, default_hotkeys, default_places,
+    save_app_slots, save_hotkeys, save_places, save_settings,
+};
+#[allow(unused_imports)]
+use crate::switcher::{SWITCHER_H_LOGICAL, SWITCHER_W_LOGICAL, SwitcherAction};
+#[allow(unused_imports)]
+use crate::topbar::{TOPBAR_H_LOGICAL, TopBarAction};
+#[allow(unused_imports)]
+use crate::window_chrome::{CHROME_H_LOGICAL, CHROME_W_LOGICAL, ChromeAction};
+#[allow(unused_imports)]
+use crate::window_host::{
+    ActiveExternalGenie, SharedGpuCore, WindowSlot, WindowSurface, ZlyUserEvent,
+    create_window_surface, extract_hwnd, keycode_to_win32_vk, select_surface_format,
+};
+use crate::ZlyApp;
+
+impl ZlyApp {
+    pub(crate) fn handle_user_event(&mut self, event_loop: &ActiveEventLoop, event: ZlyUserEvent) {
+        match event {
+            ZlyUserEvent::ChordAction(act) => match act {
+                HotkeyActionId::ToggleSpotlight => self.toggle_spotlight(),
+                HotkeyActionId::OpenSettings => self.toggle_settings_window(),
+                HotkeyActionId::ToggleSwitcher => self.toggle_switcher(),
+                HotkeyActionId::EmergencyQuit => self.quit_shell(event_loop),
+                HotkeyActionId::ToggleSystemMonitor => self.toggle_health_popover(),
+                HotkeyActionId::OpenTaskManager => Win32Extras::open_task_manager(),
+                HotkeyActionId::ToggleFpsPopover | HotkeyActionId::ToggleFpsHud => {
+                    self.toggle_fps_popover()
+                }
+                HotkeyActionId::ResetFpsStats => {
+                    self.fps_monitor.reset_stats();
+                    self.fps_pop_dirty = true;
+                }
+                HotkeyActionId::ToggleNetworkPopover => self.toggle_network_popover(),
+                HotkeyActionId::CopyLocalIp => {
+                    let ip = local_ipv4_address();
+                    let _ = Win32Platform::copy_text_to_clipboard(&ip);
+                    self.push_zly_notification(CapturedNotification {
+                        app_name: "Zly Network".to_owned(),
+                        title: format!("Copied Local IP: {ip}"),
+                        body: "LAN IPv4 address copied to clipboard.".to_owned(),
+                        icon_key: None,
+                    });
+                }
+                HotkeyActionId::ToggleAudioPopover => self.toggle_audio_popover(),
+                HotkeyActionId::MediaPlayPause => Win32Extras::send_media_key(1),
+                HotkeyActionId::MediaNextTrack => Win32Extras::send_media_key(2),
+                HotkeyActionId::MediaPrevTrack => Win32Extras::send_media_key(0),
+                HotkeyActionId::MediaSeekBack => {
+                    GlobalChordEngine::send_media_seek(false, self.state.settings.media_seek_seconds)
+                }
+                HotkeyActionId::MediaSeekForward => {
+                    GlobalChordEngine::send_media_seek(true, self.state.settings.media_seek_seconds)
+                }
+                HotkeyActionId::VolumeUp => self.adjust_volume_step(1),
+                HotkeyActionId::VolumeDown => self.adjust_volume_step(-1),
+                HotkeyActionId::VolumeMute => {
+                    let m = Win32Shell::toggle_master_mute();
+                    self.topbar_state.volume_muted = m;
+                    self.audio_pop_state.master_muted = m;
+                    self.mark_all_dirty();
+                }
+                HotkeyActionId::TakeScreenshot => self.take_screenshot_action(),
+                HotkeyActionId::ToggleScreenRecord => self.toggle_screen_recorder(),
+                HotkeyActionId::OpenRecordingsFolder => ScreenRecorder::open_recordings_folder(),
+                HotkeyActionId::ToggleClipboardHistory => self.toggle_clipboard_popover(),
+                HotkeyActionId::PickScreenColor => self.begin_color_picker(false),
+                HotkeyActionId::ToggleFocusTimer => self.toggle_focus_timer(),
+                HotkeyActionId::ToggleKeepAwake => self.toggle_keep_awake(),
+                HotkeyActionId::ToggleDoNotDisturb => {
+                    self.notif_state.do_not_disturb = !self.notif_state.do_not_disturb;
+                    self.mark_all_dirty();
+                }
+                HotkeyActionId::CloseActiveTab => GlobalChordEngine::send_close_active_tab(),
+                HotkeyActionId::CloseActiveWindow => {
+                    if self.last_external_fg_hwnd != 0 {
+                        Win32Shell::close_external_window(self.last_external_fg_hwnd);
+                    }
+                }
+                HotkeyActionId::MinimizeAllWindows => {
+                    let hwnds = self.all_zly_hwnds();
+                    Win32Shell::minimize_all_user_windows(&hwnds);
+                }
+                HotkeyActionId::SnapWindowLeft => {
+                    if self.last_external_fg_hwnd != 0 {
+                        Win32Shell::snap_window(self.last_external_fg_hwnd, WindowSnapMode::LeftHalf, 8);
+                    }
+                }
+                HotkeyActionId::SnapWindowRight => {
+                    if self.last_external_fg_hwnd != 0 {
+                        Win32Shell::snap_window(self.last_external_fg_hwnd, WindowSnapMode::RightHalf, 8);
+                    }
+                }
+                HotkeyActionId::SnapWindowMax => {
+                    if self.last_external_fg_hwnd != 0 {
+                        Win32Shell::snap_window(self.last_external_fg_hwnd, WindowSnapMode::Maximize, 8);
+                    }
+                }
+                HotkeyActionId::LaunchAppSlot1 => self.launch_app_slot(0),
+                HotkeyActionId::LaunchAppSlot2 => self.launch_app_slot(1),
+                HotkeyActionId::LaunchAppSlot3 => self.launch_app_slot(2),
+                HotkeyActionId::LaunchAppSlot4 => self.launch_app_slot(3),
+                HotkeyActionId::LaunchAppSlot5 => self.launch_app_slot(4),
+                HotkeyActionId::LaunchAppSlot6 => self.launch_app_slot(5),
+            },
+            ZlyUserEvent::ChordPreview(chord) => {
+                if self.settings_win_state.recording_hotkey.is_some() {
+                    self.settings_win_state.recording_preview = Some(chord);
+                    self.settings_win_dirty = true;
+                    if let Some(sw) = &self.settings_win
+                        && sw.visible
+                    {
+                        sw.window.request_redraw();
+                    }
+                }
+            }
+            ZlyUserEvent::ChordRecorded(chord) => {
+                let Some(target_action) = self.settings_win_state.recording_hotkey.take() else {
+                    return;
+                };
+                self.commit_recorded_hotkey(target_action, chord);
+            }
+            ZlyUserEvent::ExternalMinimizeStarted(hwnd_raw) => {
+                self.trigger_global_minimize_genie(hwnd_raw);
+            }
+            ZlyUserEvent::DesktopRightClick(px, py) => {
+                if self.state.settings.enable_desktop_context_menu && !self.game_yield_active {
+                    self.open_desktop_context_menu(px, py);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn handle_about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // 0. Fast 65ms Anti-Peek Guard: prevents Windows auto-hide taskbar from EVER popping up
+        //    when moving cursor to bottom-right or bottom edge of the monitor!
+        if self.state.settings.hide_native_taskbar
+            && !self.game_yield_active
+            && self.last_taskbar_guard.elapsed() >= Duration::from_millis(65)
+        {
+            self.last_taskbar_guard = Instant::now();
+            Win32Shell::enforce_native_taskbar_hidden();
+        }
+
+        // 0b. Instant (~20ns) Foreground Focus Tracker:
+        //     - Remembers `last_external_fg_hwnd` so clicking an open app in the Dock reliably minimizes it!
+        //     - Applies themed DWM border ONLY to genuine captioned user apps (never XAML popups/toasts!).
+        if !self.game_yield_active {
+            let fg = Win32Shell::foreground_hwnd_raw();
+            if fg != 0 && fg != self.last_fg_hwnd {
+                self.last_fg_hwnd = fg;
+                let hwnds = self.all_zly_hwnds();
+                if !hwnds.contains(&fg) {
+                    self.last_external_fg_hwnd = fg;
+                    self.last_external_fg_was_iconic = Win32Shell::is_window_minimized(fg);
+                    if !self.last_external_fg_was_iconic
+                        && let Some(r) = Win32Shell::window_extended_frame_bounds(fg)
+                    {
+                        self.last_window_rects.insert(fg, r);
+                    }
+                    if self.state.settings.style_external_windows {
+                        let pal = self.state.settings.palette();
+                        Win32Shell::apply_dwm_style_to_hwnd(fg, pal.surface, pal.border);
+                    }
+                }
+            }
+
+            // 0b2. Universal 125Hz `IsIconic` Minimize Detector (works 100% even when
+            //      `SPI_SETANIMATION` is disabled and Windows skips `EVENT_SYSTEM_MINIMIZESTART`!):
+            //      Catches `-` button, `Win+Down`, `Win+D`, and Electron/Chrome minimizes in <8ms!
+            if self.state.settings.enable_genie_animation
+                && self.last_external_fg_hwnd != 0
+                && self.active_genie.is_none()
+            {
+                let target = self.last_external_fg_hwnd;
+                let now_iconic = Win32Shell::is_window_minimized(target);
+                if now_iconic && !self.last_external_fg_was_iconic {
+                    self.last_external_fg_was_iconic = true;
+                    self.trigger_global_minimize_genie(target);
+                } else if !now_iconic {
+                    self.last_external_fg_was_iconic = false;
+                    if let Some(r) = Win32Shell::window_extended_frame_bounds(target) {
+                        self.last_window_rects.insert(target, r);
+                    }
+                }
+            }
+        }
+
+        // 0c. Live OS Cursor Dock Hover & Hardware Kernel `SetWindowRgn` Click/Drag-Through:
+        //     - Directly tracks OS cursor (`GetCursorPos`) so hover magnification works 100% reliably
+        //       even when another app has focus!
+        //     - Restricts the Dock HWND's Win32 hit-test region (`SetWindowRgn(..., FALSE)`) strictly
+        //       to the visible Dock pill when idle (and `[0,0,0,0]` during external drags!), so EVERY
+        //       single transparent pixel above/beside the Dock literally DOES NOT EXIST to Windows
+        //       `win32k` — clicks on Save buttons, app bottom bars, and Desktop->App file drops pass
+        //       100.000% straight through with ZERO interference!
+        if !self.game_yield_active
+            && let Some(dk) = &self.dock
+            && dk.visible
+            && let Some((cx, cy)) = Win32Platform::cursor_screen_pos()
+        {
+            let sf = dk.window.scale_factor() as f32;
+            let lx = (cx - dk.pos_phys[0]) as f32 / sf;
+            let ly = (cy - dk.pos_phys[1]) as f32 / sf;
+            let left_down = Win32Platform::is_left_mouse_down();
+            let on_dock = self.dock_state.is_cursor_over_visible_dock(lx, ly);
+
+            if !left_down {
+                self.external_drag_lock = false;
+            } else if !on_dock && !self.dock_state.hovered {
+                // User pressed mouse button OUTSIDE Dock (e.g. dragging a file from Desktop to Antigravity)
+                // -> collapse Dock hit region to 0x0 until mouse button is released!
+                self.external_drag_lock = true;
+            }
+
+            if on_dock && !self.external_drag_lock {
+                let moved = (lx - self.dock_state.cursor_log[0]).abs() > 0.25
+                    || (ly - self.dock_state.cursor_log[1]).abs() > 0.25;
+                self.dock_state.cursor_log = [lx, ly];
+                if !self.dock_state.hovered || moved {
+                    self.dock_state.hovered = true;
+                    self.dock_dirty = true;
+                }
+            } else if self.dock_state.hovered {
+                self.dock_state.hovered = false;
+                self.dock_dirty = true;
+            }
+
+            // Compute desired kernel hit-test region (ONLY updates `SetWindowRgn` when it changes!).
+            // CRITICAL: NEVER set `[0, 0, 0, 0]` during `external_drag_lock` because `SetWindowRgn`
+            // also clips visuals — keeping `idle_hit_region_phys` keeps the Dock 100% visible while
+            // every single pixel above/beside the pill remains 100% click-through & drag-through!
+            let scales_active = self.dock_state.scales.iter().any(|&v| v > 0.01)
+                || self.dock_state.bounce_timers.iter().any(|&v| v > 0.001)
+                || self.dock_state.press_pops.iter().any(|&v| v > 0.001)
+                || self.dock_state.preview_timer > 0.001;
+            let desired_rgn: Option<([i32; 4], i32)> = if !self.external_drag_lock
+                && (self.dock_state.hovered || scales_active)
+            {
+                None
+            } else {
+                Some(self.dock_state.idle_hit_region_phys(sf, &self.state.settings))
+            };
+            if self.dock_hit_region != Some(desired_rgn) {
+                Win32Shell::set_window_round_hit_region(dk.hwnd_raw, desired_rgn);
+                self.dock_hit_region = Some(desired_rgn);
+            }
+        }
+
+        // 0e. Real-Time Windows 11 Notification Watcher + Native Toast CoreWindow Suppressor:
+        //     - Suppresses Windows 11's native bottom-right `Yeni bildirim`/`New notification`
+        //       `CoreWindow` cleanly via `FindWindowExW` + empty `HRGN` + `SW_HIDE` (0ms flash, ZERO DWM mutation!)
+        //     - Reads newly delivered notifications from `wpndatabase.db` + `-wal` via `winsqlite3.dll`
+        //       with exact sender app name & native 256x256 icon!
+        if !self.game_yield_active && self.state.settings.enable_zly_notifications {
+            if self.state.settings.suppress_windows_native_toasts
+                && self.last_toast_hide_poll.elapsed() >= Duration::from_millis(120)
+            {
+                self.last_toast_hide_poll = Instant::now();
+                Win32Shell::suppress_native_windows_toast_host();
+            }
+            if self.last_notif_poll.elapsed() >= Duration::from_millis(140) {
+                self.last_notif_poll = Instant::now();
+                for captured in self.wpn_watcher.poll_new() {
+                    self.push_zly_notification(captured);
+                }
+            }
+        }
+        // 0f. Live Hardware, FPS, Ping, Recorder & Focus Timer Telemetry Sampler
+        let poll_ms = self.state.settings.telemetry_poll_ms.clamp(500, 2000) as u64;
+        if !self.game_yield_active && self.last_health_poll.elapsed() >= Duration::from_millis(poll_ms) {
+            self.last_health_poll = Instant::now();
+            let m = self.health_sampler.sample();
+            let gpu = self.nvml.as_ref().map(|n| n.sample()).unwrap_or_default();
+            let fps = self.fps_monitor.latest();
+            let ping = self.ping_monitor.latest();
+            let rec_on = self.recorder.is_recording();
+            let rec_secs = self.recorder.elapsed_secs();
+
+            self.topbar_state.health = m;
+            self.topbar_state.gpu = gpu.clone();
+            self.topbar_state.fps = fps.clone();
+            self.topbar_state.ping = ping.clone();
+            self.topbar_state.recording_active = rec_on;
+            self.topbar_state.recording_secs = rec_secs;
+
+            self.health_pop_state.metrics = m;
+            self.health_pop_state.gpu = gpu.clone();
+            self.health_pop_state.disk = sample_system_disk();
+
+            self.fps_pop_state.fps = fps;
+            self.fps_pop_state.health = m;
+            self.fps_pop_state.gpu = gpu;
+            self.fps_pop_state.ping = ping.clone();
+
+            self.net_pop_state.ping = ping;
+            self.net_pop_state.net_down_kbps = m.net_down_kbps;
+            self.net_pop_state.net_up_kbps = m.net_up_kbps;
+
+            if self.state.settings.show_topbar_health
+                || self.state.settings.show_topbar_fps
+                || self.state.settings.show_topbar_net
+                || self.state.settings.show_topbar_net_speed
+                || self.state.settings.clock_show_seconds
+                || rec_on
+            {
+                self.topbar_dirty = true;
+            }
+            if self.health_pop.as_ref().is_some_and(|w| w.visible) {
+                self.health_pop_dirty = true;
+            }
+            if self.fps_pop.as_ref().is_some_and(|w| w.visible) {
+                self.fps_pop_dirty = true;
+            }
+            if self.net_pop.as_ref().is_some_and(|w| w.visible) {
+                self.net_pop_dirty = true;
+            }
+        }
+        // 0f2. Pure Ring-3 Clipboard History watcher (350ms lightweight sequence-number check!)
+        if self.last_clip_poll.elapsed() >= Duration::from_millis(350) {
+            self.last_clip_poll = Instant::now();
+            if self.clipboard_history.poll() && self.clip_pop.as_ref().is_some_and(|w| w.visible) {
+                self.clip_pop_dirty = true;
+            }
+        }
+        // 0f3. Focus / Pomodoro Timer 1-second tick
+        if self.focus_running && self.last_focus_tick.elapsed() >= Duration::from_secs(1) {
+            self.last_focus_tick = Instant::now();
+            if self.focus_remaining_secs > 0 {
+                self.focus_remaining_secs -= 1;
+            }
+            self.topbar_state.focus_remaining_secs = self.focus_remaining_secs;
+            self.topbar_dirty = true;
+            if self.focus_remaining_secs == 0 {
+                self.focus_running = false;
+                self.topbar_state.focus_running = false;
+                self.push_zly_notification(CapturedNotification {
+                    app_name: "Focus Timer".to_owned(),
+                    title: "Focus Session Complete!".to_owned(),
+                    body: format!("{} minutes finished. Time for a short break.", self.state.settings.focus_timer_minutes),
+                    icon_key: None,
+                });
+            }
+        }
+        // 0f4. Interactive Drag-to-Pick & Click-to-Pick Live Eyedropper Color Picker
+        if self.color_picking_active {
+            if let Some(col) = pick_color_under_cursor() {
+                let rgb = [col.r, col.g, col.b];
+                if self.topbar_state.live_picked_rgb != Some(rgb) {
+                    self.topbar_state.live_picked_rgb = Some(rgb);
+                    self.topbar_dirty = true;
+                }
+            }
+            let left_down = Win32Platform::is_left_mouse_down();
+            let pos = Win32Platform::cursor_screen_pos().unwrap_or((0, 0));
+            let moved_far = (pos.0 - self.color_picker_start_pos[0]).abs() > 14
+                || (pos.1 - self.color_picker_start_pos[1]).abs() > 14;
+            if self.color_picker_drag_started {
+                if !left_down {
+                    if moved_far {
+                        // Dragged away from Top Bar & released -> pick THAT exact pixel!
+                        self.finish_color_picker(true);
+                    } else {
+                        // Simple click on Top Bar icon -> stay armed so next click anywhere picks!
+                        self.color_picker_drag_started = false;
+                        self.color_picker_was_down = false;
+                    }
+                }
+            } else if left_down && !self.color_picker_was_down {
+                // Armed click-to-pick -> user clicked their target pixel!
+                self.finish_color_picker(true);
+            } else {
+                self.color_picker_was_down = left_down;
+            }
+        }
+        // 0g. 144Hz Smooth Drag for Standalone Zly Settings Window
+        if let Some((ox, oy)) = self.settings_win_state.dragging_window_offset {
+            if !Win32Platform::is_left_mouse_down() {
+                self.settings_win_state.dragging_window_offset = None;
+            } else if let Some((cx, cy)) = Win32Platform::cursor_screen_pos()
+                && let Some(sw) = &mut self.settings_win
+            {
+                let nx = cx - ox;
+                let ny = cy - oy;
+                if nx != sw.pos_phys[0] || ny != sw.pos_phys[1] {
+                    sw.window.set_outer_position(PhysicalPosition::new(nx, ny));
+                    sw.pos_phys = [nx, ny];
+                    self.settings_win_dirty = true;
+                    sw.window.request_redraw();
+                }
+            }
+        }
+        // 0d. Synchronize floating macOS Traffic-Light window controls onto the active external app!
+        self.sync_window_chrome();
+
+        // 1. Non-modal 144Hz/240Hz custom Spotlight drag -> 0.00ms Liquid Glass tracking!
+        if let Some((ox, oy)) = self.state.dragging_window_offset {
+            if !Win32Platform::is_left_mouse_down() {
+                self.state.dragging_window_offset = None;
+            } else if let Some((cx, cy)) = Win32Platform::cursor_screen_pos() {
+                let nx = cx - ox;
+                let ny = cy - oy;
+                if nx != self.state.win_pos_phys[0] || ny != self.state.win_pos_phys[1] {
+                    self.state.win_pos_phys = [nx, ny];
+                    if let Some(spot) = &mut self.spotlight {
+                        spot.window.set_outer_position(PhysicalPosition::new(nx, ny));
+                        spot.pos_phys = [nx, ny];
+                        self.state.update_monitor_bounds(&spot.window);
+                        self.state.sync_backdrop_worker();
+                        spot.window.request_redraw();
+                    }
+                    self.state.dirty = true;
+                }
+            }
+        }
+
+        // 2. Refresh Spotlight index count if background scanner finished
+        let count = self
+            .state
+            .table
+            .lock()
+            .map(|g| g.len())
+            .unwrap_or(self.last_indexed_count);
+        if count != self.last_indexed_count {
+            self.last_indexed_count = count;
+            if matches!(self.state.mode, ViewMode::Spotlight | ViewMode::Apps) {
+                self.state.refresh_items();
+            }
+        }
+
+        // 3. Periodic lightweight OS Shell sync (~450ms) — paused during active window drags or
+        //    minimize/open animations so window motion stays locked at silky 144Hz with ZERO stutter!
+        let busy_animating = self.state.dragging_window_offset.is_some()
+            || self.state.dragging_settings_slider.is_some()
+            || self.state.pending_op != PendingWindowOp::None
+            || self.active_genie.is_some();
+        if !busy_animating && self.last_shell_poll.elapsed() >= Duration::from_millis(450) {
+            self.last_shell_poll = Instant::now();
+            let hwnds = self.all_zly_hwnds();
+
+            let fs_game = Win32Shell::is_external_fullscreen_3d(&hwnds);
+            if fs_game != self.game_yield_active {
+                self.game_yield_active = fs_game;
+                self.sync_shell_visibility();
+            }
+
+            if !self.game_yield_active {
+                let fg_name = Win32Shell::foreground_app_name(&hwnds);
+                let sys_st = Win32Shell::system_status();
+                let (vol, muted) = Win32Shell::get_master_volume();
+                let vol_pct = (vol * 100.0).round() as u8;
+                if fg_name != self.topbar_state.active_app
+                    || sys_st != self.topbar_state.status
+                    || vol_pct != self.topbar_state.volume_pct
+                    || muted != self.topbar_state.volume_muted
+                {
+                    self.topbar_state.active_app = fg_name;
+                    self.topbar_state.status = sys_st;
+                    self.topbar_state.volume_pct = vol_pct;
+                    self.topbar_state.volume_muted = muted;
+                    self.topbar_dirty = true;
+                }
+
+                let running = Win32Shell::list_running_apps(&hwnds);
+                for app in &running {
+                    if !app.is_minimized
+                        && let Some(r) = Win32Shell::window_extended_frame_bounds(app.hwnd)
+                    {
+                        self.last_window_rects.insert(app.hwnd, r);
+                    }
+                }
+                if self.state.settings.show_dock {
+                    let prev_len = self.dock_state.items.len();
+                    self.dock_state
+                        .sync_running_apps(&running, &self.state.settings);
+                    let any_max = self.state.settings.dock_app_harmony
+                        && Win32Shell::is_external_window_maximized(&hwnds);
+                    let harmony_toggled = self.dock_state.set_app_harmony_active(any_max);
+                    if self.dock_state.items.len() != prev_len || harmony_toggled {
+                        self.sync_dock_window_bounds();
+                        self.dock_hit_region = None;
+                    }
+                    self.dock_dirty = true;
+                }
+
+                // Continuously ensure Windows 11 Toast Notifications / XAML popups keep `DWMWA_COLOR_NONE`
+                // so zero stray gray outer rectangle ever appears around newly spawned notifications!
+                Win32Shell::scrub_all_shell_popup_dwm_borders();
+
+                if self.state.settings.style_external_windows {
+                    let pal = self.state.settings.palette();
+                    Win32Shell::apply_macos_dwm_style_to_apps(&hwnds, pal.surface, pal.border);
+                }
+            }
+        }
+
+        // 4. Pump newly extracted icons + live full-monitor backdrop ONCE into the shared `GlassRenderer`!
+        //    Paused during active Quartz Genie so the GPU queue stays 100% dedicated to 144Hz Genie!
+        let mut uploaded_icons = false;
+        let mut uploaded_backdrop = false;
+        if self.active_genie.is_none()
+            && let Some(core) = &mut self.gpu_core
+        {
+            uploaded_icons = self.state.pump_icons(&mut core.renderer, &core.queue);
+            if uploaded_icons {
+                self.dock_dirty = true;
+                self.switcher_dirty = true;
+                self.audio_pop_dirty = true;
+                self.notif_dirty = true;
+            }
+
+            let need_backdrop_capture = self.state.settings.any_live_glass()
+                || self.state.settings.dock_app_harmony
+                || self.state.settings.enable_genie_animation;
+            let any_glass_visible = need_backdrop_capture
+                && (self.spotlight.as_ref().is_some_and(|w| w.visible && !self.state.is_minimized)
+                    || self.topbar.as_ref().is_some_and(|w| w.visible)
+                    || self.dock.as_ref().is_some_and(|w| w.visible)
+                    || self.dock_menu.as_ref().is_some_and(|w| w.visible)
+                    || self.cc.as_ref().is_some_and(|w| w.visible)
+                    || self.switcher.as_ref().is_some_and(|w| w.visible)
+                    || self.desktop_menu.as_ref().is_some_and(|w| w.visible)
+                    || self.settings_win.as_ref().is_some_and(|w| w.visible)
+                    || self.net_pop.as_ref().is_some_and(|w| w.visible)
+                    || self.audio_pop.as_ref().is_some_and(|w| w.visible)
+                    || self.health_pop.as_ref().is_some_and(|w| w.visible)
+                    || self.power_menu.as_ref().is_some_and(|w| w.visible)
+                    || self.fps_pop.as_ref().is_some_and(|w| w.visible)
+                    || self.clip_pop.as_ref().is_some_and(|w| w.visible));
+
+            if any_glass_visible
+                && let Some(frame) = self.state.backdrop_worker.take_latest()
+            {
+                self.dock_state.set_app_harmony_color(frame.bottom_app_rgb);
+                core.renderer.upload_backdrop_and_blur(
+                    &core.device,
+                    &core.queue,
+                    frame.width,
+                    frame.height,
+                    &frame.rgba,
+                );
+                // Keep a 2-slot pre-minimize frame ring (`prev_monitor_frame` ~45ms older than
+                // `last_monitor_frame`) so global `-` minimize NEVER captures already-hidden desktop!
+                if self.active_genie.is_none() {
+                    self.prev_monitor_frame = self.last_monitor_frame.take();
+                    self.last_monitor_frame = Some((frame.width, frame.height, frame.rgba));
+                }
+                self.mark_all_dirty();
+                uploaded_backdrop = true;
+            }
+        }
+
+        // 5. Advance spring physics (Spotlight + Dock Gaussian magnification wave)
+        let spot_visible = self.spotlight.as_ref().is_some_and(|w| w.visible);
+        let springs_active = if spot_visible {
+            self.state.tick_springs()
+        } else {
+            false
+        };
+
+        let now = Instant::now();
+        let dock_dt = (now - self.last_dock_frame).as_secs_f32().clamp(0.0, 0.05);
+        self.last_dock_frame = now;
+        let dock_animating = if self.dock.as_ref().is_some_and(|w| w.visible) {
+            self.dock_state.tick_animation(dock_dt, &self.state.settings)
+        } else {
+            false
+        };
+        if dock_animating {
+            self.dock_dirty = true;
+        }
+        let cc_animating = if self.cc.as_ref().is_some_and(|w| w.visible) {
+            let a1 = self.cc_scale.step(dock_dt);
+            let a2 = self.cc_opacity.step(dock_dt);
+            if a1 || a2 {
+                self.cc_dirty = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let desktop_menu_animating = if self.desktop_menu.as_ref().is_some_and(|w| w.visible) {
+            let a1 = self.desktop_menu_scale.step(dock_dt);
+            let a2 = self.desktop_menu_opacity.step(dock_dt);
+            if a1 || a2 {
+                self.desktop_menu_dirty = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let notif_animating = if self.notif.as_ref().is_some_and(|w| w.visible) {
+            let changed = self.notif_state.tick(dock_dt);
+            if !self.notif_state.should_be_visible() {
+                if let Some(nw) = &mut self.notif {
+                    nw.set_shown(false);
+                }
+                false
+            } else {
+                if changed {
+                    if let Some(nw) = &self.notif {
+                        let sf = nw.window.scale_factor() as f32;
+                        Win32Shell::set_window_hit_region(
+                            nw.hwnd_raw,
+                            self.notif_state.hit_region_phys(sf, &self.state.settings),
+                        );
+                    }
+                    self.notif_dirty = true;
+                }
+                changed
+            }
+        } else {
+            false
+        };
+
+        // 5b. Advance & PRESENT live 20x40 curved Pour-Into-Dock Quartz Genie DIRECTLY here!
+        //     NEVER rely on low-priority Win32 `WM_PAINT` (`request_redraw()`), which gets starved
+        //     by `ControlFlow::Poll` and Dock hover redraws and causes mid-air frame freezes!
+        //     Direct `go.render_and_present(core)` locks 1:1 to DX12 Fifo VSync -> silky 144Hz!
+        let mut genie_animating = false;
+        if let Some(g) = &mut self.active_genie {
+            g.progress += dock_dt * 2.55; // ~390ms authentic curved macOS Quartz Genie pour into Dock!
+            if g.progress >= 1.0 {
+                self.active_genie = None;
+                if let (Some(core), Some(go)) = (&mut self.gpu_core, &mut self.genie_overlay) {
+                    // Clear swapchain to 100% transparent BEFORE hiding so the next Genie
+                    // NEVER briefly flashes a stale frame from this window!
+                    go.scene.genie_sprite = None;
+                    go.scene.clear_color = [0.0, 0.0, 0.0, 0.0];
+                    go.render_and_present(core);
+                    go.set_shown(false);
+                }
+            } else {
+                genie_animating = true;
+                let progress = g.progress;
+                let win_rect = g.win_rect_phys;
+                let target_dock_x_norm = g.target_dock_x_norm;
+                if let (Some(core), Some(go)) = (&mut self.gpu_core, &mut self.genie_overlay) {
+                    let sf = go.window.scale_factor() as f32;
+                    go.scene.quads.clear();
+                    go.scene.icon_sprites.clear();
+                    go.scene.preview_sprite = None;
+                    go.scene.texts.clear();
+                    go.scene.caret = None;
+                    go.scene.scale_factor = sf;
+                    go.scene.clear_color = [0.0, 0.0, 0.0, 0.0];
+                    let opacity = (1.0 - progress * progress * 0.22).clamp(0.0, 1.0);
+                    go.scene.win_anim = [1.0, opacity, progress, target_dock_x_norm];
+                    go.scene.genie_sprite = Some(UiSprite {
+                        rect: win_rect,
+                        uv_rect: [0.0, 0.0, 1.0, 1.0],
+                        clip_rect: FULL_CLIP,
+                        params: [10.0 * sf, 1.0, 1.0, 0.0],
+                    });
+                    go.render_and_present(core);
+                }
+            }
+        }
+        // While Genie is actively pouring, return immediately into `ControlFlow::Poll` so ZERO
+        // competing Dock/TopBar Fifo swapchains steal VSync slots from the Genie animation!
+        if genie_animating {
+            event_loop.set_control_flow(ControlFlow::Poll);
+            return;
+        }
+
+        // 6. Execute pending Spotlight Genie Minimize / Smooth Close
+        match self.state.pending_op {
+            PendingWindowOp::Minimize if self.state.win_genie.value >= 0.90 => {
+                self.state.pending_op = PendingWindowOp::None;
+                self.state.is_minimized = false;
+                self.state.win_genie.snap_to(0.0);
+                if let Some(spot) = &mut self.spotlight {
+                    spot.set_shown(false);
+                }
+                self.state.sync_backdrop_worker();
+                self.sync_backdrop_exclude_rects();
+            }
+            PendingWindowOp::Close if self.state.win_opacity.value <= 0.06 => {
+                self.dismiss_spotlight(event_loop);
+                return;
+            }
+            _ => {}
+        }
+
+        // 7. Request redraws ONLY for dirty visible windows
+        if (self.state.dirty || springs_active || uploaded_icons)
+            && let Some(spot) = &self.spotlight
+            && spot.visible
+        {
+            spot.window.request_redraw();
+        }
+        if self.topbar_dirty
+            && let Some(tb) = &self.topbar
+            && tb.visible
+        {
+            tb.window.request_redraw();
+        }
+        if self.dock_dirty
+            && let Some(dk) = &self.dock
+            && dk.visible
+        {
+            dk.window.request_redraw();
+        }
+        if self.dock_menu_dirty
+            && let Some(dm) = &self.dock_menu
+            && dm.visible
+        {
+            dm.window.request_redraw();
+        }
+        if self.cc_dirty
+            && let Some(cc) = &self.cc
+            && cc.visible
+        {
+            cc.window.request_redraw();
+        }
+        if self.switcher_dirty
+            && let Some(sw) = &self.switcher
+            && sw.visible
+        {
+            sw.window.request_redraw();
+        }
+        if self.desktop_menu_dirty
+            && let Some(dm) = &self.desktop_menu
+            && dm.visible
+        {
+            dm.window.request_redraw();
+        }
+        if self.win_chrome_dirty
+            && let Some(wc) = &self.win_chrome
+            && wc.visible
+        {
+            wc.window.request_redraw();
+        }
+        if self.notif_dirty
+            && let Some(nw) = &self.notif
+            && nw.visible
+        {
+            nw.window.request_redraw();
+        }
+        // Step springs & request redraws for new standalone Settings & dedicated Top Bar popovers
+        let mut extra_anim = false;
+        if self.settings_win.as_ref().is_some_and(|w| w.visible) {
+            if self.settings_win_scale.step(dock_dt) | self.settings_win_opacity.step(dock_dt) {
+                self.settings_win_dirty = true;
+                extra_anim = true;
+            }
+            if self.settings_win_dirty
+                && let Some(w) = &self.settings_win
+            {
+                w.window.request_redraw();
+            }
+        }
+        if self.net_pop.as_ref().is_some_and(|w| w.visible) {
+            if self.net_pop_scale.step(dock_dt) | self.net_pop_opacity.step(dock_dt) {
+                self.net_pop_dirty = true;
+                extra_anim = true;
+            }
+            if self.net_pop_dirty
+                && let Some(w) = &self.net_pop
+            {
+                w.window.request_redraw();
+            }
+        }
+        if self.audio_pop.as_ref().is_some_and(|w| w.visible) {
+            if self.audio_pop_scale.step(dock_dt) | self.audio_pop_opacity.step(dock_dt) {
+                self.audio_pop_dirty = true;
+                extra_anim = true;
+            }
+            if self.audio_pop_dirty
+                && let Some(w) = &self.audio_pop
+            {
+                w.window.request_redraw();
+            }
+        }
+        if self.health_pop.as_ref().is_some_and(|w| w.visible) {
+            if self.health_pop_scale.step(dock_dt) | self.health_pop_opacity.step(dock_dt) {
+                self.health_pop_dirty = true;
+                extra_anim = true;
+            }
+            if self.health_pop_dirty
+                && let Some(w) = &self.health_pop
+            {
+                w.window.request_redraw();
+            }
+        }
+        if self.power_menu.as_ref().is_some_and(|w| w.visible) {
+            if self.power_menu_scale.step(dock_dt) | self.power_menu_opacity.step(dock_dt) {
+                self.power_menu_dirty = true;
+                extra_anim = true;
+            }
+            if self.power_menu_dirty
+                && let Some(w) = &self.power_menu
+            {
+                w.window.request_redraw();
+            }
+        }
+        if self.fps_pop.as_ref().is_some_and(|w| w.visible) {
+            if self.fps_pop_scale.step(dock_dt) | self.fps_pop_opacity.step(dock_dt) {
+                self.fps_pop_dirty = true;
+                extra_anim = true;
+            }
+            if self.fps_pop_dirty
+                && let Some(w) = &self.fps_pop
+            {
+                w.window.request_redraw();
+            }
+        }
+        if self.clip_pop.as_ref().is_some_and(|w| w.visible) {
+            if self.clip_pop_scale.step(dock_dt) | self.clip_pop_opacity.step(dock_dt) {
+                self.clip_pop_dirty = true;
+                extra_anim = true;
+            }
+            if self.clip_pop_dirty
+                && let Some(w) = &self.clip_pop
+            {
+                w.window.request_redraw();
+            }
+        }
+        let _ = extra_anim;
+
+        let live_glass_running = self.state.settings.any_live_glass()
+            && (spot_visible
+                || self.topbar.as_ref().is_some_and(|w| w.visible)
+                || self.dock.as_ref().is_some_and(|w| w.visible)
+                || self.dock_menu.as_ref().is_some_and(|w| w.visible)
+                || self.cc.as_ref().is_some_and(|w| w.visible)
+                || self.switcher.as_ref().is_some_and(|w| w.visible)
+                || self.desktop_menu.as_ref().is_some_and(|w| w.visible)
+                || self.notif.as_ref().is_some_and(|w| w.visible));
+        let is_dragging = self.state.dragging_window_offset.is_some()
+            || self.state.dragging_settings_slider.is_some()
+            || self.cc_state.dragging_slider.is_some();
+
+        if springs_active
+            || dock_animating
+            || self.dock_state.hovered
+            || cc_animating
+            || desktop_menu_animating
+            || notif_animating
+            || genie_animating
+            || self.color_picking_active
+            || uploaded_icons
+            || is_dragging
+        {
+            event_loop.set_control_flow(ControlFlow::Poll);
+        } else if self.dock.as_ref().is_some_and(|w| w.visible) {
+            // Razor-instant 8ms (120Hz) OS cursor check so hovering onto the Dock has ZERO lag!
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(8),
+            ));
+        } else if live_glass_running || uploaded_backdrop {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(30),
+            ));
+        } else if self.state.settings.hide_native_taskbar {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(65),
+            ));
+        } else if self.shell_mode_active() {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(450),
+            ));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
+    }
+
+}

@@ -1,0 +1,1091 @@
+//! ZlyApp shell lifecycle, overlay toggles, AppBar work area, and taskbar policy.
+
+#[allow(unused_imports)]
+use std::fs;
+#[allow(unused_imports)]
+use std::path::{Path, PathBuf};
+#[allow(unused_imports)]
+use std::sync::Arc;
+#[allow(unused_imports)]
+use std::time::{Duration, Instant};
+
+#[allow(unused_imports)]
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+#[allow(unused_imports)]
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+#[allow(unused_imports)]
+use winit::event_loop::ActiveEventLoop;
+#[allow(unused_imports)]
+use winit::keyboard::{Key, NamedKey, PhysicalKey};
+#[allow(unused_imports)]
+use winit::platform::windows::WindowAttributesExtWindows;
+#[allow(unused_imports)]
+use winit::window::Window;
+#[allow(unused_imports)]
+use zly_gpu::{FULL_CLIP, GlassRenderer, UiSprite};
+#[allow(unused_imports)]
+use zly_pal::FsIndexBackend;
+#[allow(unused_imports)]
+use zly_win32::{
+    CapturedNotification, HotkeyActionId, KeyChord, MonitorMetrics, Win32Extras, Win32Platform,
+    Win32Shell, WindowSnapMode, local_ipv4_address, pick_color_under_cursor, sample_system_disk,
+};
+
+#[allow(unused_imports)]
+use crate::audio_popover::{AUDIO_H_LOGICAL, AUDIO_W_LOGICAL, AudioAction, AudioDragTarget, AudioPopoverState};
+#[allow(unused_imports)]
+use crate::audit_render::load_desktop_wallpaper_rgba;
+#[allow(unused_imports)]
+use crate::clipboard_popover::{CLIP_H_LOGICAL, CLIP_W_LOGICAL, ClipboardAction, ClipboardPopoverState};
+#[allow(unused_imports)]
+use crate::context_menu::{CTX_MENU_H_LOGICAL, CTX_MENU_W_LOGICAL, DesktopMenuAction};
+#[allow(unused_imports)]
+use crate::control_center::{CC_H_LOGICAL, CC_W_LOGICAL, CcDragSlider, ControlCenterAction, ControlCenterState};
+#[allow(unused_imports)]
+use crate::dock::{DOCK_MENU_H_LOGICAL, DOCK_MENU_W_LOGICAL, DockItemKind, DockMenuAction, dock_window_height_log};
+#[allow(unused_imports)]
+use crate::fps_popover::{FPS_H_LOGICAL, FPS_W_LOGICAL, FpsAction};
+#[allow(unused_imports)]
+use crate::health_popover::{HEALTH_H_LOGICAL, HEALTH_W_LOGICAL, HealthAction};
+#[allow(unused_imports)]
+use crate::network_popover::{NET_H_LOGICAL, NET_W_LOGICAL, NetworkAction};
+#[allow(unused_imports)]
+use crate::notifications::{NOTIF_H_LOGICAL, NOTIF_W_LOGICAL};
+#[allow(unused_imports)]
+use crate::power_menu::{POWER_MENU_H_LOGICAL, POWER_MENU_W_LOGICAL, PowerMenuAction};
+#[allow(unused_imports)]
+use crate::settings_window::{
+    ModuleSubPage, SETTINGS_H_LOGICAL, SETTINGS_W_LOGICAL, SettingsSection, SettingsSliderKind,
+    SettingsWinAction, SettingsWindowState,
+};
+#[allow(unused_imports)]
+use crate::spotlight::{
+    DEFAULT_H, DEFAULT_W, FOOTER_H, HEADER_H, HitAction, LIST_PAD_Y, MIN_H, MIN_W, PREVIEW_W,
+    PendingWindowOp, ROW_H, SIDEBAR_W, SettingsDragSlider, ViewMode,
+};
+#[allow(unused_imports)]
+use crate::storage::{
+    PlaceKind, SurfaceTheme, cycle_app_slot_preset, default_hotkeys, default_places,
+    save_app_slots, save_hotkeys, save_places, save_settings,
+};
+#[allow(unused_imports)]
+use crate::switcher::{SWITCHER_H_LOGICAL, SWITCHER_W_LOGICAL, SwitcherAction};
+#[allow(unused_imports)]
+use crate::topbar::{TOPBAR_H_LOGICAL, TopBarAction};
+#[allow(unused_imports)]
+use crate::window_chrome::{CHROME_H_LOGICAL, CHROME_W_LOGICAL, ChromeAction};
+#[allow(unused_imports)]
+use crate::window_host::{
+    ActiveExternalGenie, SharedGpuCore, WindowSlot, WindowSurface, ZlyUserEvent,
+    create_window_surface, extract_hwnd, keycode_to_win32_vk, select_surface_format,
+};
+use crate::ZlyApp;
+
+impl ZlyApp {
+    pub(crate) fn shell_mode_active(&self) -> bool {
+        self.state.settings.show_topbar || self.state.settings.show_dock
+    }
+
+    pub(crate) fn all_zly_hwnds(&self) -> Vec<isize> {
+        let mut out = Vec::with_capacity(16);
+        for opt in [
+            &self.spotlight,
+            &self.topbar,
+            &self.dock,
+            &self.dock_menu,
+            &self.cc,
+            &self.switcher,
+            &self.desktop_menu,
+            &self.win_chrome,
+            &self.genie_overlay,
+            &self.notif,
+            &self.settings_win,
+            &self.net_pop,
+            &self.audio_pop,
+            &self.health_pop,
+            &self.power_menu,
+            &self.fps_pop,
+            &self.clip_pop,
+        ] {
+            if let Some(w) = opt {
+                out.push(w.hwnd_raw);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn mark_all_dirty(&mut self) {
+        self.state.dirty = true;
+        self.topbar_dirty = true;
+        self.dock_dirty = true;
+        self.dock_menu_dirty = true;
+        self.cc_dirty = true;
+        self.switcher_dirty = true;
+        self.desktop_menu_dirty = true;
+        self.win_chrome_dirty = true;
+        self.notif_dirty = true;
+        self.settings_win_dirty = true;
+        self.net_pop_dirty = true;
+        self.audio_pop_dirty = true;
+        self.health_pop_dirty = true;
+        self.power_menu_dirty = true;
+        self.fps_pop_dirty = true;
+        self.clip_pop_dirty = true;
+        for opt in [
+            &self.spotlight,
+            &self.topbar,
+            &self.dock,
+            &self.dock_menu,
+            &self.cc,
+            &self.switcher,
+            &self.desktop_menu,
+            &self.notif,
+            &self.settings_win,
+            &self.net_pop,
+            &self.audio_pop,
+            &self.health_pop,
+            &self.power_menu,
+            &self.fps_pop,
+            &self.clip_pop,
+        ] {
+            if let Some(w) = opt
+                && w.visible
+            {
+                w.window.request_redraw();
+            }
+        }
+    }
+
+    /// Applies ONE universal Theme Color instantaneously across EVERY Zly window, Top Bar, Dock,
+    /// Popovers, Notifications, Context Menus, AND external captioned Windows apps!
+    pub(crate) fn apply_unified_theme(&mut self, theme: SurfaceTheme) {
+        self.state.settings.surface_theme = theme;
+        self.state.settings.dock_theme = theme;
+        save_settings(&self.state.settings);
+        if self.state.settings.style_external_windows {
+            let hwnds = self.all_zly_hwnds();
+            let pal = self.state.settings.palette();
+            Win32Shell::apply_macos_dwm_style_to_apps(&hwnds, pal.surface, pal.border);
+        }
+        self.mark_all_dirty();
+    }
+
+    pub(crate) fn close_all_top_popovers(&mut self) {
+        if let Some(w) = &mut self.cc {
+            w.set_shown(false);
+        }
+        self.cc_state.dragging_slider = None;
+        if let Some(w) = &mut self.net_pop {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.audio_pop {
+            w.set_shown(false);
+        }
+        self.audio_pop_state.dragging = None;
+        if let Some(w) = &mut self.health_pop {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.power_menu {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.fps_pop {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.clip_pop {
+            w.set_shown(false);
+        }
+        if self.notif_state.drawer_open {
+            self.notif_state.close_drawer();
+            if let Some(nw) = &mut self.notif
+                && !self.notif_state.should_be_visible()
+            {
+                nw.set_shown(false);
+            }
+        }
+    }
+
+    pub(crate) fn show_settings_window(&mut self) {
+        self.close_all_top_popovers();
+        self.settings_win_scale.snap_to(0.95);
+        self.settings_win_scale.set_target(1.0);
+        self.settings_win_opacity.snap_to(0.0);
+        self.settings_win_opacity.set_target(1.0);
+        self.settings_win_dirty = true;
+        if let Some(sw) = &mut self.settings_win {
+            sw.set_shown(true);
+            sw.window.focus_window();
+            sw.window.request_redraw();
+        }
+        self.sync_backdrop_exclude_rects();
+    }
+
+    pub(crate) fn toggle_settings_window(&mut self) {
+        let vis = self.settings_win.as_ref().is_some_and(|w| w.visible);
+        if vis {
+            self.settings_win_state.recording_hotkey = None;
+            self.chord_engine.set_recording(false);
+            if let Some(sw) = &mut self.settings_win {
+                sw.set_shown(false);
+            }
+            self.settings_win_state.dragging_slider = None;
+            self.settings_win_state.dragging_window_offset = None;
+            self.sync_backdrop_exclude_rects();
+        } else {
+            self.show_settings_window();
+        }
+    }
+
+    pub(crate) fn sync_popover_height(
+        core: &Option<SharedGpuCore>,
+        surf: &mut Option<WindowSurface>,
+        w_log: f32,
+        h_log: f32,
+    ) {
+        if let (Some(core), Some(w)) = (core, surf) {
+            let sf = w.window.scale_factor() as f32;
+            let want_w = (w_log * sf).round().max(120.0) as u32;
+            let want_h = (h_log * sf).round().max(80.0) as u32;
+            if w.size_phys[0] != want_w || w.size_phys[1] != want_h {
+                if let Some(actual) = w
+                    .window
+                    .request_inner_size(PhysicalSize::new(want_w, want_h))
+                {
+                    w.handle_resize(core, actual);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn toggle_network_popover(&mut self) {
+        let was_open = self.net_pop.as_ref().is_some_and(|w| w.visible);
+        self.close_all_top_popovers();
+        if !was_open {
+            self.net_pop_state.refresh();
+            self.net_pop_state.ping = self.ping_monitor.latest();
+            self.net_pop_state.net_down_kbps = self.topbar_state.health.net_down_kbps;
+            self.net_pop_state.net_up_kbps = self.topbar_state.health.net_up_kbps;
+            let want_h = self.net_pop_state.preferred_height_log(&self.state.settings);
+            Self::sync_popover_height(&self.gpu_core, &mut self.net_pop, NET_W_LOGICAL, want_h);
+            self.net_pop_scale.snap_to(0.95);
+            self.net_pop_scale.set_target(1.0);
+            self.net_pop_opacity.snap_to(0.0);
+            self.net_pop_opacity.set_target(1.0);
+            self.net_pop_dirty = true;
+            if let Some(np) = &mut self.net_pop {
+                np.set_shown(true);
+                np.window.focus_window();
+                np.window.request_redraw();
+            }
+        }
+        self.sync_backdrop_exclude_rects();
+    }
+
+    pub(crate) fn toggle_audio_popover(&mut self) {
+        let was_open = self.audio_pop.as_ref().is_some_and(|w| w.visible);
+        self.close_all_top_popovers();
+        if !was_open {
+            self.audio_pop_state.refresh();
+            self.audio_pop_scale.snap_to(0.95);
+            self.audio_pop_scale.set_target(1.0);
+            self.audio_pop_opacity.snap_to(0.0);
+            self.audio_pop_opacity.set_target(1.0);
+            self.audio_pop_dirty = true;
+            if let Some(ap) = &mut self.audio_pop {
+                ap.set_shown(true);
+                ap.window.focus_window();
+                ap.window.request_redraw();
+            }
+        }
+        self.sync_backdrop_exclude_rects();
+    }
+
+    pub(crate) fn toggle_health_popover(&mut self) {
+        let was_open = self.health_pop.as_ref().is_some_and(|w| w.visible);
+        self.close_all_top_popovers();
+        if !was_open {
+            let m = self.health_sampler.sample();
+            let gpu = self.nvml.as_ref().map(|n| n.sample()).unwrap_or_default();
+            self.health_pop_state.metrics = m;
+            self.health_pop_state.gpu = gpu.clone();
+            self.health_pop_state.disk = sample_system_disk();
+            self.topbar_state.health = m;
+            self.topbar_state.gpu = gpu;
+            let want_h = self.health_pop_state.preferred_height_log(&self.state.settings);
+            Self::sync_popover_height(&self.gpu_core, &mut self.health_pop, HEALTH_W_LOGICAL, want_h);
+            self.health_pop_scale.snap_to(0.95);
+            self.health_pop_scale.set_target(1.0);
+            self.health_pop_opacity.snap_to(0.0);
+            self.health_pop_opacity.set_target(1.0);
+            self.health_pop_dirty = true;
+            if let Some(hp) = &mut self.health_pop {
+                hp.set_shown(true);
+                hp.window.focus_window();
+                hp.window.request_redraw();
+            }
+        }
+        self.sync_backdrop_exclude_rects();
+    }
+
+    pub(crate) fn toggle_fps_popover(&mut self) {
+        let was_open = self.fps_pop.as_ref().is_some_and(|w| w.visible);
+        self.close_all_top_popovers();
+        if !was_open {
+            self.fps_pop_state.fps = self.fps_monitor.latest();
+            self.fps_pop_state.health = self.topbar_state.health;
+            self.fps_pop_state.gpu = self.topbar_state.gpu.clone();
+            self.fps_pop_state.ping = self.ping_monitor.latest();
+            let want_h = self.fps_pop_state.preferred_height_log(&self.state.settings);
+            Self::sync_popover_height(&self.gpu_core, &mut self.fps_pop, FPS_W_LOGICAL, want_h);
+            self.fps_pop_scale.snap_to(0.95);
+            self.fps_pop_scale.set_target(1.0);
+            self.fps_pop_opacity.snap_to(0.0);
+            self.fps_pop_opacity.set_target(1.0);
+            self.fps_pop_dirty = true;
+            if let Some(fp) = &mut self.fps_pop {
+                fp.set_shown(true);
+                fp.window.focus_window();
+                fp.window.request_redraw();
+            }
+        }
+        self.sync_backdrop_exclude_rects();
+    }
+
+    pub(crate) fn toggle_clipboard_popover(&mut self) {
+        let was_open = self.clip_pop.as_ref().is_some_and(|w| w.visible);
+        self.close_all_top_popovers();
+        if !was_open {
+            let _ = self.clipboard_history.poll();
+            let want_h = ClipboardPopoverState::preferred_height_log(self.clipboard_history.entries.len());
+            Self::sync_popover_height(&self.gpu_core, &mut self.clip_pop, CLIP_W_LOGICAL, want_h);
+            self.clip_pop_scale.snap_to(0.95);
+            self.clip_pop_scale.set_target(1.0);
+            self.clip_pop_opacity.snap_to(0.0);
+            self.clip_pop_opacity.set_target(1.0);
+            self.clip_pop_dirty = true;
+            if let Some(cp) = &mut self.clip_pop {
+                cp.set_shown(true);
+                cp.window.focus_window();
+                cp.window.request_redraw();
+            }
+        }
+        self.sync_backdrop_exclude_rects();
+    }
+
+    pub(crate) fn begin_color_picker(&mut self, from_mouse_press: bool) {
+        self.close_all_top_popovers();
+        let start = Win32Platform::cursor_screen_pos().unwrap_or((0, 0));
+        self.color_picking_active = true;
+        self.color_picker_drag_started = from_mouse_press;
+        self.color_picker_was_down = from_mouse_press;
+        self.color_picker_start_pos = [start.0, start.1];
+        self.topbar_state.color_picker_active = true;
+        self.topbar_dirty = true;
+        if let Some(tb) = &self.topbar
+            && tb.visible
+        {
+            tb.window.request_redraw();
+        }
+    }
+
+    pub(crate) fn finish_color_picker(&mut self, commit: bool) {
+        self.color_picking_active = false;
+        self.color_picker_drag_started = false;
+        self.color_picker_was_down = false;
+        self.topbar_state.color_picker_active = false;
+        self.topbar_state.live_picked_rgb = None;
+        self.topbar_dirty = true;
+        if let Some(tb) = &self.topbar
+            && tb.visible
+        {
+            tb.window.request_redraw();
+        }
+        if commit && let Some(col) = pick_color_under_cursor() {
+            let _ = Win32Platform::copy_text_to_clipboard(&col.hex);
+            let _ = self.clipboard_history.poll();
+            self.push_zly_notification(CapturedNotification {
+                app_name: "Color Picker".to_owned(),
+                title: format!("Copied {}", col.hex),
+                body: format!("{}  ·  {}", col.rgb_str, col.hsl_str),
+                icon_key: None,
+            });
+        }
+    }
+
+    pub(crate) fn toggle_focus_timer(&mut self) {
+        if self.focus_remaining_secs == 0 {
+            self.focus_remaining_secs = self.state.settings.focus_timer_minutes as u64 * 60;
+        }
+        self.focus_running = !self.focus_running;
+        self.last_focus_tick = Instant::now();
+        self.topbar_state.focus_running = self.focus_running;
+        self.topbar_state.focus_remaining_secs = self.focus_remaining_secs;
+        self.topbar_dirty = true;
+        if let Some(tb) = &self.topbar
+            && tb.visible
+        {
+            tb.window.request_redraw();
+        }
+    }
+
+    pub(crate) fn reset_focus_timer(&mut self) {
+        self.focus_running = false;
+        self.focus_remaining_secs = self.state.settings.focus_timer_minutes as u64 * 60;
+        self.topbar_state.focus_running = false;
+        self.topbar_state.focus_remaining_secs = self.focus_remaining_secs;
+        self.topbar_dirty = true;
+        if let Some(tb) = &self.topbar
+            && tb.visible
+        {
+            tb.window.request_redraw();
+        }
+    }
+
+    pub(crate) fn launch_app_slot(&mut self, idx: usize) {
+        let Some(slot) = self.app_slots.get(idx) else {
+            return;
+        };
+        let cmd = slot.command.trim();
+        if cmd.is_empty() {
+            return;
+        }
+        if cmd.contains(':') && !cmd.contains('\\') {
+            let _ = std::process::Command::new("cmd.exe")
+                .args(["/C", "start", "", cmd])
+                .spawn();
+        } else {
+            let _ = std::process::Command::new(cmd).spawn().or_else(|_| {
+                std::process::Command::new("cmd.exe")
+                    .args(["/C", "start", "", cmd])
+                    .spawn()
+            });
+        }
+    }
+
+    pub(crate) fn adjust_volume_step(&mut self, delta_sign: i8) {
+        let (vol, _) = Win32Shell::get_master_volume();
+        let step = (self.state.settings.audio_volume_step as f32 / 100.0).clamp(0.01, 0.25);
+        let next = (vol + step * delta_sign as f32).clamp(0.0, 1.0);
+        Win32Shell::set_master_volume(next);
+        self.topbar_state.volume_pct = (next * 100.0).round() as u8;
+        self.topbar_state.volume_muted = false;
+        self.audio_pop_state.master_vol = next;
+        self.audio_pop_state.master_muted = false;
+        self.mark_all_dirty();
+    }
+
+    pub(crate) fn toggle_keep_awake(&mut self) {
+        self.state.settings.keep_awake_enabled = !self.state.settings.keep_awake_enabled;
+        Win32Extras::set_caffeine(self.state.settings.keep_awake_enabled);
+        save_settings(&self.state.settings);
+        self.mark_all_dirty();
+    }
+
+    pub(crate) fn take_screenshot_action(&mut self) {
+        self.close_all_top_popovers();
+        Win32Extras::open_snipping_tool();
+    }
+
+    pub(crate) fn toggle_screen_recorder(&mut self) {
+        let (active, status) = self.recorder.toggle_with_config(
+            self.state.settings.recorder_fps,
+            self.state.settings.recorder_quality,
+            self.state.settings.recorder_cursor,
+        );
+        self.topbar_state.recording_active = active;
+        self.topbar_state.recording_secs = self.recorder.elapsed_secs();
+        self.topbar_dirty = true;
+        if let Some(tb) = &self.topbar
+            && tb.visible
+        {
+            tb.window.request_redraw();
+        }
+        if self.state.settings.enable_zly_notifications {
+            self.push_zly_notification(CapturedNotification {
+                app_name: "Zly Recorder".to_owned(),
+                title: if active {
+                    "Screen Recording Started".to_owned()
+                } else {
+                    "Screen Recording Saved".to_owned()
+                },
+                body: status,
+                icon_key: None,
+            });
+        }
+    }
+
+    pub(crate) fn open_terminal_action() {
+        let _ = std::process::Command::new("wt.exe")
+            .spawn()
+            .or_else(|_| std::process::Command::new("powershell.exe").spawn());
+    }
+
+    /// Crops a window rectangle `[wx, wy, ww, wh]` in 0ms from the already-captured monitor frame
+    /// so global `EVENT_SYSTEM_MINIMIZESTART` Genie animations work even after Windows hides the HWND!
+    pub(crate) fn toggle_power_menu(&mut self, anchor_x_log: f32) {
+        let was_open = self.power_menu.as_ref().is_some_and(|w| w.visible);
+        self.close_all_top_popovers();
+        if !was_open {
+            let metrics = Win32Shell::primary_monitor_metrics();
+            if let Some(pm) = &mut self.power_menu {
+                let sf = pm.window.scale_factor() as f32;
+                let tb_h = (TOPBAR_H_LOGICAL * sf).round() as i32;
+                let pad_x = (16.0 * sf).round() as i32;
+                let pad_y = (12.0 * sf).round() as i32;
+                let pw = pm.size_phys[0] as i32;
+                let px = (metrics.mon_x + (anchor_x_log * sf).round() as i32 - pad_x)
+                    .clamp(metrics.mon_x - pad_x + 4, metrics.mon_x + metrics.mon_w as i32 - pw + pad_x - 4);
+                let py = metrics.mon_y + tb_h - pad_y + (4.0 * sf).round() as i32;
+                pm.window.set_outer_position(PhysicalPosition::new(px, py));
+                pm.pos_phys = [px, py];
+                self.power_menu_scale.snap_to(0.95);
+                self.power_menu_scale.set_target(1.0);
+                self.power_menu_opacity.snap_to(0.0);
+                self.power_menu_opacity.set_target(1.0);
+                self.power_menu_dirty = true;
+                pm.set_shown(true);
+                pm.window.focus_window();
+                pm.window.request_redraw();
+            }
+        }
+        self.sync_backdrop_exclude_rects();
+    }
+
+    /// Publishes all visible Zly window rectangles to `LiveBackdropWorker` so it cleanly
+    /// inpaints them from surrounding live screen + wallpaper (ZERO mirror feedback AND
+    /// ZERO `WDA_EXCLUDEFROMCAPTURE`, keeping Zly 100% visible in screenshots & recordings!).
+    pub(crate) fn sync_backdrop_exclude_rects(&self) {
+        let mut rects = Vec::with_capacity(14);
+        for opt in [
+            &self.spotlight,
+            &self.topbar,
+            &self.dock,
+            &self.dock_menu,
+            &self.cc,
+            &self.switcher,
+            &self.desktop_menu,
+            &self.win_chrome,
+            &self.settings_win,
+            &self.net_pop,
+            &self.audio_pop,
+            &self.health_pop,
+            &self.power_menu,
+        ] {
+            if let Some(w) = opt
+                && w.visible
+            {
+                rects.push([
+                    w.pos_phys[0],
+                    w.pos_phys[1],
+                    w.size_phys[0] as i32,
+                    w.size_phys[1] as i32,
+                ]);
+            }
+        }
+        self.state.backdrop_worker.update_exclude_rects(rects);
+    }
+
+    /// Resizes & centers the compact Dock window whenever icon scale, magnification, or item count changes.
+    /// Zero `SetWindowRgn` calls -> ZERO cursor flicker, ZERO black cursor glitch, ZERO clipped tooltips!
+    pub(crate) fn sync_dock_window_bounds(&mut self) {
+        let Some(core) = &self.gpu_core else {
+            return;
+        };
+        let Some(dk) = &mut self.dock else {
+            return;
+        };
+        let sf = dk.window.scale_factor() as f32;
+        let metrics = Win32Shell::primary_monitor_metrics();
+        let (want_w_log, want_h_log) = self
+            .dock_state
+            .preferred_window_size_log(&self.state.settings, metrics.mon_w as f32 / sf);
+        let want_w_phys = (want_w_log * sf).round().max(260.0) as u32;
+        let want_h_phys = (want_h_log * sf).round().max(80.0) as u32;
+        if want_w_phys != dk.size_phys[0] || want_h_phys != dk.size_phys[1] {
+            let x = metrics.mon_x + ((metrics.mon_w as i32 - want_w_phys as i32) / 2);
+            let y = if self.state.settings.hide_native_taskbar {
+                metrics.mon_y + metrics.mon_h as i32 - want_h_phys as i32
+            } else {
+                metrics.work_y + metrics.work_h as i32 - want_h_phys as i32
+            };
+            let _ = dk
+                .window
+                .request_inner_size(PhysicalSize::new(want_w_phys, want_h_phys));
+            dk.window.set_outer_position(PhysicalPosition::new(x, y));
+            dk.pos_phys = [x, y];
+            dk.size_phys = [want_w_phys, want_h_phys];
+            dk.config.width = want_w_phys;
+            dk.config.height = want_h_phys;
+            dk.surface.configure(&core.device, &dk.config);
+            self.dock_state.width_log = want_w_phys as f32 / sf;
+            self.dock_state.height_log = want_h_phys as f32 / sf;
+        }
+        self.dock_dirty = true;
+        dk.window.request_redraw();
+        self.sync_backdrop_exclude_rects();
+    }
+
+    pub(crate) fn open_dock_context_menu(&mut self, item_idx: usize) {
+        let Some(item) = self.dock_state.items.get(item_idx).cloned() else {
+            return;
+        };
+        let icon_cx_log = self.dock_state.icon_center_x(item_idx);
+        let pill_top_log = self.dock_state.pill_rect_log[1];
+        let (dk_pos, sf) = match &self.dock {
+            Some(dk) => (dk.pos_phys, dk.window.scale_factor() as f32),
+            None => return,
+        };
+        self.dock_menu_state.open_for(item_idx, item);
+        self.dock_menu_dirty = true;
+
+        if let Some(dm) = &mut self.dock_menu {
+            let metrics = Win32Shell::primary_monitor_metrics();
+            let mw_phys = dm.size_phys[0] as i32;
+            let mh_phys = dm.size_phys[1] as i32;
+            // Anchor bottom of the visible glass menu EXACTLY 8px above the visible Dock pill top!
+            // (Account for `DOCK_MENU_PAD_BOT = 20.0` transparent drop-shadow padding at bottom of dm window.)
+            let raw_x = dk_pos[0] + (icon_cx_log * sf).round() as i32 - mw_phys / 2;
+            let mx = raw_x.clamp(
+                metrics.mon_x + 4,
+                metrics.mon_x + metrics.mon_w as i32 - mw_phys - 4,
+            );
+            let visible_pill_top_phys = dk_pos[1] + (pill_top_log * sf).round() as i32;
+            let pad_bot_phys = (20.0 * sf).round() as i32;
+            let my = (visible_pill_top_phys - (mh_phys - pad_bot_phys) - (8.0 * sf).round() as i32)
+                .max(metrics.mon_y + 34);
+            dm.window.set_outer_position(PhysicalPosition::new(mx, my));
+            dm.pos_phys = [mx, my];
+            dm.set_shown(true);
+            dm.window.focus_window();
+            dm.window.request_redraw();
+        }
+        self.sync_backdrop_exclude_rects();
+    }
+
+    /// Opens Zly's Context-Aware Liquid Glass Desktop Right-Click Menu right at `(px, py)`!
+    /// Automatically detects Empty Desktop vs Recycle Bin vs File/Folder via pure Ring-3 UIA!
+    pub(crate) fn open_desktop_context_menu(&mut self, px: i32, py: i32) {
+        self.last_desktop_rclick_phys = [px, py];
+        let target = Win32Shell::inspect_desktop_item_at(px, py);
+        self.desktop_menu_state.set_target(target);
+
+        let metrics = Win32Shell::primary_monitor_metrics();
+        if let Some(dm) = &mut self.desktop_menu {
+            let sf = dm.window.scale_factor() as f32;
+            let pad_x = (22.0 * sf).round() as i32;
+            let pad_y = (20.0 * sf).round() as i32;
+            let mw = dm.size_phys[0] as i32;
+            let mh = dm.size_phys[1] as i32;
+            let mut x = px - pad_x;
+            let mut y = py - pad_y;
+            let max_x = metrics.mon_x + metrics.mon_w as i32 - mw + pad_x - 6;
+            let max_y = metrics.mon_y + metrics.mon_h as i32 - mh + pad_y - 6;
+            if x > max_x {
+                x = (px - mw + pad_x).max(metrics.mon_x - pad_x + 6);
+            }
+            if y > max_y {
+                y = (py - mh + pad_y).max(metrics.mon_y + (TOPBAR_H_LOGICAL * sf) as i32 - pad_y);
+            }
+            dm.window.set_outer_position(PhysicalPosition::new(x, y));
+            dm.pos_phys = [x, y];
+            self.desktop_menu_scale.snap_to(0.93);
+            self.desktop_menu_scale.set_target(1.0);
+            self.desktop_menu_opacity.snap_to(0.0);
+            self.desktop_menu_opacity.set_target(1.0);
+            self.desktop_menu_state.hovered = false;
+            self.desktop_menu_dirty = true;
+            dm.set_shown(true);
+            dm.window.focus_window();
+            dm.window.request_redraw();
+        }
+        self.sync_backdrop_exclude_rects();
+    }
+
+    pub(crate) fn push_zly_notification(&mut self, notif: CapturedNotification) {
+        if self.notif_state.push(notif, &self.state.settings) {
+            self.topbar_state.unread_notifs = self.notif_state.unread_count;
+            self.topbar_dirty = true;
+            self.notif_dirty = true;
+            if let Some(nw) = &mut self.notif {
+                let sf = nw.window.scale_factor() as f32;
+                Win32Shell::set_window_hit_region(
+                    nw.hwnd_raw,
+                    self.notif_state.hit_region_phys(sf, &self.state.settings),
+                );
+                nw.set_shown(true);
+                nw.window.request_redraw();
+            }
+        } else {
+            self.topbar_state.unread_notifs = self.notif_state.unread_count;
+            self.topbar_dirty = true;
+        }
+    }
+
+    pub(crate) fn toggle_notification_center(&mut self) {
+        if let Some(cc) = &mut self.cc
+            && cc.visible
+        {
+            cc.set_shown(false);
+        }
+        if self.notif_state.drawer_open {
+            self.notif_state.close_drawer();
+            self.notif_dirty = true;
+            if let Some(nw) = &mut self.notif {
+                let sf = nw.window.scale_factor() as f32;
+                Win32Shell::set_window_hit_region(
+                    nw.hwnd_raw,
+                    self.notif_state.hit_region_phys(sf, &self.state.settings),
+                );
+                if !self.notif_state.should_be_visible() {
+                    nw.set_shown(false);
+                } else {
+                    nw.window.request_redraw();
+                }
+            }
+        } else {
+            self.notif_state.open_drawer();
+            self.topbar_state.unread_notifs = 0;
+            self.topbar_dirty = true;
+            self.notif_dirty = true;
+            if let Some(nw) = &mut self.notif {
+                Win32Shell::set_window_hit_region(nw.hwnd_raw, None);
+                nw.set_shown(true);
+                nw.window.focus_window();
+                nw.window.request_redraw();
+            }
+        }
+        self.sync_backdrop_exclude_rects();
+    }
+
+    pub(crate) fn sync_window_chrome(&mut self) {
+        if let Some(wc) = &mut self.win_chrome
+            && wc.visible
+        {
+            wc.set_shown(false);
+        }
+        self.win_chrome_state.target_hwnd = 0;
+    }
+
+    pub(crate) fn toggle_control_center(&mut self) {
+        let was_open = self.cc.as_ref().is_some_and(|w| w.visible);
+        self.close_all_top_popovers();
+        if !was_open {
+            let want_h = ControlCenterState::preferred_height_log(&self.state.settings);
+            Self::sync_popover_height(&self.gpu_core, &mut self.cc, CC_W_LOGICAL, want_h);
+            self.cc_scale.snap_to(0.94);
+            self.cc_scale.set_target(1.0);
+            self.cc_opacity.snap_to(0.0);
+            self.cc_opacity.set_target(1.0);
+            self.cc_dirty = true;
+            if let Some(cc) = &mut self.cc {
+                cc.set_shown(true);
+                cc.window.focus_window();
+                cc.window.request_redraw();
+            }
+        }
+        self.sync_backdrop_exclude_rects();
+    }
+
+    pub(crate) fn toggle_switcher(&mut self) {
+        let was_open = self.switcher.as_ref().is_some_and(|w| w.visible);
+        if was_open {
+            if let Some(sw) = &mut self.switcher {
+                sw.set_shown(false);
+            }
+        } else {
+            let hwnds = self.all_zly_hwnds();
+            let running = Win32Shell::list_running_apps(&hwnds);
+            self.switcher_state.refresh(running);
+            if self.switcher_state.apps.len() > 1 {
+                self.switcher_state.selected = 1;
+            }
+            self.switcher_dirty = true;
+            if let Some(sw) = &mut self.switcher {
+                sw.set_shown(true);
+                sw.window.focus_window();
+                sw.window.request_redraw();
+            }
+        }
+    }
+
+    pub(crate) fn quit_shell(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(w) = &mut self.spotlight {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.topbar {
+            Win32Shell::unregister_appbar(w.hwnd_raw);
+            self.guard.track_appbar(0);
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.dock {
+            Win32Shell::unregister_appbar(w.hwnd_raw);
+            self.guard.track_bottom_appbar(0);
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.dock_menu {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.cc {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.switcher {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.desktop_menu {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.win_chrome {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.genie_overlay {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.notif {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.settings_win {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.net_pop {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.audio_pop {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.health_pop {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.power_menu {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.fps_pop {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.clip_pop {
+            w.set_shown(false);
+        }
+        Win32Extras::set_caffeine(false);
+        let hwnds = self.all_zly_hwnds();
+        Win32Shell::reset_macos_dwm_style_on_apps(&hwnds);
+        Win32Shell::scrub_all_shell_popup_dwm_borders();
+        self.guard.restore_taskbar_now();
+        self.guard.restore_win_arranging_now();
+        self.guard.restore_windows_toasts_now();
+        self.guard.restore_work_area_now();
+        event_loop.exit();
+    }
+
+    pub(crate) fn dismiss_spotlight(&mut self, event_loop: &ActiveEventLoop) {
+        if self.shell_mode_active() {
+            self.state.pending_op = PendingWindowOp::None;
+            self.state.dragging_window_offset = None;
+            if let Some(w) = &mut self.spotlight {
+                w.set_shown(false);
+            }
+            self.state.sync_backdrop_worker();
+            self.sync_backdrop_exclude_rects();
+        } else {
+            self.quit_shell(event_loop);
+        }
+    }
+
+    pub(crate) fn show_spotlight(&mut self, open_settings: bool) {
+        if open_settings {
+            self.state.navigate_to(ViewMode::Settings, false);
+        } else if self.state.mode == ViewMode::Settings {
+            self.state.navigate_to(ViewMode::Spotlight, false);
+        }
+        self.state.pending_op = PendingWindowOp::None;
+        self.state.is_minimized = false;
+        self.state.win_genie.snap_to(0.0);
+        self.state.win_scale.snap_to(0.94);
+        self.state.win_scale.set_target(1.0);
+        self.state.win_opacity.snap_to(0.0);
+        self.state.win_opacity.set_target(1.0);
+        self.state.window_ready_at = Some(Instant::now());
+        self.state.dirty = true;
+
+        if let Some(w) = &mut self.spotlight {
+            w.set_shown(true);
+            w.window.set_minimized(false);
+            w.window.focus_window();
+            w.window.request_redraw();
+        }
+        self.state.sync_backdrop_worker();
+        self.sync_backdrop_exclude_rects();
+    }
+
+    pub(crate) fn toggle_spotlight(&mut self) {
+        let visible = self.spotlight.as_ref().is_some_and(|w| w.visible);
+        if visible && !self.state.is_minimized {
+            self.state.start_macos_close();
+        } else {
+            self.show_spotlight(false);
+        }
+    }
+
+    /// Synchronizes the official Windows Desktop Work Area (`SPI_SETWORKAREA`) with Zly's shell:
+    /// - Top edge reserved cleanly for Zly's 28px Top Menu Bar (when visible)
+    /// - Bottom edge reclaimed 100% all the way to the monitor bottom when native taskbar is hidden
+    ///   (eliminating the invisible 48px Windows taskbar dead zone so maximized apps fill the screen!)
+    /// Synchronizes Windows Desktop Work Area cleanly using official Win32 `ABE_BOTTOM` AppBar
+    /// registration (ZERO `SPI_SETWORKAREA` polling loop -> ZERO bouncing maximized windows!).
+    pub(crate) fn sync_desktop_work_area(&mut self) {
+        if self.game_yield_active {
+            return;
+        }
+        let metrics = Win32Shell::primary_monitor_metrics();
+        let Some(dk) = &self.dock else {
+            return;
+        };
+        let sf = dk.window.scale_factor() as f32;
+        let should_reserve_bottom = self.state.settings.hide_native_taskbar
+            && self.state.settings.show_dock
+            && (self.state.settings.dock_style.is_full_width()
+                || self.state.settings.reserve_dock_work_area);
+        let want_reserve: u32 = if should_reserve_bottom {
+            let extra_log = crate::dock::dock_bottom_margin_log(&self.state.settings);
+            ((self.state.settings.dock_capsule_height as f32 + extra_log) * sf)
+                .round()
+                .max(36.0) as u32
+        } else {
+            0
+        };
+
+        if want_reserve == self.bottom_appbar_reserve {
+            return;
+        }
+        let dock_hwnd = dk.hwnd_raw;
+        if want_reserve > 0 {
+            Win32Shell::register_bottom_appbar(
+                dock_hwnd,
+                metrics.mon_x,
+                metrics.mon_y,
+                metrics.mon_w,
+                metrics.mon_h,
+                want_reserve,
+            );
+            self.guard.track_bottom_appbar(dock_hwnd);
+        } else {
+            Win32Shell::unregister_appbar(dock_hwnd);
+            self.guard.track_bottom_appbar(0);
+        }
+        self.bottom_appbar_reserve = want_reserve;
+        // Keep Dock anchored flush at the monitor bottom after AppBar registration!
+        self.reposition_dock();
+    }
+
+    pub(crate) fn sync_shell_visibility(&mut self) {
+        let show_tb = self.state.settings.show_topbar && !self.game_yield_active;
+        let show_dk = self.state.settings.show_dock && !self.game_yield_active;
+        let metrics = Win32Shell::primary_monitor_metrics();
+        if let Some(tb) = &mut self.topbar {
+            let was_vis = tb.visible;
+            tb.set_shown(show_tb);
+            if !self.game_yield_active {
+                if self.state.settings.show_topbar && !was_vis {
+                    Win32Shell::register_top_appbar(
+                        tb.hwnd_raw,
+                        metrics.mon_x,
+                        metrics.mon_y,
+                        metrics.mon_w,
+                        tb.size_phys[1],
+                    );
+                    self.guard.track_appbar(tb.hwnd_raw);
+                } else if !self.state.settings.show_topbar && was_vis {
+                    Win32Shell::unregister_appbar(tb.hwnd_raw);
+                    self.guard.track_appbar(0);
+                }
+            }
+            if show_tb {
+                self.topbar_dirty = true;
+            }
+        }
+        if let Some(dk) = &mut self.dock {
+            dk.set_shown(show_dk);
+            if show_dk {
+                self.dock_dirty = true;
+            }
+        }
+        if !show_dk && let Some(dm) = &mut self.dock_menu {
+            dm.set_shown(false);
+        }
+        self.sync_desktop_work_area();
+        self.sync_backdrop_exclude_rects();
+    }
+
+    pub(crate) fn reposition_dock(&mut self) {
+        let metrics = Win32Shell::primary_monitor_metrics();
+        if let Some(dk) = &mut self.dock {
+            let dock_w = dk.size_phys[0] as i32;
+            let dock_h = dk.size_phys[1] as i32;
+            let x = metrics.mon_x + ((metrics.mon_w as i32 - dock_w) / 2);
+            let y = if self.state.settings.hide_native_taskbar {
+                metrics.mon_y + metrics.mon_h as i32 - dock_h
+            } else {
+                metrics.work_y + metrics.work_h as i32 - dock_h
+            };
+            dk.window.set_outer_position(PhysicalPosition::new(x, y));
+            dk.pos_phys = [x, y];
+            self.dock_dirty = true;
+            dk.window.request_redraw();
+        }
+    }
+
+    pub(crate) fn apply_taskbar_setting(&mut self) {
+        let metrics = Win32Shell::primary_monitor_metrics();
+        if self.state.settings.hide_native_taskbar {
+            self.guard.arm();
+            // Mark native taskbar ABS_AUTOHIDE first so win32k NEVER re-reserves the 48px bottom gap!
+            Win32Shell::set_taskbar_autohide(true);
+            Win32Shell::set_native_taskbar_visible(false);
+            if self.state.settings.show_topbar
+                && let Some(tb) = &mut self.topbar
+            {
+                Win32Shell::register_top_appbar(
+                    tb.hwnd_raw,
+                    metrics.mon_x,
+                    metrics.mon_y,
+                    metrics.mon_w,
+                    tb.size_phys[1],
+                );
+                tb.window
+                    .set_outer_position(PhysicalPosition::new(metrics.mon_x, metrics.mon_y));
+                tb.pos_phys = [metrics.mon_x, metrics.mon_y];
+                self.guard.track_appbar(tb.hwnd_raw);
+                self.topbar_dirty = true;
+            }
+            self.sync_desktop_work_area();
+        } else {
+            self.guard.restore_taskbar_now();
+            self.guard.restore_work_area_now();
+            if self.state.settings.show_topbar
+                && let Some(tb) = &mut self.topbar
+            {
+                Win32Shell::register_top_appbar(
+                    tb.hwnd_raw,
+                    metrics.mon_x,
+                    metrics.mon_y,
+                    metrics.mon_w,
+                    tb.size_phys[1],
+                );
+                tb.window
+                    .set_outer_position(PhysicalPosition::new(metrics.mon_x, metrics.mon_y));
+                tb.pos_phys = [metrics.mon_x, metrics.mon_y];
+                self.guard.track_appbar(tb.hwnd_raw);
+                self.topbar_dirty = true;
+            }
+        }
+        self.reposition_dock();
+    }
+
+    pub(crate) fn win_rect_norm_for(pos: [i32; 2], size: [u32; 2], metrics: MonitorMetrics) -> [f32; 4] {
+        let mw = metrics.mon_w.max(1) as f32;
+        let mh = metrics.mon_h.max(1) as f32;
+        [
+            (pos[0] - metrics.mon_x) as f32 / mw,
+            (pos[1] - metrics.mon_y) as f32 / mh,
+            size[0].max(1) as f32 / mw,
+            size[1].max(1) as f32 / mh,
+        ]
+    }
+}
