@@ -553,7 +553,6 @@ impl ZlyApp {
 
                 // Continuously ensure Windows 11 Toast Notifications / XAML popups keep `DWMWA_COLOR_NONE`
                 // so zero stray gray outer rectangle ever appears around newly spawned notifications!
-                Win32Shell::scrub_all_shell_popup_dwm_borders();
 
                 if self.state.settings.style_external_windows {
                     let pal = self.state.settings.palette();

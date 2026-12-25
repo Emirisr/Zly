@@ -9,7 +9,7 @@ mod taskbar;
 mod wm;
 mod wpn;
 
-pub use hooks::{DesktopRightClickHook, GlobalHotkeyHandle, GlobalMinimizeHook};
+pub use hooks::{DesktopRightClickHook, GlobalMinimizeHook};
 pub use wpn::WpnNotificationWatcher;
 
 pub(self) use app_icons::{friendly_app_name_from_path, friendly_app_name_from_primary_id, friendly_uwp_name, is_aumid_char, resolve_icon_key_for_app};

@@ -409,12 +409,6 @@ impl Win32Shell {
         true
     }
 
-    /// No-op safety stub: Zly MUST NEVER call `DwmSetWindowAttribute` on Windows shell/notification
-    /// host windows (`ShellHost.exe`, `ShellExperienceHost.exe`, `Windows.UI.Core.CoreWindow`),
-    /// because mutating DWM attributes on persistent Windows shell HWNDs leaves stale frames even
-    /// after Zly exits!
-    pub fn scrub_all_shell_popup_dwm_borders() {}
-
     /// Returns true if `hwnd_raw` is a normal visible non-fullscreen user app window eligible
     /// for Zly's floating macOS Traffic-Light window controls (`● ● ●`).
     pub fn is_chrome_eligible_window(hwnd_raw: isize, exclude_hwnds: &[isize]) -> bool {

@@ -27,8 +27,8 @@ pub use capture::LiveBackdropCapturer;
 pub use recovery::SafeRecoveryGuard;
 pub use recorder::ScreenRecorder;
 pub use shell::{
-    CapturedNotification, DesktopHitTarget, DesktopRightClickHook, GlobalHotkeyHandle,
-    GlobalMinimizeHook, MonitorMetrics, RunningAppInfo, SystemStatus, Win32Shell, WindowSnapMode,
+    CapturedNotification, DesktopHitTarget, DesktopRightClickHook, GlobalMinimizeHook,
+    MonitorMetrics, RunningAppInfo, SystemStatus, Win32Shell, WindowSnapMode,
     WpnNotificationWatcher,
 };
 pub use telemetry::{
@@ -38,9 +38,6 @@ pub use telemetry::{
 };
 
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, POINT, RECT, SIZE};
-use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
-};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
@@ -68,7 +65,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowDisplayAffinity, SetWindowPos,
     ShowWindow, SystemParametersInfoW, WDA_EXCLUDEFROMCAPTURE,
 };
-use windows::core::{BOOL, Interface, PCWSTR, w};
+use windows::core::{BOOL, PCWSTR, w};
 use zly_pal::{
     BackdropKind, CompositorBackdrop, ContextMenuBackend, FsIndexBackend, InputGestureBackend,
     NativeWindowId, RectPx, SystemTrayBackend, WindowBackend,
@@ -87,51 +84,6 @@ pub struct NativeBitmap {
     pub rgba: Vec<u8>,
     /// Dominant non-transparent accent tint `[r, g, b]` for tinted squircle tiles.
     pub dominant_rgb: [u8; 3],
-}
-
-/// Keeps the Windows 11 DirectComposition device, HWND target, and root visual alive
-/// so `wgpu` DX12 can render true per-pixel alpha over live Windows 11 Acrylic glass!
-pub struct DirectCompositionHost {
-    device: IDCompositionDevice,
-    _target: IDCompositionTarget,
-    visual: IDCompositionVisual,
-}
-
-impl DirectCompositionHost {
-    pub fn attach_to_hwnd(hwnd_raw: isize) -> Result<Self, String> {
-        let hwnd = HWND(hwnd_raw as *mut _);
-        unsafe {
-            let device: IDCompositionDevice = DCompositionCreateDevice(None)
-                .map_err(|e| format!("DCompositionCreateDevice: {e}"))?;
-            let target = device
-                .CreateTargetForHwnd(hwnd, true)
-                .map_err(|e| format!("CreateTargetForHwnd: {e}"))?;
-            let visual = device
-                .CreateVisual()
-                .map_err(|e| format!("CreateVisual: {e}"))?;
-            target
-                .SetRoot(&visual)
-                .map_err(|e| format!("SetRoot: {e}"))?;
-            device.Commit().map_err(|e| format!("Commit: {e}"))?;
-            Ok(Self {
-                device,
-                _target: target,
-                visual,
-            })
-        }
-    }
-
-    /// Raw `IDCompositionVisual*` pointer for `wgpu::SurfaceTargetUnsafe::CompositionVisual`.
-    pub fn visual_raw(&self) -> *mut core::ffi::c_void {
-        self.visual.as_raw()
-    }
-
-    /// Commits visual tree updates (call after swapchain creation/reconfiguration).
-    pub fn commit(&self) {
-        unsafe {
-            let _ = self.device.Commit();
-        }
-    }
 }
 
 /// Official Windows 11 platform implementation.

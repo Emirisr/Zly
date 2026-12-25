@@ -129,3 +129,20 @@ The cleanest way to split Zly **without breaking runtime behavior, visual parity
 ### How Far Can We Split Safely?
 - **Sweet spot:** Keep the existing 6-crate workspace boundary intact (no risky crate-graph rewrite or premature trait-object explosion over `zly-pal`), and perform **module-level separation inside `zly-shell`, `zly-win32`, and `zly-gpu`**.
 - **Target ceiling:** Every Rust file cleanly under **400–800 LOC** with a single clear axis of change (`UI pure layout` | `App state & debounced persistence` | `Window/event routing` | `OS Win32 subsystem` | `GPU pipeline`), with **zero behavioral regressions** and full visual verification via the existing `--screenshot-*` suite.
+
+---
+
+## 6. Refactor Execution Summary (`refactor` branch)
+
+All 8 staged sub-phases (`A1`, `A2`, `A3`, `B1`, `B2`, `C1`, `C2`, `C3`) have been completed on the `refactor` branch with **zero warnings**, **18/18 passing workspace tests**, full `--release` build verification, and live DX12 offscreen `--screenshot-*` verification:
+
+| Sub-Phase | Scope Completed | Key Structural Result |
+| :--- | :--- | :--- |
+| **A1** | Extracted `cli.rs`, `audit_render.rs`, and `ui_kit.rs` (`HitBox<A>`, `slider_frac`, `reset_glass_scene`, `lerp_srgb_rgba`, `format_thousands`). | Removed 14 duplicate `HitRect` structs, 3 duplicate `slider_frac` impls, and ~1,000 LOC of CLI/audit harnesses from `main.rs`. |
+| **A2** | Extracted `spotlight.rs` and `window_host.rs` (including typed `WindowSlot` enum replacing magic `0..16` integers). | `main.rs`: `10,213 → 7,074` LOC. |
+| **A3** | Split `ZlyApp` lifecycle and all 17 window event arms into `handlers/{mod,bootstrap,desktop_genie,dock_topbar,popovers,scheduler,settings,shell_ops,spotlight}.rs`. | `main.rs`: `7,074 → 485` LOC (**-95.7%** from original `11,223` LOC). |
+| **B1** | Split `storage.rs` (`1,115` LOC) into `storage/{mod,theme,settings,persistence}.rs` and added `SettingsSaveScheduler` (250ms debounce + flush on mouse-up & quit). | Eliminated 144Hz synchronous disk writes during slider drags; added 2 unit tests. |
+| **B2** | Cached `recycle_bin_hidden` & `launch_at_startup` on `SettingsWindowState`; injected time/icon metadata into `NotificationState::push`; removed `Win32Shell::system_status()` from `TopBarState::new()`. | Zero Windows Registry or Win32 OS queries during UI paint (`build_scene()`). |
+| **C1** | Split `zly-win32/src/shell.rs` (`3,687` LOC) into `shell/{mod,app_icons,desktop,hooks,taskbar,wm,wpn}.rs` and `zly-win32/src/lib.rs` (`1,248` LOC) by extracting `capture.rs` & `recovery.rs`. | 100% public API preserved; all 9 `zly-win32` tests green. |
+| **C2** | Split `zly-gpu/src/lib.rs` (`1,570` LOC) into `{lib,scene,kawase,atlas,renderer,offscreen}.rs`. | `zly-gpu/src/lib.rs` reduced to `18` LOC re-export facade; 100% public API preserved. |
+| **C3** | Pruned confirmed dead/no-op stubs (`scrub_all_shell_popup_dwm_borders`, `DirectCompositionHost`, legacy `spawn_global_hotkey_listener`), cleared all warnings, and verified release + offscreen GPU renders. | `0` compiler warnings across workspace; `18/18` tests green; verified DX12 offscreen renders. |

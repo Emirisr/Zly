@@ -883,7 +883,6 @@ impl ZlyApp {
         Win32Extras::set_caffeine(false);
         let hwnds = self.all_zly_hwnds();
         Win32Shell::reset_macos_dwm_style_on_apps(&hwnds);
-        Win32Shell::scrub_all_shell_popup_dwm_borders();
         self.guard.restore_taskbar_now();
         self.guard.restore_win_arranging_now();
         self.guard.restore_windows_toasts_now();

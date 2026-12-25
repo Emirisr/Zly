@@ -624,7 +624,6 @@ impl ZlyApp {
         }
 
         // Immediately scrub any stuck DWM border colors from Windows Notification Toast / XAML popups!
-        Win32Shell::scrub_all_shell_popup_dwm_borders();
 
         // Initial running apps + system status + real Windows audio volume sync
         let zly_hwnds = [

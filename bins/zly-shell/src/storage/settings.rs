@@ -387,6 +387,7 @@ impl SettingsSaveScheduler {
         self.dirty_since = Some(Instant::now());
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn is_dirty(&self) -> bool {
         self.dirty_since.is_some()

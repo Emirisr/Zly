@@ -64,7 +64,7 @@ pub struct GlassRenderer {
     pub(crate) tex_bgl: wgpu::BindGroupLayout,
     pub(crate) sampler: wgpu::Sampler,
 
-    pub(crate) slots: Vec<WindowRenderSlot>,
+    slots: Vec<WindowRenderSlot>,
 
     pub(crate) _fallback_backdrop: wgpu::Texture,
     pub(crate) fallback_backdrop_bg: wgpu::BindGroup,
