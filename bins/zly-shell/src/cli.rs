@@ -2,8 +2,8 @@
 
 use std::path::PathBuf;
 
-use crate::SettingsTab;
 use crate::settings_window::{ModuleSubPage, SettingsSection};
+use crate::spotlight::SettingsTab;
 use crate::storage::{DockStyle, GlassMode, SurfaceTheme, UserSettings};
 
 #[derive(Debug, Default)]

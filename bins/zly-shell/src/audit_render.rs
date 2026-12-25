@@ -30,7 +30,7 @@ use crate::storage::{SavedPlace, UserSettings, load_app_slots, load_hotkeys};
 use crate::switcher::{SWITCHER_H_LOGICAL, SWITCHER_W_LOGICAL, SwitcherState};
 use crate::topbar::{TOPBAR_H_LOGICAL, TopBarState};
 use crate::window_chrome::{CHROME_H_LOGICAL, CHROME_W_LOGICAL, WindowChromeState};
-use crate::{AppState, DEFAULT_H, DEFAULT_W, LIST_PAD_Y, ROW_H, ViewMode};
+use crate::spotlight::{AppState, DEFAULT_H, DEFAULT_W, LIST_PAD_Y, ROW_H, ViewMode};
 
 /// Loads the user's real Windows 11 desktop wallpaper and downscales to <= 960x540
 /// RGBA8 for instant (< 0.4 ms) 5-pass GPU Dual Kawase Blur.
