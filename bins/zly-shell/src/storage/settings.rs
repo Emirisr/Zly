@@ -1,0 +1,441 @@
+//! User settings model, saved places, custom app slots, and debounced save scheduler.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use super::persistence::save_settings;
+use super::theme::{DockStyle, GlassMode, SurfaceTheme, ThemePalette};
+
+#[derive(Debug, Clone)]
+pub struct UserSettings {
+    pub squircle_icons: bool,
+    pub glass_mode: GlassMode,
+    /// Global Liquid Glass percentage (`0..=100`, default `28`).
+    pub liquid_percent: u8,
+    /// Independent Dock Liquid Glass percentage (`0..=100`, default `34`).
+    pub dock_liquid_percent: u8,
+    /// Independent Liquid Glass percentage for Top Bar popovers & Desktop Right-Click Menu (`0..=100`, default `52`).
+    pub popover_glass_percent: u8,
+    /// SINGLE unified Theme Color applied across EVERY Zly window, Top Bar, Dock, Popovers, Menus,
+    /// Notifications, AND external app DWM titlebars/borders!
+    pub surface_theme: SurfaceTheme,
+    /// Mirrors `surface_theme` (kept in sync for backwards compatibility with saved configs).
+    pub dock_theme: SurfaceTheme,
+    /// 3-mode Dock layout: Floating Pill | Full-Width Glass Retina | Full-Width Flat Bar.
+    pub dock_style: DockStyle,
+    /// Optional Adaptive App Harmony: when an app is maximized (e.g. Antigravity IDE / Obsidian),
+    /// blends a seamless app-color-matched Liquid Glass shelf at the bottom so bright wallpaper
+    /// never clashes under dark apps!
+    pub dock_app_harmony: bool,
+    /// Bottom air gap between Dock and monitor bottom edge in logical px (`0..=40`, default `2`).
+    pub dock_bottom_gap: u8,
+    /// Horizontal gap between Dock icons in logical px (`0..=28`, default `8`).
+    pub dock_icon_spacing: u8,
+    /// Dock bar height in logical px (`42..=84`, default `54` — tight zero-gap proportion!).
+    pub dock_capsule_height: u8,
+    /// Dock base icon size in logical px (`28..=64`, default `38`).
+    pub dock_icon_size: u8,
+    /// Master toggle for Dock hover magnification (`true` by default).
+    pub dock_mag_enabled: bool,
+    /// Dock hover magnification strength (`0..=100`, default `55`).
+    pub dock_magnification: u8,
+    /// Dock magnification wave spread (`10..=100`, default `48`).
+    pub dock_mag_spread: u8,
+    /// Dock hover icon lift height in logical px (`0..=20`, default `8`).
+    pub dock_mag_lift: u8,
+    /// Spotlight Search icon on Dock (default `true` — Search lives on Taskbar!).
+    pub show_dock_spotlight: bool,
+    /// Settings icon on Dock (default `false` — Settings lives on Top Bar, zero duplication!).
+    pub show_dock_settings: bool,
+    /// Show floating app name label pill above Dock icons on hover.
+    pub show_dock_tooltips: bool,
+    /// Reserve desktop work-area space strictly above Dock (tight zero-gap height!).
+    pub reserve_dock_work_area: bool,
+    /// Lowercase labels/paths of pinned Dock apps hidden/removed by the user.
+    pub hidden_pinned_apps: Vec<String>,
+    /// Dedicated calm Top Menu Bar glass translucency (`0..=100`, default `24`).
+    pub topbar_glass_percent: u8,
+    pub show_topbar_battery: bool,
+    pub show_topbar_date: bool,
+    /// Modular Top Bar widgets (ALL individually customizable in Zly Settings!):
+    pub show_topbar_health: bool,
+    pub show_topbar_cpu: bool,
+    pub show_topbar_gpu: bool,
+    pub show_topbar_ram: bool,
+    pub show_topbar_vram: bool,
+    pub show_topbar_gpu_temp: bool,
+    pub show_topbar_gpu_power: bool,
+    pub show_topbar_fps: bool,
+    pub show_topbar_fps_value: bool,
+    pub show_topbar_fps_1low: bool,
+    pub show_topbar_fps_frametime: bool,
+    pub show_fps_hud_overlay: bool,
+    pub show_fps_graph: bool,
+    pub show_fps_lows: bool,
+    pub show_fps_stutters: bool,
+    pub show_fps_usage_strip: bool,
+    pub show_topbar_net: bool,
+    pub show_topbar_net_jitter: bool,
+    pub show_topbar_net_speed: bool,
+    pub ping_target_idx: u8,
+    pub show_topbar_media: bool,
+    pub show_media_prev_next: bool,
+    pub show_media_play_pause: bool,
+    pub show_media_seek_btns: bool,
+    pub media_seek_seconds: u8,
+    pub audio_volume_step: u8,
+    pub show_topbar_screenshot: bool,
+    pub show_topbar_recorder: bool,
+    pub recorder_fps: u8,
+    pub recorder_quality: u8,
+    pub recorder_cursor: bool,
+    pub show_topbar_clipboard: bool,
+    pub show_topbar_color_picker: bool,
+    pub show_topbar_focus_timer: bool,
+    pub focus_timer_minutes: u8,
+    pub show_topbar_keep_awake: bool,
+    pub show_topbar_terminal: bool,
+    pub show_topbar_mixer_icon: bool,
+    pub show_topbar_wifi: bool,
+    pub show_topbar_volume: bool,
+    pub show_topbar_switcher: bool,
+    pub show_topbar_search: bool,
+    pub show_topbar_dock_btn: bool,
+    pub clock_24h: bool,
+    pub clock_show_seconds: bool,
+    pub telemetry_poll_ms: u16,
+    /// Modular sub-UI toggles INSIDE System Monitor popover:
+    pub show_mon_cpu: bool,
+    pub show_mon_gpu: bool,
+    pub show_mon_vram: bool,
+    pub show_mon_ram: bool,
+    pub show_mon_temps_fan: bool,
+    pub show_mon_disk: bool,
+    pub show_health_footer: bool,
+    pub show_fps_footer: bool,
+    pub show_net_footer: bool,
+    pub show_cc_footer: bool,
+    /// Modular sub-UI toggles INSIDE Network & Ping popover:
+    pub show_net_speed: bool,
+    pub show_net_ping: bool,
+    pub show_net_stutters: bool,
+    pub show_net_ip: bool,
+    pub show_net_wifi_list: bool,
+    pub show_net_bluetooth: bool,
+    /// Keep Screen Awake active state (strictly serious wording — ZERO silly labels!).
+    pub keep_awake_enabled: bool,
+    pub show_hidden: bool,
+    pub show_topbar: bool,
+    pub show_dock: bool,
+    pub hide_native_taskbar: bool,
+    /// Blocks Windows 11's top-of-screen Snap Bar drop-down when dragging windows near Top Bar.
+    pub block_windows_snap_bar: bool,
+    /// Applies unified Zly Theme Color to external captioned Windows apps' titlebars & borders (ZERO XAML popup touch!).
+    pub style_external_windows: bool,
+    /// Replaces Windows Desktop right-click with Zly's Liquid Glass Context Menu (Shift+RClick for Windows).
+    pub enable_desktop_context_menu: bool,
+    /// Plays real 12x24 curved macOS Genie minimize funnel into the Dock when minimizing windows.
+    pub enable_genie_animation: bool,
+    /// Intercepts Windows 11 Toast Notifications and renders Zly's own Liquid Glass macOS Banners.
+    pub enable_zly_notifications: bool,
+    /// Suppresses native Windows 11 side toast popups so notifications ONLY appear in Zly's UI.
+    pub suppress_windows_native_toasts: bool,
+    /// Controls whether floating notification banners appear on the main screen (when off, still logs to Notification Center).
+    pub notif_show_banners: bool,
+    /// Controls whether the sender application's native icon is displayed beside notifications.
+    pub notif_show_app_icon: bool,
+    /// Dedicated calm Liquid Glass intensity for Notification banners & drawer (`0..=100`, default `24` — matches Top Bar!).
+    pub notif_glass_percent: u8,
+    /// Compact 2-line minimal notification card layout.
+    pub notif_compact_mode: bool,
+    /// Auto-dismiss lifetime for floating notification banners in seconds (`3..=12`, default `5`).
+    pub notif_duration_secs: u8,
+    /// Maximum number of stacked floating banners visible on screen at once (`1..=5`, default `3`).
+    pub notif_max_banners: u8,
+}
+
+impl Default for UserSettings {
+    fn default() -> Self {
+        Self {
+            squircle_icons: false,
+            glass_mode: GlassMode::CarbonGlass,
+            liquid_percent: 28,
+            dock_liquid_percent: 34,
+            popover_glass_percent: 52,
+            surface_theme: SurfaceTheme::AegisCarbon,
+            dock_theme: SurfaceTheme::AegisCarbon,
+            dock_style: DockStyle::FloatingPill,
+            dock_app_harmony: true,
+            dock_bottom_gap: 2,
+            dock_icon_spacing: 8,
+            dock_capsule_height: 54,
+            dock_icon_size: 38,
+            dock_mag_enabled: true,
+            dock_magnification: 55,
+            dock_mag_spread: 48,
+            dock_mag_lift: 8,
+            show_dock_spotlight: true,
+            show_dock_settings: false,
+            show_dock_tooltips: true,
+            // Default FALSE in Floating Pill so Desktop lasso & maximized apps NEVER hit an
+            // invisible full-width horizontal wall! Full-Width modes automatically reserve exact bar height!
+            reserve_dock_work_area: false,
+            hidden_pinned_apps: Vec::new(),
+            topbar_glass_percent: 24,
+            show_topbar_battery: true,
+            show_topbar_date: true,
+            show_topbar_health: true,
+            show_topbar_cpu: true,
+            show_topbar_gpu: true,
+            show_topbar_ram: true,
+            show_topbar_vram: false,
+            show_topbar_gpu_temp: false,
+            show_topbar_gpu_power: false,
+            show_topbar_fps: true,
+            show_topbar_fps_value: true,
+            show_topbar_fps_1low: false,
+            show_topbar_fps_frametime: false,
+            show_fps_hud_overlay: false,
+            show_fps_graph: true,
+            show_fps_lows: true,
+            show_fps_stutters: true,
+            show_fps_usage_strip: true,
+            show_topbar_net: false,
+            show_topbar_net_jitter: false,
+            show_topbar_net_speed: false,
+            ping_target_idx: 0,
+            show_topbar_media: true,
+            show_media_prev_next: true,
+            show_media_play_pause: true,
+            show_media_seek_btns: false,
+            media_seek_seconds: 10,
+            audio_volume_step: 5,
+            show_topbar_screenshot: true,
+            show_topbar_recorder: true,
+            recorder_fps: 30,
+            recorder_quality: 0,
+            recorder_cursor: true,
+            show_topbar_clipboard: true,
+            show_topbar_color_picker: true,
+            show_topbar_focus_timer: false,
+            focus_timer_minutes: 25,
+            show_topbar_keep_awake: false,
+            show_topbar_terminal: false,
+            show_topbar_mixer_icon: true,
+            show_topbar_wifi: true,
+            show_topbar_volume: true,
+            show_topbar_switcher: true,
+            show_topbar_search: false,
+            show_topbar_dock_btn: false,
+            clock_24h: true,
+            clock_show_seconds: false,
+            telemetry_poll_ms: 1000,
+            show_mon_cpu: true,
+            show_mon_gpu: true,
+            show_mon_vram: true,
+            show_mon_ram: true,
+            show_mon_temps_fan: true,
+            show_mon_disk: true,
+            show_health_footer: true,
+            show_fps_footer: true,
+            show_net_footer: true,
+            show_cc_footer: true,
+            show_net_speed: true,
+            show_net_ping: true,
+            show_net_stutters: true,
+            show_net_ip: true,
+            show_net_wifi_list: true,
+            show_net_bluetooth: true,
+            keep_awake_enabled: false,
+            show_hidden: false,
+            show_topbar: true,
+            show_dock: true,
+            hide_native_taskbar: true,
+            block_windows_snap_bar: true,
+            style_external_windows: true,
+            enable_desktop_context_menu: true,
+            enable_genie_animation: true,
+            enable_zly_notifications: true,
+            suppress_windows_native_toasts: true,
+            notif_show_banners: true,
+            notif_show_app_icon: true,
+            notif_glass_percent: 24,
+            notif_compact_mode: false,
+            notif_duration_secs: 5,
+            notif_max_banners: 3,
+        }
+    }
+}
+
+impl UserSettings {
+    #[inline]
+    pub fn global_glass_mix(&self) -> f32 {
+        (self.liquid_percent as f32 / 100.0).clamp(0.0, 1.0)
+    }
+
+    #[inline]
+    pub fn dock_glass_mix(&self) -> f32 {
+        (self.dock_liquid_percent as f32 / 100.0).clamp(0.0, 1.0)
+    }
+
+    #[inline]
+    pub fn popover_glass_mix(&self) -> f32 {
+        (self.popover_glass_percent as f32 / 100.0).clamp(0.0, 1.0)
+    }
+
+    #[inline]
+    pub fn topbar_glass_mix(&self) -> f32 {
+        (self.topbar_glass_percent as f32 / 100.0).clamp(0.0, 1.0)
+    }
+
+    #[inline]
+    pub fn notif_glass_mix(&self) -> f32 {
+        (self.notif_glass_percent as f32 / 100.0).clamp(0.0, 1.0)
+    }
+
+    #[inline]
+    pub fn any_live_glass(&self) -> bool {
+        self.liquid_percent > 0
+            || self.dock_liquid_percent > 0
+            || self.popover_glass_percent > 0
+            || self.topbar_glass_percent > 0
+            || self.notif_glass_percent > 0
+            || self.dock_app_harmony
+    }
+
+    #[inline]
+    pub fn palette(&self) -> ThemePalette {
+        self.surface_theme.palette()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaceKind {
+    Spotlight,
+    Apps,
+    Folder(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+pub struct SavedPlace {
+    pub label: String,
+    pub kind: PlaceKind,
+    pub glyph_kind: u32,
+}
+
+
+#[derive(Debug, Clone)]
+pub struct CustomAppSlot {
+    pub show_in_topbar: bool,
+    pub label: String,
+    pub command: String,
+}
+
+pub const APP_SLOT_PRESETS: [(&str, &str); 10] = [
+    ("Terminal", "wt.exe"),
+    ("CMD", "cmd.exe"),
+    ("Explorer", "explorer.exe"),
+    ("Task Mgr", "taskmgr.exe"),
+    ("Calc", "calc.exe"),
+    ("Notepad", "notepad.exe"),
+    ("Chrome", "chrome.exe"),
+    ("VS Code", "code"),
+    ("Snip", "ms-screenclip:"),
+    ("Control", "control.exe"),
+];
+
+pub fn default_app_slots() -> Vec<CustomAppSlot> {
+    vec![
+        CustomAppSlot { show_in_topbar: false, label: "Terminal".into(), command: "wt.exe".into() },
+        CustomAppSlot { show_in_topbar: false, label: "CMD".into(), command: "cmd.exe".into() },
+        CustomAppSlot { show_in_topbar: false, label: "Explorer".into(), command: "explorer.exe".into() },
+        CustomAppSlot { show_in_topbar: false, label: "Task Mgr".into(), command: "taskmgr.exe".into() },
+        CustomAppSlot { show_in_topbar: false, label: "Calc".into(), command: "calc.exe".into() },
+        CustomAppSlot { show_in_topbar: false, label: "Notepad".into(), command: "notepad.exe".into() },
+    ]
+}
+
+
+pub fn cycle_app_slot_preset(slot: &mut CustomAppSlot) {
+    let cur = APP_SLOT_PRESETS
+        .iter()
+        .position(|(_, cmd)| cmd.eq_ignore_ascii_case(&slot.command))
+        .unwrap_or(APP_SLOT_PRESETS.len() - 1);
+    let (lbl, cmd) = APP_SLOT_PRESETS[(cur + 1) % APP_SLOT_PRESETS.len()];
+    slot.label = lbl.to_owned();
+    slot.command = cmd.to_owned();
+}
+
+
+/// Debounced persistence guard preventing synchronous disk writes on every 144Hz slider drag frame.
+/// Marks settings dirty during continuous drags and guarantees flush on mouse release, debounce expiry, or quit.
+pub struct SettingsSaveScheduler {
+    dirty_since: Option<Instant>,
+    debounce: Duration,
+}
+
+impl SettingsSaveScheduler {
+    pub fn new(debounce: Duration) -> Self {
+        Self {
+            dirty_since: None,
+            debounce,
+        }
+    }
+
+    #[inline]
+    pub fn mark_dirty(&mut self) {
+        self.dirty_since = Some(Instant::now());
+    }
+
+    #[inline]
+    pub fn is_dirty(&self) -> bool {
+        self.dirty_since.is_some()
+    }
+
+    /// Flushes to disk if at least `debounce` has elapsed since the last mutation.
+    pub fn flush_if_due(&mut self, settings: &UserSettings) -> bool {
+        if let Some(since) = self.dirty_since
+            && since.elapsed() >= self.debounce
+        {
+            self.dirty_since = None;
+            save_settings(settings);
+            return true;
+        }
+        false
+    }
+
+    /// Immediately flushes pending settings to disk (used on mouse-up and shell shutdown).
+    pub fn flush_now(&mut self, settings: &UserSettings) -> bool {
+        if self.dirty_since.take().is_some() {
+            save_settings(settings);
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_scheduler_tracks_dirty_and_respects_debounce() {
+        let mut sched = SettingsSaveScheduler::new(Duration::from_secs(60));
+        assert!(!sched.is_dirty());
+        sched.mark_dirty();
+        assert!(sched.is_dirty());
+        // Not due yet with 60s debounce
+        assert!(!sched.flush_if_due(&UserSettings::default()));
+        assert!(sched.is_dirty());
+    }
+
+    #[test]
+    fn default_settings_glass_mix_bounds_are_valid() {
+        let s = UserSettings::default();
+        assert!((0.0..=1.0).contains(&s.global_glass_mix()));
+        assert!((0.0..=1.0).contains(&s.dock_glass_mix()));
+        assert!((0.0..=1.0).contains(&s.popover_glass_mix()));
+        assert!((0.0..=1.0).contains(&s.topbar_glass_mix()));
+        assert!((0.0..=1.0).contains(&s.notif_glass_mix()));
+    }
+}

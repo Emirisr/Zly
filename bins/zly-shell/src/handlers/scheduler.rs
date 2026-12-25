@@ -904,6 +904,8 @@ impl ZlyApp {
             || self.state.dragging_settings_slider.is_some()
             || self.cc_state.dragging_slider.is_some();
 
+        self.settings_saver.flush_if_due(&self.state.settings);
+
         if springs_active
             || dock_animating
             || self.dock_state.hovered

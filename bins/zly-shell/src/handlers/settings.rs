@@ -142,7 +142,7 @@ impl ZlyApp {
                 self.dock_state.trigger_settings_preview();
             }
         }
-        save_settings(&self.state.settings);
+        self.settings_saver.mark_dirty();
         self.mark_all_dirty();
     }
 
@@ -232,6 +232,7 @@ impl ZlyApp {
             } => {
                 self.settings_win_state.dragging_slider = None;
                 self.settings_win_state.dragging_window_offset = None;
+                self.settings_saver.flush_now(&self.state.settings);
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,

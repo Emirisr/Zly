@@ -67,7 +67,9 @@ use crate::notifications::NotificationState;
 use crate::power_menu::PowerMenuState;
 use crate::settings_window::SettingsWindowState;
 use crate::spotlight::{AppState, ViewMode};
-use crate::storage::{CustomAppSlot, load_app_slots, load_hotkeys, load_places, load_settings};
+use crate::storage::{
+    CustomAppSlot, SettingsSaveScheduler, load_app_slots, load_hotkeys, load_places, load_settings,
+};
 use crate::switcher::SwitcherState;
 use crate::topbar::TopBarState;
 use crate::window_chrome::WindowChromeState;
@@ -86,6 +88,7 @@ fn snapshot_path() -> PathBuf {
 
 pub(crate) struct ZlyApp {
     pub(crate) state: AppState,
+    pub(crate) settings_saver: SettingsSaveScheduler,
     pub(crate) guard: SafeRecoveryGuard,
     pub(crate) chord_engine: GlobalChordEngine,
     pub(crate) hotkeys: Vec<HotkeyBinding>,
@@ -368,6 +371,7 @@ fn main() {
     let init_dock_h = dock_window_height_log(&state.settings);
     let mut app = ZlyApp {
         state,
+        settings_saver: SettingsSaveScheduler::new(Duration::from_millis(250)),
         guard,
         chord_engine,
         hotkeys,

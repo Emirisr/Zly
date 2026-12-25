@@ -837,21 +837,21 @@ impl ZlyApp {
                         CcDragSlider::GlobalLiquid => {
                             let f = ControlCenterState::slider_frac(self.cc_state.global_liq_track, lx);
                             self.state.settings.liquid_percent = (f * 100.0).round() as u8;
-                            save_settings(&self.state.settings);
+                            self.settings_saver.mark_dirty();
                             self.state.sync_backdrop_worker();
                             self.mark_all_dirty();
                         }
                         CcDragSlider::DockLiquid => {
                             let f = ControlCenterState::slider_frac(self.cc_state.dock_liq_track, lx);
                             self.state.settings.dock_liquid_percent = (f * 100.0).round() as u8;
-                            save_settings(&self.state.settings);
+                            self.settings_saver.mark_dirty();
                             self.state.sync_backdrop_worker();
                             self.mark_all_dirty();
                         }
                         CcDragSlider::TopBarLiquid => {
                             let f = ControlCenterState::slider_frac(self.cc_state.topbar_liq_track, lx);
                             self.state.settings.topbar_glass_percent = (f * 100.0).round() as u8;
-                            save_settings(&self.state.settings);
+                            self.settings_saver.mark_dirty();
                             self.state.sync_backdrop_worker();
                             self.mark_all_dirty();
                         }
@@ -872,6 +872,7 @@ impl ZlyApp {
                 ..
             } => {
                 self.cc_state.dragging_slider = None;
+                self.settings_saver.flush_now(&self.state.settings);
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,

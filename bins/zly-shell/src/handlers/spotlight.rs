@@ -153,7 +153,7 @@ impl ZlyApp {
                                 / self.state.global_liquid_track.w)
                                 .clamp(0.0, 1.0);
                             self.state.settings.liquid_percent = (f * 100.0).round() as u8;
-                            save_settings(&self.state.settings);
+                            self.settings_saver.mark_dirty();
                             self.state.sync_backdrop_worker();
                             self.mark_all_dirty();
                         }
@@ -162,7 +162,7 @@ impl ZlyApp {
                                 / self.state.dock_liquid_track.w)
                                 .clamp(0.0, 1.0);
                             self.state.settings.dock_liquid_percent = (f * 100.0).round() as u8;
-                            save_settings(&self.state.settings);
+                            self.settings_saver.mark_dirty();
                             self.state.sync_backdrop_worker();
                             self.mark_all_dirty();
                         }
@@ -171,7 +171,7 @@ impl ZlyApp {
                                 / self.state.popover_glass_track.w)
                                 .clamp(0.0, 1.0);
                             self.state.settings.popover_glass_percent = (f * 100.0).round() as u8;
-                            save_settings(&self.state.settings);
+                            self.settings_saver.mark_dirty();
                             self.state.sync_backdrop_worker();
                             self.mark_all_dirty();
                         }
@@ -180,7 +180,7 @@ impl ZlyApp {
                                 / self.state.topbar_glass_track.w)
                                 .clamp(0.0, 1.0);
                             self.state.settings.topbar_glass_percent = (f * 100.0).round() as u8;
-                            save_settings(&self.state.settings);
+                            self.settings_saver.mark_dirty();
                             self.topbar_dirty = true;
                             self.state.dirty = true;
                         }
@@ -189,7 +189,7 @@ impl ZlyApp {
                                 / self.state.dock_capsule_track.w)
                                 .clamp(0.0, 1.0);
                             self.state.settings.dock_capsule_height = (50.0 + f * 58.0).round() as u8;
-                            save_settings(&self.state.settings);
+                            self.settings_saver.mark_dirty();
                             self.sync_dock_window_bounds();
                             self.sync_desktop_work_area();
                             self.dock_hit_region = None;
@@ -200,7 +200,7 @@ impl ZlyApp {
                                 / self.state.dock_size_track.w)
                                 .clamp(0.0, 1.0);
                             self.state.settings.dock_icon_size = (28.0 + f * 40.0).round() as u8;
-                            save_settings(&self.state.settings);
+                            self.settings_saver.mark_dirty();
                             self.sync_dock_window_bounds();
                             self.dock_hit_region = None;
                             self.mark_all_dirty();
@@ -213,7 +213,7 @@ impl ZlyApp {
                             if self.state.settings.dock_magnification > 0 {
                                 self.state.settings.dock_mag_enabled = true;
                             }
-                            save_settings(&self.state.settings);
+                            self.settings_saver.mark_dirty();
                             self.dock_state.trigger_settings_preview();
                             self.dock_dirty = true;
                             self.state.dirty = true;
@@ -223,7 +223,7 @@ impl ZlyApp {
                                 / self.state.dock_mag_spread_track.w)
                                 .clamp(0.0, 1.0);
                             self.state.settings.dock_mag_spread = (10.0 + f * 90.0).round() as u8;
-                            save_settings(&self.state.settings);
+                            self.settings_saver.mark_dirty();
                             self.dock_state.trigger_settings_preview();
                             self.dock_dirty = true;
                             self.state.dirty = true;
@@ -233,7 +233,7 @@ impl ZlyApp {
                                 / self.state.dock_mag_lift_track.w)
                                 .clamp(0.0, 1.0);
                             self.state.settings.dock_mag_lift = (f * 20.0).round() as u8;
-                            save_settings(&self.state.settings);
+                            self.settings_saver.mark_dirty();
                             self.dock_state.trigger_settings_preview();
                             self.dock_dirty = true;
                             self.state.dirty = true;
@@ -257,6 +257,7 @@ impl ZlyApp {
                 self.state.dragging_settings_slider = None;
                 self.state.dragging_place = None;
                 self.state.pressed_id = None;
+                self.settings_saver.flush_now(&self.state.settings);
                 self.state.dirty = true;
             }
             WindowEvent::MouseInput {

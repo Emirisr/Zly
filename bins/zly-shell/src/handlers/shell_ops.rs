@@ -808,6 +808,7 @@ impl ZlyApp {
     }
 
     pub(crate) fn quit_shell(&mut self, event_loop: &ActiveEventLoop) {
+        self.settings_saver.flush_now(&self.state.settings);
         if let Some(w) = &mut self.spotlight {
             w.set_shown(false);
         }
