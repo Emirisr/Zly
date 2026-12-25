@@ -12,7 +12,7 @@
 //!   preview (`Recording: LCtrl + LAlt — release keys to save`) and instant conflict detection!
 
 use zly_gpu::{UiQuad, UiScene, UiTextRun, srgb_rgba};
-use zly_win32::{HotkeyActionId, HotkeyBinding, KeyChord, PingMonitor, Win32Shell};
+use zly_win32::{HotkeyActionId, HotkeyBinding, KeyChord, PingMonitor};
 
 use crate::storage::{CustomAppSlot, DockStyle, SurfaceTheme, ThemePalette, UserSettings};
 use crate::ui_kit::{HitBox, slider_frac as kit_slider_frac};
@@ -321,6 +321,8 @@ pub struct SettingsWindowState {
     pub recording_hotkey: Option<HotkeyActionId>,
     pub recording_preview: Option<KeyChord>,
     pub hotkey_warning: Option<String>,
+    pub recycle_bin_hidden: bool,
+    pub launch_at_startup: bool,
     pub slider_tracks: Vec<(SettingsSliderKind, [f32; 4])>,
     pub hits: Vec<SettingsHit>,
 }
@@ -339,9 +341,16 @@ impl SettingsWindowState {
             recording_hotkey: None,
             recording_preview: None,
             hotkey_warning: None,
+            recycle_bin_hidden: false,
+            launch_at_startup: false,
             slider_tracks: Vec::with_capacity(10),
             hits: Vec::with_capacity(96),
         }
+    }
+
+    pub fn sync_os_flags(&mut self, recycle_bin_hidden: bool, launch_at_startup: bool) {
+        self.recycle_bin_hidden = recycle_bin_hidden;
+        self.launch_at_startup = launch_at_startup;
     }
 
     pub fn navigate_to(&mut self, target: SettingsSection) {
@@ -1011,8 +1020,8 @@ impl SettingsWindowState {
                     ("Do Not Disturb", "Silence popups (still logs to drawer)", dnd_active, SettingsWinAction::ToggleDoNotDisturb),
                     ("Keep Screen Awake", "Prevent display and system sleep", settings.keep_awake_enabled, SettingsWinAction::ToggleKeepAwakeState),
                     ("Block Windows Top Snap Bar", "Prevents snap bar hitting Top Bar", settings.block_windows_snap_bar, SettingsWinAction::ToggleBlockSnapBar),
-                    ("Hide Desktop Recycle Bin", "Instant HKCU override (reversible)", Win32Shell::is_recycle_bin_hidden(), SettingsWinAction::ToggleHideRecycleBin),
-                    ("Launch at Windows Startup", "Zero-Admin automatic logon start", Win32Shell::is_launch_at_startup_enabled(), SettingsWinAction::ToggleStartup),
+                    ("Hide Desktop Recycle Bin", "Instant HKCU override (reversible)", self.recycle_bin_hidden, SettingsWinAction::ToggleHideRecycleBin),
+                    ("Launch at Windows Startup", "Zero-Admin automatic logon start", self.launch_at_startup, SettingsWinAction::ToggleStartup),
                 ];
                 for (i, (t, sub, on, act)) in items.into_iter().enumerate() {
                     let col = i % 2;

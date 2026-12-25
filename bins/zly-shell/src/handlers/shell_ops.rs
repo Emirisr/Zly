@@ -206,6 +206,10 @@ impl ZlyApp {
 
     pub(crate) fn show_settings_window(&mut self) {
         self.close_all_top_popovers();
+        self.settings_win_state.sync_os_flags(
+            Win32Shell::is_recycle_bin_hidden(),
+            Win32Shell::is_launch_at_startup_enabled(),
+        );
         self.settings_win_scale.snap_to(0.95);
         self.settings_win_scale.set_target(1.0);
         self.settings_win_opacity.snap_to(0.0);
@@ -701,7 +705,19 @@ impl ZlyApp {
     }
 
     pub(crate) fn push_zly_notification(&mut self, notif: CapturedNotification) {
-        if self.notif_state.push(notif, &self.state.settings) {
+        let time_label = if self.topbar_state.status.time_str.is_empty() {
+            Win32Shell::system_status().time_str
+        } else {
+            self.topbar_state.status.time_str.clone()
+        };
+        let resolved_icon = notif
+            .icon_key
+            .clone()
+            .or_else(|| Win32Shell::resolve_app_icon_key(&notif.app_name));
+        if self
+            .notif_state
+            .push(notif, &self.state.settings, time_label, resolved_icon)
+        {
             self.topbar_state.unread_notifs = self.notif_state.unread_count;
             self.topbar_dirty = true;
             self.notif_dirty = true;

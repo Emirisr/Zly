@@ -238,6 +238,7 @@ impl ZlyApp {
         let mut tb_bundle =
             create_window_surface(&core, WindowSlot::TopBar.index(), tb_win, tb_hwnd, [metrics.mon_x, metrics.mon_y]);
         self.topbar_state = TopBarState::new(metrics.mon_w as f32 / sf);
+        self.topbar_state.status = Win32Shell::system_status();
 
         // 4. Create compact macOS Floating Animated Dock Window (tightly sized to pill + 10px tooltip gap!)
         let init_dock_h = dock_window_height_log(&self.state.settings);

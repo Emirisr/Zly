@@ -866,6 +866,8 @@ impl ZlyApp {
                         SettingsWinAction::ToggleHideRecycleBin => {
                             let cur = Win32Shell::is_recycle_bin_hidden();
                             Win32Shell::set_recycle_bin_hidden(!cur);
+                            self.settings_win_state.recycle_bin_hidden =
+                                Win32Shell::is_recycle_bin_hidden();
                             self.mark_all_dirty();
                         }
                         SettingsWinAction::ToggleZlyNotifications => {
@@ -951,6 +953,8 @@ impl ZlyApp {
                         SettingsWinAction::ToggleStartup => {
                             let cur = Win32Shell::is_launch_at_startup_enabled();
                             Win32Shell::set_launch_at_startup(!cur);
+                            self.settings_win_state.launch_at_startup =
+                                Win32Shell::is_launch_at_startup_enabled();
                             self.mark_all_dirty();
                         }
                         SettingsWinAction::ToggleKeepAwakeState => {

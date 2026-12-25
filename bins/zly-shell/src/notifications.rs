@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use zly_core::spring::{Spring, SpringParams};
 use zly_gpu::{FULL_CLIP, GlassRenderer, UiQuad, UiScene, UiSprite, UiTextRun, srgb_rgba};
-use zly_win32::{CapturedNotification, Win32Shell};
+use zly_win32::CapturedNotification;
 
 use crate::icons::AsyncIconLoader;
 use crate::storage::{ThemePalette, UserSettings};
@@ -114,7 +114,13 @@ impl NotificationState {
         self.drawer_open = false;
     }
 
-    pub fn push(&mut self, notif: CapturedNotification, settings: &UserSettings) -> bool {
+    pub fn push(
+        &mut self,
+        notif: CapturedNotification,
+        settings: &UserSettings,
+        time_label: String,
+        resolved_icon_key: Option<String>,
+    ) -> bool {
         let sig = format!("{}|{}|{}", notif.app_name, notif.title, notif.body);
         if let Some((ref prev, ts)) = self.last_dedup
             && prev == &sig
@@ -126,10 +132,7 @@ impl NotificationState {
 
         let id = self.next_id;
         self.next_id += 1;
-        let time_label = Win32Shell::system_status().time_str;
-        let icon_key = notif
-            .icon_key
-            .or_else(|| Win32Shell::resolve_app_icon_key(&notif.app_name));
+        let icon_key = notif.icon_key.or(resolved_icon_key);
 
         // Always record into Notification Center history
         self.history.insert(

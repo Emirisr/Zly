@@ -158,6 +158,10 @@ pub fn try_run_screenshot_audit(
         let w = (SETTINGS_W_LOGICAL * scale) as u32;
         let h = (SETTINGS_H_LOGICAL * scale) as u32;
         let mut sw = SettingsWindowState::new();
+        sw.sync_os_flags(
+            Win32Shell::is_recycle_bin_hidden(),
+            Win32Shell::is_launch_at_startup_enabled(),
+        );
         if let Some(sec) = opts.settings_section_override {
             sw.navigate_to(sec);
         }
@@ -439,6 +443,7 @@ pub fn try_run_screenshot_audit(
         let w = (log_w * scale) as u32;
         let h = (TOPBAR_H_LOGICAL * scale) as u32;
         let mut tb = TopBarState::new(log_w);
+        tb.status = Win32Shell::system_status();
         let mut sampler = SystemHealthSampler::new();
         let nvml = NvmlSampler::try_new();
         tb.active_app = "Antigravity IDE".to_owned();
@@ -589,6 +594,8 @@ pub fn try_run_screenshot_audit(
                 icon_key: disc_key.clone(),
             },
             &settings,
+            "18:30".to_owned(),
+            disc_key.clone(),
         );
         ns.push(
             CapturedNotification {
@@ -598,6 +605,8 @@ pub fn try_run_screenshot_audit(
                 icon_key: wa_key.clone(),
             },
             &settings,
+            "18:31".to_owned(),
+            wa_key.clone(),
         );
         for item in &mut ns.items {
             item.slide_x.snap_to(0.0);
@@ -657,6 +666,8 @@ pub fn try_run_screenshot_audit(
                 icon_key: chrome_key.clone(),
             },
             &settings,
+            "18:25".to_owned(),
+            chrome_key.clone(),
         );
         ns.push(
             CapturedNotification {
@@ -666,6 +677,8 @@ pub fn try_run_screenshot_audit(
                 icon_key: disc_key.clone(),
             },
             &settings,
+            "18:28".to_owned(),
+            disc_key.clone(),
         );
         ns.push(
             CapturedNotification {
@@ -675,6 +688,8 @@ pub fn try_run_screenshot_audit(
                 icon_key: wa_key.clone(),
             },
             &settings,
+            "18:31".to_owned(),
+            wa_key.clone(),
         );
         ns.open_drawer();
         ns.drawer_scale.snap_to(1.0);

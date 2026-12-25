@@ -79,7 +79,12 @@ impl TopBarState {
             cursor_log: [-100.0, -100.0],
             hovered: false,
             active_app: "Zly".to_owned(),
-            status: zly_win32::Win32Shell::system_status(),
+            status: SystemStatus {
+                time_str: String::new(),
+                date_str: String::new(),
+                battery_percent: None,
+                is_charging: false,
+            },
             health: SystemHealthMetrics::default(),
             gpu: GpuTelemetry::default(),
             fps: FpsTelemetry::default(),
