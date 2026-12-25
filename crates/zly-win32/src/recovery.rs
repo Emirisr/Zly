@@ -17,6 +17,7 @@ pub struct SafeRecoveryGuard {
     appbar_hwnd: std::sync::Arc<std::sync::atomic::AtomicIsize>,
     bottom_appbar_hwnd: std::sync::Arc<std::sync::atomic::AtomicIsize>,
     orig_work_area: std::sync::Arc<std::sync::Mutex<Option<[i32; 4]>>>,
+    desktop_icons: std::sync::Arc<std::sync::Mutex<Vec<(String, i32, i32)>>>,
 }
 
 impl SafeRecoveryGuard {
@@ -34,6 +35,8 @@ impl SafeRecoveryGuard {
         let bot_ab_hwnd = std::sync::Arc::new(std::sync::atomic::AtomicIsize::new(0));
         let orig_wa: std::sync::Arc<std::sync::Mutex<Option<[i32; 4]>>> =
             std::sync::Arc::new(std::sync::Mutex::new(None));
+        let desk_icons: std::sync::Arc<std::sync::Mutex<Vec<(String, i32, i32)>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let panic_flag = std::sync::Arc::clone(&flag);
         let panic_ah = std::sync::Arc::clone(&orig_ah);
         let panic_ah_saved = std::sync::Arc::clone(&ah_saved);
@@ -46,6 +49,7 @@ impl SafeRecoveryGuard {
         let panic_ab = std::sync::Arc::clone(&ab_hwnd);
         let panic_bot_ab = std::sync::Arc::clone(&bot_ab_hwnd);
         let panic_wa = std::sync::Arc::clone(&orig_wa);
+        let panic_icons = std::sync::Arc::clone(&desk_icons);
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             // Persist crash diagnostics to `%LOCALAPPDATA%\Zly\last_panic.txt` for instant GUI debugging
@@ -91,6 +95,12 @@ impl SafeRecoveryGuard {
             {
                 Win32Shell::set_work_area(l, t, r, b);
             }
+            if let Ok(mut ig) = panic_icons.lock() {
+                let saved = std::mem::take(&mut *ig);
+                if !saved.is_empty() {
+                    let _ = Win32Shell::restore_desktop_icon_layout_settled(&saved, 450);
+                }
+            }
             prev(info);
         }));
         Self {
@@ -106,7 +116,28 @@ impl SafeRecoveryGuard {
             appbar_hwnd: ab_hwnd,
             bottom_appbar_hwnd: bot_ab_hwnd,
             orig_work_area: orig_wa,
+            desktop_icons: desk_icons,
         }
+    }
+
+    /// Stores the latest known-good Desktop icon layout inside `SafeRecoveryGuard` AND writes
+    /// a crash-recovery backup file so panic, `Drop`, or hard termination can restore exact positions.
+    pub fn save_desktop_icon_layout(&self, icons: Vec<(String, i32, i32)>) {
+        if icons.is_empty() {
+            return;
+        }
+        Win32Shell::write_desktop_icon_backup_file(&icons);
+        if let Ok(mut g) = self.desktop_icons.lock() {
+            *g = icons;
+        }
+    }
+
+    /// Marks Desktop icons as cleanly restored during normal shutdown so `Drop` doesn't repeat it.
+    pub fn clear_saved_desktop_icons(&self) {
+        if let Ok(mut g) = self.desktop_icons.lock() {
+            g.clear();
+        }
+        Win32Shell::clear_desktop_icon_backup_file();
     }
 
     /// Snapshots original Windows native toast popup state once before Zly silences duplicates.
@@ -264,6 +295,13 @@ impl Drop for SafeRecoveryGuard {
             && let Some([l, t, r, b]) = g.take()
         {
             Win32Shell::set_work_area(l, t, r, b);
+        }
+        if let Ok(mut ig) = self.desktop_icons.lock() {
+            let saved = std::mem::take(&mut *ig);
+            if !saved.is_empty() {
+                let _ = Win32Shell::restore_desktop_icon_layout_settled(&saved, 450);
+                Win32Shell::clear_desktop_icon_backup_file();
+            }
         }
     }
 }

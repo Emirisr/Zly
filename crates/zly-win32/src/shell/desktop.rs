@@ -206,6 +206,306 @@ impl Win32Shell {
         DesktopHitTarget::EmptyDesktop
     }
 
+    /// Pure read-only snapshot of every Desktop icon's `(DisplayName, x, y)` in ListView coordinates
+    /// via official COM `IFolderView::GetItemPosition` (zero mutation; used for measurement diagnostics).
+    pub fn snapshot_desktop_icon_positions() -> Vec<(String, i32, i32)> {
+        let mut out = Vec::new();
+        unsafe {
+            let Ok(sw): Result<IShellWindows, _> =
+                CoCreateInstance(&ShellWindows, None, CLSCTX_ALL)
+            else {
+                return out;
+            };
+            let mut desk_hwnd = 0i32;
+            let Ok(disp) = sw.FindWindowSW(
+                &Default::default(),
+                &Default::default(),
+                SWC_DESKTOP,
+                &mut desk_hwnd,
+                SWFO_NEEDDISPATCH,
+            ) else {
+                return out;
+            };
+            let Ok(sp): Result<IServiceProvider, _> = disp.cast() else {
+                return out;
+            };
+            let Ok(sb): Result<IShellBrowser, _> = sp.QueryService(&SID_STopLevelBrowser) else {
+                return out;
+            };
+            let Ok(sv) = sb.QueryActiveShellView() else {
+                return out;
+            };
+            let Ok(fv): Result<IFolderView, _> = sv.cast() else {
+                return out;
+            };
+            let Ok(count) = fv.ItemCount(SVGIO_ALLVIEW) else {
+                return out;
+            };
+            out.reserve(count.max(0) as usize);
+            for i in 0..count {
+                let Ok(pidl) = fv.Item(i) else {
+                    continue;
+                };
+                if pidl.is_null() {
+                    continue;
+                }
+                if let Ok(pos) = fv.GetItemPosition(pidl) {
+                    let name = SHGetNameFromIDList(pidl, SIGDN_NORMALDISPLAY)
+                        .ok()
+                        .and_then(|p| {
+                            let s = p.to_string().ok();
+                            CoTaskMemFree(Some(p.0 as *const _));
+                            s
+                        })
+                        .unwrap_or_else(|| format!("#{i}"));
+                    out.push((name, pos.x, pos.y));
+                }
+                CoTaskMemFree(Some(pidl as *const _));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Captures every Desktop icon's stable shell key (`SIGDN_DESKTOPABSOLUTEPARSING`, falling back
+    /// to `SIGDN_NORMALDISPLAY`) and exact `(x, y)` coordinates in ListView space so Zly can restore
+    /// any icons displaced by Windows Explorer when AppBar work areas change on startup/settings/exit.
+    pub fn snapshot_desktop_icon_layout() -> Vec<(String, i32, i32)> {
+        let mut out = Vec::new();
+        unsafe {
+            let Ok(sw): Result<IShellWindows, _> =
+                CoCreateInstance(&ShellWindows, None, CLSCTX_ALL)
+            else {
+                return out;
+            };
+            let mut desk_hwnd = 0i32;
+            let Ok(disp) = sw.FindWindowSW(
+                &Default::default(),
+                &Default::default(),
+                SWC_DESKTOP,
+                &mut desk_hwnd,
+                SWFO_NEEDDISPATCH,
+            ) else {
+                return out;
+            };
+            let Ok(sp): Result<IServiceProvider, _> = disp.cast() else {
+                return out;
+            };
+            let Ok(sb): Result<IShellBrowser, _> = sp.QueryService(&SID_STopLevelBrowser) else {
+                return out;
+            };
+            let Ok(sv) = sb.QueryActiveShellView() else {
+                return out;
+            };
+            let Ok(fv): Result<IFolderView, _> = sv.cast() else {
+                return out;
+            };
+            let Ok(count) = fv.ItemCount(SVGIO_ALLVIEW) else {
+                return out;
+            };
+            out.reserve(count.max(0) as usize);
+            for i in 0..count {
+                let Ok(pidl) = fv.Item(i) else {
+                    continue;
+                };
+                if pidl.is_null() {
+                    continue;
+                }
+                if let Ok(pos) = fv.GetItemPosition(pidl) {
+                    let key = desktop_pidl_key(pidl);
+                    if !key.is_empty() {
+                        out.push((key, pos.x, pos.y));
+                    }
+                }
+                CoTaskMemFree(Some(pidl as *const _));
+            }
+        }
+        out
+    }
+
+    /// Restores ONLY Desktop icons that actually drifted (`|dx| > 2 || |dy| > 2`) back to their
+    /// exact saved `(x, y)` coordinates via official COM `IFolderView::SelectAndPositionItems`
+    /// using `SVSI_POSITIONITEM` only (never alters user selection or scrolls view).
+    /// Returns the number of icons restored.
+    pub fn restore_desktop_icon_layout(saved: &[(String, i32, i32)]) -> usize {
+        if saved.is_empty() {
+            return 0;
+        }
+        let target_map: HashMap<&str, (i32, i32)> = saved
+            .iter()
+            .map(|(k, x, y)| (k.as_str(), (*x, *y)))
+            .collect();
+
+        let mut moved = 0usize;
+        unsafe {
+            let Ok(sw): Result<IShellWindows, _> =
+                CoCreateInstance(&ShellWindows, None, CLSCTX_ALL)
+            else {
+                return 0;
+            };
+            let mut desk_hwnd = 0i32;
+            let Ok(disp) = sw.FindWindowSW(
+                &Default::default(),
+                &Default::default(),
+                SWC_DESKTOP,
+                &mut desk_hwnd,
+                SWFO_NEEDDISPATCH,
+            ) else {
+                return 0;
+            };
+            let Ok(sp): Result<IServiceProvider, _> = disp.cast() else {
+                return 0;
+            };
+            let Ok(sb): Result<IShellBrowser, _> = sp.QueryService(&SID_STopLevelBrowser) else {
+                return 0;
+            };
+            let Ok(sv) = sb.QueryActiveShellView() else {
+                return 0;
+            };
+            let Ok(fv): Result<IFolderView, _> = sv.cast() else {
+                return 0;
+            };
+            let Ok(count) = fv.ItemCount(SVGIO_ALLVIEW) else {
+                return 0;
+            };
+
+            let mut pidls: Vec<*mut windows::Win32::UI::Shell::Common::ITEMIDLIST> = Vec::new();
+            let mut pts: Vec<POINT> = Vec::new();
+
+            for i in 0..count {
+                let Ok(pidl) = fv.Item(i) else {
+                    continue;
+                };
+                if pidl.is_null() {
+                    continue;
+                }
+                let key = desktop_pidl_key(pidl);
+                if let Some(&(tx, ty)) = target_map.get(key.as_str())
+                    && let Ok(cur) = fv.GetItemPosition(pidl)
+                    && ((cur.x - tx).abs() > 2 || (cur.y - ty).abs() > 2)
+                {
+                    pidls.push(pidl);
+                    pts.push(POINT { x: tx, y: ty });
+                } else {
+                    CoTaskMemFree(Some(pidl as *const _));
+                }
+            }
+
+            if !pidls.is_empty() {
+                let const_ptrs: Vec<*const windows::Win32::UI::Shell::Common::ITEMIDLIST> =
+                    pidls.iter().map(|&p| p as *const _).collect();
+                let flags = SVSI_POSITIONITEM.0 as u32;
+                if fv
+                    .SelectAndPositionItems(
+                        const_ptrs.len() as u32,
+                        const_ptrs.as_ptr(),
+                        Some(pts.as_ptr()),
+                        flags,
+                    )
+                    .is_ok()
+                {
+                    moved = const_ptrs.len();
+                } else {
+                    // Fallback: position individually in case one stale item rejects batch call
+                    for (&ptr, &pt) in const_ptrs.iter().zip(pts.iter()) {
+                        let one_item = [ptr];
+                        let one_pt = [pt];
+                        if fv
+                            .SelectAndPositionItems(
+                                1,
+                                one_item.as_ptr(),
+                                Some(one_pt.as_ptr()),
+                                flags,
+                            )
+                            .is_ok()
+                        {
+                            moved += 1;
+                        }
+                    }
+                }
+                for p in pidls {
+                    CoTaskMemFree(Some(p as *const _));
+                }
+            }
+        }
+        moved
+    }
+
+    /// Quiescence-verified Desktop icon restore for shutdown/crash recovery:
+    /// polls Explorer every 45ms up to `max_wait_ms`, restoring any displaced icons until
+    /// Explorer reports 3 consecutive zero-drift checks (~135ms of proven stability) rather
+    /// than relying on a blind fixed sleep!
+    pub fn restore_desktop_icon_layout_settled(
+        saved: &[(String, i32, i32)],
+        max_wait_ms: u64,
+    ) -> (usize, u32) {
+        if saved.is_empty() {
+            return (0, 0);
+        }
+        let start = std::time::Instant::now();
+        let mut total_restored = 0usize;
+        let mut checks = 0u32;
+        let mut stable_streak = 0u8;
+        loop {
+            let moved = Self::restore_desktop_icon_layout(saved);
+            checks += 1;
+            if moved > 0 {
+                total_restored += moved;
+                stable_streak = 0;
+            } else {
+                stable_streak += 1;
+                if stable_streak >= 3 {
+                    break;
+                }
+            }
+            if start.elapsed().as_millis() as u64 >= max_wait_ms {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(45));
+        }
+        (total_restored, checks)
+    }
+
+    /// Persists a crash-recovery Desktop icon snapshot to `%LOCALAPPDATA%\Zly\desktop_icons_backup.txt`
+    /// so even hard process termination (`TerminateProcess`) leaves an exact coordinate backup.
+    pub fn write_desktop_icon_backup_file(saved: &[(String, i32, i32)]) {
+        let Some(path) = desktop_icon_backup_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut body = String::with_capacity(saved.len() * 64);
+        for (k, x, y) in saved {
+            body.push_str(&format!("{x}|{y}|{k}\n"));
+        }
+        let _ = std::fs::write(path, body);
+    }
+
+    /// Reads any persisted crash-recovery Desktop icon backup file (if present).
+    pub fn read_desktop_icon_backup_file() -> Option<Vec<(String, i32, i32)>> {
+        let path = desktop_icon_backup_path()?;
+        let content = std::fs::read_to_string(path).ok()?;
+        let mut out = Vec::new();
+        for line in content.lines() {
+            let mut parts = line.splitn(3, '|');
+            if let (Some(xs), Some(ys), Some(key)) = (parts.next(), parts.next(), parts.next())
+                && let (Ok(x), Ok(y)) = (xs.parse::<i32>(), ys.parse::<i32>())
+                && !key.is_empty()
+            {
+                out.push((key.to_owned(), x, y));
+            }
+        }
+        if out.is_empty() { None } else { Some(out) }
+    }
+
+    /// Removes the crash-recovery backup file after a clean verified shutdown.
+    pub fn clear_desktop_icon_backup_file() {
+        if let Some(path) = desktop_icon_backup_path() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
     /// Opens Windows Recycle Bin cleanly.
     pub fn open_recycle_bin() {
         unsafe {
@@ -419,6 +719,34 @@ impl Win32Shell {
         out
     }
 
+}
+
+fn desktop_icon_backup_path() -> Option<PathBuf> {
+    std::env::var("LOCALAPPDATA")
+        .ok()
+        .map(|local| PathBuf::from(local).join("Zly").join("desktop_icons_backup.txt"))
+}
+
+pub(super) fn desktop_pidl_key(
+    pidl: *const windows::Win32::UI::Shell::Common::ITEMIDLIST,
+) -> String {
+    unsafe {
+        if let Ok(p) = SHGetNameFromIDList(pidl, SIGDN_DESKTOPABSOLUTEPARSING) {
+            let s = p.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(p.0 as *const _));
+            if !s.is_empty() {
+                return s.to_ascii_lowercase();
+            }
+        }
+        if let Ok(p) = SHGetNameFromIDList(pidl, SIGDN_NORMALDISPLAY) {
+            let s = p.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(p.0 as *const _));
+            if !s.is_empty() {
+                return s.to_ascii_lowercase();
+            }
+        }
+    }
+    String::new()
 }
 
 pub(super) fn find_desktop_listview_hwnd() -> Option<HWND> {

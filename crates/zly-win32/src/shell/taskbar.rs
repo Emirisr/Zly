@@ -184,9 +184,9 @@ impl Win32Shell {
         }
     }
 
-    /// Registers a real Win32 `ABE_BOTTOM` AppBar reservation for Zly's Floating Dock so
-    /// Windows `explorer.exe` ITSELF reserves the exact bottom strip cleanly (ZERO `SPI_SETWORKAREA`
-    /// tug-of-war / ZERO bouncing maximized windows!).
+    /// Registers or updates in-place a real Win32 `ABE_BOTTOM` AppBar reservation for Zly's Dock so
+    /// Windows `explorer.exe` reserves the exact bottom strip WITHOUT unregister/re-register work-area
+    /// flip-flopping (ZERO double desktop icon reflow / ZERO bouncing maximized windows!).
     pub fn register_bottom_appbar(
         hwnd_raw: isize,
         mon_x: i32,
@@ -198,7 +198,6 @@ impl Win32Shell {
         if hwnd_raw == 0 || reserve_h == 0 {
             return;
         }
-        Self::unregister_appbar(hwnd_raw);
         let hwnd = HWND(hwnd_raw as *mut _);
         let bottom = mon_y + mon_h as i32;
         let top = (bottom - reserve_h as i32).max(mon_y + 120);
@@ -215,6 +214,8 @@ impl Win32Shell {
             ..Default::default()
         };
         unsafe {
+            // `ABM_NEW` registers on first call and safely returns FALSE (no-op) if already registered,
+            // allowing `ABM_QUERYPOS` + `ABM_SETPOS` to update the height strictly in-place!
             let _ = SHAppBarMessage(ABM_NEW, &mut abd);
             let _ = SHAppBarMessage(ABM_QUERYPOS, &mut abd);
             abd.rc.bottom = bottom;
