@@ -1248,13 +1248,55 @@ impl ZlyApp {
                             self.state.settings.block_windows_snap_bar =
                                 !self.state.settings.block_windows_snap_bar;
                             save_settings(&self.state.settings);
-                            if self.state.settings.block_windows_snap_bar {
-                                self.guard.track_win_arranging();
-                                Win32Shell::set_win_arranging(false);
-                            } else {
-                                self.guard.restore_win_arranging_now();
+                            self.sync_os_shell_policy_live();
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::SetMissionControlStyle(mode) => {
+                            self.state.settings.mission_control_style = mode;
+                            save_settings(&self.state.settings);
+                            self.switcher_thumbs.clear();
+                            self.switcher_state.live_thumb_ok.clear();
+                            self.snap_assist_thumbs.clear();
+                            self.snap_assist_state.live_thumb_ok.clear();
+                            if self.switcher.as_ref().is_some_and(|w| w.visible) {
+                                self.layout_switcher_window();
                             }
                             self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleTopBarSnapZone => {
+                            self.state.settings.enable_topbar_snap_zone =
+                                !self.state.settings.enable_topbar_snap_zone;
+                            self.window_drag_hook
+                                .set_enabled(self.state.settings.enable_topbar_snap_zone);
+                            if !self.state.settings.enable_topbar_snap_zone {
+                                let _ = self.snap_overlay_state.finish_drag();
+                                if let Some(so) = &mut self.snap_overlay {
+                                    so.set_shown_no_activate(false);
+                                }
+                            }
+                            save_settings(&self.state.settings);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleSnapAssist => {
+                            self.state.settings.enable_snap_assist =
+                                !self.state.settings.enable_snap_assist;
+                            if !self.state.settings.enable_snap_assist {
+                                self.close_snap_assist();
+                            }
+                            save_settings(&self.state.settings);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleTouchpadGestures => {
+                            self.state.settings.enable_touchpad_gestures =
+                                !self.state.settings.enable_touchpad_gestures;
+                            self.touchpad_watcher
+                                .set_enabled(self.state.settings.enable_touchpad_gestures);
+                            save_settings(&self.state.settings);
+                            self.sync_os_shell_policy_live();
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::OpenMissionControl => {
+                            self.toggle_switcher();
                         }
                         SettingsWinAction::ToggleHideRecycleBin => {
                             let cur = Win32Shell::is_recycle_bin_hidden();

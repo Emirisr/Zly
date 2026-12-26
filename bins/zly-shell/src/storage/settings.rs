@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use super::persistence::save_settings;
 use super::theme::{
-    DockStyle, GlassMode, GpuPreference, PopoverStyleMode, RimOpticsPreset, RimOpticsScope,
-    SurfaceTheme, ThemePalette, TopBarOverflowStyle,
+    DockStyle, GlassMode, GpuPreference, MissionControlStyle, PopoverStyleMode, RimOpticsPreset,
+    RimOpticsScope, SurfaceTheme, ThemePalette, TopBarOverflowStyle,
 };
 
 #[derive(Debug, Clone)]
@@ -167,6 +167,14 @@ pub struct UserSettings {
     pub hide_native_taskbar: bool,
     /// Blocks Windows 11's top-of-screen Snap Bar drop-down when dragging windows near Top Bar.
     pub block_windows_snap_bar: bool,
+    /// Visual presentation of Zly Mission Control (`LivePreview` default vs `IconCards`).
+    pub mission_control_style: MissionControlStyle,
+    /// Enables Zly's Liquid TopBar Morph Snap Drop-Zone + Ghost Preview when dragging windows upward.
+    pub enable_topbar_snap_zone: bool,
+    /// Shows Zly's Quick Second-Window Picker (Snap Assist) in the remaining empty zone after snapping.
+    pub enable_snap_assist: bool,
+    /// Intercepts 3/4-finger Precision Touchpad swipes to drive Zly Mission Control & window switching.
+    pub enable_touchpad_gestures: bool,
     /// Applies unified Zly Theme Color to external captioned Windows apps' titlebars & borders (ZERO XAML popup touch!).
     pub style_external_windows: bool,
     /// Replaces Windows Desktop right-click with Zly's Liquid Glass Context Menu (Shift+RClick for Windows).
@@ -306,7 +314,11 @@ impl Default for UserSettings {
             show_dock: true,
             hide_native_taskbar: true,
             block_windows_snap_bar: true,
-            style_external_windows: true,
+            mission_control_style: MissionControlStyle::LivePreview,
+            enable_topbar_snap_zone: true,
+            enable_snap_assist: true,
+            enable_touchpad_gestures: true,
+            style_external_windows: false,
             enable_desktop_context_menu: true,
             enable_genie_animation: true,
             enable_zly_notifications: true,

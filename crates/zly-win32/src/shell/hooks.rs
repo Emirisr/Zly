@@ -53,7 +53,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    ANIMATIONINFO, CallNextHookEx, EVENT_SYSTEM_MINIMIZESTART, EnumWindows, FindWindowExW,
+    ANIMATIONINFO, CallNextHookEx, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
+    EVENT_SYSTEM_MOVESIZESTART, EnumWindows, FindWindowExW,
     FindWindowW, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW,
     GetForegroundWindow, GetMessageW, GetParent, GetWindowLongW, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, HHOOK, HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, MSG,
@@ -308,4 +309,106 @@ impl Win32Shell {
         }
     }
 
+    /// Spawns a 0.00% idle CPU pure Ring-3 `SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART..=END)`
+    /// watcher so Zly instantly knows when the user grabs or releases ANY external window!
+    pub fn spawn_window_drag_hook<F>(initial_enabled: bool, on_drag: F) -> WindowDragHook
+    where
+        F: Fn(WindowDragEvent) + Send + Sync + 'static,
+    {
+        let enabled = Arc::new(AtomicBool::new(initial_enabled));
+        let _ = DRAG_HOOK_STATE.set(WindowDragHookState {
+            enabled: Arc::clone(&enabled),
+            callback: Box::new(on_drag),
+        });
+        let thread_id = Arc::new(AtomicU32::new(0));
+        let tid_bg = Arc::clone(&thread_id);
+
+        std::thread::Builder::new()
+            .name("zly-window-drag-hook".into())
+            .spawn(move || unsafe {
+                tid_bg.store(GetCurrentThreadId(), Ordering::Release);
+                let hook = SetWinEventHook(
+                    EVENT_SYSTEM_MOVESIZESTART,
+                    EVENT_SYSTEM_MOVESIZEEND,
+                    None,
+                    Some(window_drag_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                );
+                if hook.is_invalid() {
+                    return;
+                }
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+                let _ = UnhookWinEvent(hook);
+            })
+            .ok();
+
+        WindowDragHook { thread_id, enabled }
+    }
+}
+
+/// Pure Ring-3 window move/resize lifecycle event from `SetWinEventHook`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowDragEvent {
+    Started(isize),
+    Ended(isize),
+}
+
+/// RAII handle for the global external window drag watcher (0.00% idle CPU).
+pub struct WindowDragHook {
+    thread_id: Arc<AtomicU32>,
+    enabled: Arc<AtomicBool>,
+}
+
+impl WindowDragHook {
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
+    }
+}
+
+impl Drop for WindowDragHook {
+    fn drop(&mut self) {
+        let tid = self.thread_id.load(Ordering::Acquire);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+struct WindowDragHookState {
+    enabled: Arc<AtomicBool>,
+    callback: Box<dyn Fn(WindowDragEvent) + Send + Sync>,
+}
+
+static DRAG_HOOK_STATE: std::sync::OnceLock<WindowDragHookState> = std::sync::OnceLock::new();
+
+unsafe extern "system" fn window_drag_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if id_object != 0 || hwnd.is_invalid() {
+        return;
+    }
+    if let Some(st) = DRAG_HOOK_STATE.get()
+        && st.enabled.load(Ordering::Acquire)
+    {
+        match event {
+            EVENT_SYSTEM_MOVESIZESTART => {
+                (st.callback)(WindowDragEvent::Started(hwnd.0 as isize));
+            }
+            EVENT_SYSTEM_MOVESIZEEND => {
+                (st.callback)(WindowDragEvent::Ended(hwnd.0 as isize));
+            }
+            _ => {}
+        }
+    }
 }

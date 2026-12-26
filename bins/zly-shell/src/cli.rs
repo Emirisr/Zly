@@ -28,6 +28,9 @@ pub struct CliOptions {
     pub screenshot_power: Option<PathBuf>,
     pub screenshot_overflow: Option<PathBuf>,
     pub overflow_style_override: Option<crate::storage::TopBarOverflowStyle>,
+    pub screenshot_snap: Option<PathBuf>,
+    pub mission_style_override: Option<crate::storage::MissionControlStyle>,
+    pub muted_preview: bool,
     pub screenshot_genie: Option<PathBuf>,
     pub genie_progress_override: f32,
     pub harmony_preview: bool,
@@ -53,6 +56,7 @@ impl CliOptions {
         let mut opts = Self {
             genie_progress_override: 0.55,
             harmony_preview: args.iter().any(|a| a == "--harmony-preview"),
+            muted_preview: args.iter().any(|a| a == "--muted-preview"),
             ..Self::default()
         };
 
@@ -127,6 +131,17 @@ impl CliOptions {
                     opts.screenshot_overflow = Some(PathBuf::from(&args[i + 1]));
                     i += 2;
                 }
+                "--screenshot-snap" if i + 1 < args.len() => {
+                    opts.screenshot_snap = Some(PathBuf::from(&args[i + 1]));
+                    i += 2;
+                }
+                "--mission-style" if i + 1 < args.len() => {
+                    opts.mission_style_override = Some(match args[i + 1].as_str() {
+                        "icons" | "1" => crate::storage::MissionControlStyle::IconCards,
+                        _ => crate::storage::MissionControlStyle::LivePreview,
+                    });
+                    i += 2;
+                }
                 "--overflow-style" if i + 1 < args.len() => {
                     opts.overflow_style_override = Some(match args[i + 1].as_str() {
                         "list" | "1" => crate::storage::TopBarOverflowStyle::DropdownList,
@@ -182,6 +197,7 @@ impl CliOptions {
                             Some(SettingsSection::DesktopMenuCustomize)
                         }
                         "dock" | "1" => Some(SettingsSection::Dock),
+                        "windows" | "snap" => Some(SettingsSection::WindowsSnap),
                         "notifications" | "notif" => Some(SettingsSection::Notifications),
                         "modules" | "topbar" | "2" => Some(SettingsSection::ModulesHub),
                         "hardware" => Some(SettingsSection::ModuleDetail(ModuleSubPage::Hardware)),
@@ -310,6 +326,9 @@ impl CliOptions {
         }
         if let Some(ps) = self.popover_style_override {
             settings.popover_style = ps;
+        }
+        if let Some(ms) = self.mission_style_override {
+            settings.mission_control_style = ms;
         }
     }
 }

@@ -7,7 +7,9 @@ use winit::dpi::PhysicalSize;
 use winit::keyboard::KeyCode;
 use winit::window::Window;
 use zly_gpu::{GlassRenderer, UiScene};
-use zly_win32::{HotkeyActionId, KeyChord, Win32Platform};
+use zly_win32::{
+    HotkeyActionId, KeyChord, TouchpadGesture, Win32Platform, WindowDragEvent,
+};
 
 /// Rounds a physical pixel dimension up to the nearest multiple of 4 (`ceil_to_4`).
 /// Prevents hybrid-GPU cross-adapter DX12/DirectComposition swapchain tile padding (e.g. `281 -> 284`)
@@ -39,6 +41,8 @@ pub(crate) enum WindowSlot {
     FpsPopover = 15,
     ClipboardPopover = 16,
     TopBarOverflow = 17,
+    SnapOverlay = 18,
+    SnapAssist = 19,
 }
 
 impl WindowSlot {
@@ -70,6 +74,8 @@ pub(crate) enum ZlyUserEvent {
         path: std::path::PathBuf,
     },
     CapturedNotification(zly_win32::CapturedNotification),
+    ExternalDrag(WindowDragEvent),
+    Touchpad(TouchpadGesture),
 }
 
 /// Active live 20x40 curved Pour-Into-Dock macOS Quartz Genie minimize animation.

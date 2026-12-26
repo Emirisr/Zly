@@ -20,6 +20,82 @@ pub struct CapturedFrame {
     /// Live sampled RGB of the active maximized app's bottom chrome (just above the Dock)
     /// for Zly's optional `Adaptive App Harmony` Dock shelf!
     pub bottom_app_rgb: [u8; 3],
+    /// Per-span `[x0_norm, x1_norm] -> [r, g, b]` colors for Split-Screen Multi-Zone App Harmony
+    /// (e.g. left half = File Explorer tone, right half = Antigravity IDE tone).
+    pub bottom_span_colors: Vec<([f32; 2], [u8; 3])>,
+}
+
+/// Samples a calm, desaturated chrome color strictly inside a horizontal normalized span
+/// `[x0_norm, x1_norm]` (`0.0..=1.0`) along that window's lower chrome band just above the Dock
+/// and its left/right side gutters — giving pixel-aligned split-color Dock harmony!
+pub(crate) fn sample_span_app_rgb(
+    rgba: &[u8],
+    cw: u32,
+    ch: u32,
+    x0_norm: f32,
+    x1_norm: f32,
+) -> [u8; 3] {
+    if cw < 32 || ch < 32 || x1_norm <= x0_norm + 0.02 {
+        return sample_bottom_app_rgb(rgba, cw, ch);
+    }
+    let sx0 = ((cw as f32 * x0_norm.clamp(0.0, 1.0)).round() as u32).min(cw - 1);
+    let sx1 = ((cw as f32 * x1_norm.clamp(0.0, 1.0)).round() as u32).clamp(sx0 + 1, cw - 1);
+    let sw = (sx1 - sx0).max(4);
+
+    let mut rs = Vec::with_capacity(192);
+    let mut gs = Vec::with_capacity(192);
+    let mut bs = Vec::with_capacity(192);
+    let mut push_px = |x: u32, y: u32| {
+        let i = ((y * cw + x) * 4) as usize;
+        if i + 2 < rgba.len() {
+            rs.push(rgba[i]);
+            gs.push(rgba[i + 1]);
+            bs.push(rgba[i + 2]);
+        }
+    };
+
+    // 1. Lower window chrome strip just above the Dock (`76%..88%` vertically across the span)
+    let by0 = ((ch as f32 * 0.78) as u32).clamp(1, ch - 2);
+    let by1 = ((ch as f32 * 0.87) as u32).clamp(by0, ch - 1);
+    let x_step = (sw / 16).max(1);
+    let mut x = sx0 + (sw / 12).max(1);
+    while x < sx1.saturating_sub((sw / 12).max(1)) {
+        push_px(x, by0);
+        push_px(x, (by0 + by1) / 2);
+        push_px(x, by1);
+        x += x_step;
+    }
+
+    // 2. Span's own left/right outer gutters (`22%..84%` vertically)
+    let y_start = ((ch as f32 * 0.22) as u32).clamp(1, ch - 2);
+    let y_end = ((ch as f32 * 0.84) as u32).clamp(y_start, ch - 1);
+    let y_step = ((y_end - y_start) / 20).max(1);
+    let lx = (sx0 + ((sw as f32 * 0.03) as u32).max(1)).min(sx1);
+    let rx = sx1.saturating_sub(((sw as f32 * 0.03) as u32).max(1)).max(sx0);
+    let mut y = y_start;
+    while y <= y_end {
+        push_px(lx, y);
+        push_px(rx, y);
+        y += y_step;
+    }
+
+    if rs.is_empty() {
+        return [0x14, 0x14, 0x18];
+    }
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    let mid = rs.len() / 2;
+    let r = rs[mid] as f32;
+    let g = gs[mid] as f32;
+    let b = bs[mid] as f32;
+    let luma = r * 0.299 + g * 0.587 + b * 0.114;
+    let keep_sat = 0.36;
+    [
+        (luma + (r - luma) * keep_sat).round().clamp(0.0, 255.0) as u8,
+        (luma + (g - luma) * keep_sat).round().clamp(0.0, 255.0) as u8,
+        (luma + (b - luma) * keep_sat).round().clamp(0.0, 255.0) as u8,
+    ]
 }
 
 /// Samples the active maximized app's TRUE UI theme/chrome color strictly from its outer side
@@ -101,6 +177,8 @@ struct SharedState {
     shutdown: AtomicBool,
     /// Visible Zly window rects `[x, y, w, h]` in physical screen coordinates.
     exclude_rects: Mutex<Vec<[i32; 4]>>,
+    /// Active bottom-edge full-coverage window spans `[x0_norm, x1_norm]` for split-color App Harmony.
+    harmony_spans: Mutex<Vec<[f32; 2]>>,
 }
 
 pub struct LiveBackdropWorker {
@@ -224,6 +302,7 @@ impl LiveBackdropWorker {
             active: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             exclude_rects: Mutex::new(Vec::new()),
+            harmony_spans: Mutex::new(Vec::new()),
         });
         let latest: Arc<Mutex<Option<CapturedFrame>>> = Arc::new(Mutex::new(None));
 
@@ -252,6 +331,19 @@ impl LiveBackdropWorker {
                             // Sample the active app's bottom chrome BEFORE inpainting Zly's own
                             // transparent Dock window bounds so we capture true app pixels!
                             let bottom_app_rgb = sample_bottom_app_rgb(&rgba, cw, ch);
+                            let spans = s_bg
+                                .harmony_spans
+                                .lock()
+                                .map(|g| g.clone())
+                                .unwrap_or_default();
+                            let bottom_span_colors: Vec<([f32; 2], [u8; 3])> = if spans.len() >= 2 {
+                                spans
+                                    .into_iter()
+                                    .map(|sp| (sp, sample_span_app_rgb(&rgba, cw, ch, sp[0], sp[1])))
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
                             let rects = s_bg
                                 .exclude_rects
                                 .lock()
@@ -266,6 +358,7 @@ impl LiveBackdropWorker {
                                     height: ch,
                                     rgba,
                                     bottom_app_rgb,
+                                    bottom_span_colors,
                                 });
                             }
                         }
@@ -289,6 +382,12 @@ impl LiveBackdropWorker {
     pub fn update_exclude_rects(&self, rects: Vec<[i32; 4]>) {
         if let Ok(mut g) = self.state.exclude_rects.lock() {
             *g = rects;
+        }
+    }
+
+    pub fn update_harmony_spans(&self, spans: Vec<[f32; 2]>) {
+        if let Ok(mut g) = self.state.harmony_spans.lock() {
+            *g = spans;
         }
     }
 

@@ -97,6 +97,29 @@ impl ZlyApp {
         self.state.mon_pos_phys = [metrics.mon_x, metrics.mon_y];
         self.state.mon_size_phys = [metrics.mon_w, metrics.mon_h];
 
+        // 3A: If Snap Bar or Precision Touchpad HKCU policy needs a `twinui.dll` reload, raise
+        // an ultra-fast (~10ms) Freeze-Frame Curtain BEFORE exiting Explorer AND run the
+        // controlled `explorer.exe` restart in PARALLEL while our DX12 GPU core + 20 windows
+        // initialize on the main thread!
+        let disable_snap = self.state.settings.block_windows_snap_bar;
+        let disable_tp = self.state.settings.enable_touchpad_gestures;
+        let need_explorer_refresh = (disable_snap || disable_tp)
+            && self
+                .guard
+                .prepare_os_shell_policy_change(disable_snap, disable_tp);
+        let startup_curtain = if need_explorer_refresh {
+            zly_win32::DesktopTransitionCurtain::capture_and_show()
+        } else {
+            None
+        };
+        let explorer_refresh_thread = if need_explorer_refresh {
+            Some(std::thread::spawn(
+                Win32Shell::restart_explorer_preserving_folders,
+            ))
+        } else {
+            None
+        };
+
         // 1. Create Primary Spotlight Window (skip_taskbar + no_redirection_bitmap = native OS overlay!)
         let spot_attrs = Window::default_attributes()
             .with_title("Zly")
@@ -664,6 +687,64 @@ impl ZlyApp {
             [metrics.mon_x + 200, metrics.mon_y + tb_h_phys as i32 + 6],
         );
 
+        // 4p. Fullscreen Click-Through Liquid TopBar Morph Snap Bar + Ghost Preview Overlay (slot 18)
+        let so_attrs = Window::default_attributes()
+            .with_title("Zly Snap Overlay")
+            .with_inner_size(PhysicalSize::new(metrics.mon_w, metrics.mon_h))
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_visible(false)
+            .with_resizable(false)
+            .with_skip_taskbar(true)
+            .with_no_redirection_bitmap(true);
+        let so_win = Arc::new(
+            event_loop
+                .create_window(so_attrs)
+                .expect("create snap overlay window"),
+        );
+        so_win.set_outer_position(PhysicalPosition::new(metrics.mon_x, metrics.mon_y));
+        let so_hwnd = extract_hwnd(&so_win);
+        Win32Shell::configure_shell_overlay_window(so_hwnd, true);
+        Win32Shell::set_click_through(so_hwnd, true);
+        let mut so_bundle = create_window_surface(
+            &core,
+            WindowSlot::SnapOverlay.index(),
+            so_win,
+            so_hwnd,
+            [metrics.mon_x, metrics.mon_y],
+        );
+
+        // 4q. Interactive Quick Second-Window Picker / Zly Snap Assist Window (slot 19)
+        let sa_w_phys = align_up_4((520.0 * sf).round() as u32);
+        let sa_h_phys = align_up_4((380.0 * sf).round() as u32);
+        let sa_attrs = Window::default_attributes()
+            .with_title("Zly Snap Assist")
+            .with_inner_size(PhysicalSize::new(sa_w_phys, sa_h_phys))
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_visible(false)
+            .with_resizable(false)
+            .with_skip_taskbar(true)
+            .with_no_redirection_bitmap(true);
+        let sa_win = Arc::new(
+            event_loop
+                .create_window(sa_attrs)
+                .expect("create snap assist window"),
+        );
+        let sa_hwnd = extract_hwnd(&sa_win);
+        Win32Shell::configure_shell_overlay_window(sa_hwnd, false);
+        let sa_bundle = create_window_surface(
+            &core,
+            WindowSlot::SnapAssist.index(),
+            sa_win,
+            sa_hwnd,
+            [metrics.mon_x + 200, metrics.mon_y + 80],
+        );
+
+        // Bind live zero-copy DWM thumbnail hosts to Mission Control & Snap Assist HWNDs
+        self.switcher_thumbs.set_dest_hwnd(sw_hwnd);
+        self.snap_assist_thumbs.set_dest_hwnd(sa_hwnd);
+
         // 5. Seed initial live behind-monitor backdrop ONCE into the single shared `GlassRenderer`!
         let seed_backdrop = zly_win32::LiveBackdropCapturer::new()
             .and_then(|mut cap| {
@@ -683,6 +764,7 @@ impl ZlyApp {
         let zly_hwnds = [
             spot_hwnd, tb_hwnd, dock_hwnd, dm_hwnd, cc_hwnd, sw_hwnd, ctx_hwnd, wc_hwnd, go_hwnd,
             notif_hwnd, swin_hwnd, np_hwnd, ap_hwnd, hp_hwnd, pm_hwnd, fp_hwnd, cp_hwnd, ov_hwnd,
+            so_hwnd, sa_hwnd,
         ];
         self.topbar_state.active_app = Win32Shell::foreground_app_name(&zly_hwnds);
         self.topbar_state.status = Win32Shell::system_status();
@@ -712,11 +794,14 @@ impl ZlyApp {
             self.dock_state.set_app_harmony_color(rgb);
             self.dock_state.app_harmony_rgb = [rgb[0] as f32, rgb[1] as f32, rgb[2] as f32];
         }
-        if self.state.settings.dock_app_harmony
-            && Win32Shell::is_external_window_maximized(&zly_hwnds)
-        {
-            self.dock_state.set_app_harmony_active(true);
-            self.dock_state.app_harmony_mix = 1.0;
+        if self.state.settings.dock_app_harmony {
+            let init_spans = Win32Shell::bottom_app_harmony_spans(&zly_hwnds);
+            let any_max = !init_spans.is_empty();
+            self.state.backdrop_worker.update_harmony_spans(init_spans);
+            if any_max {
+                self.dock_state.set_app_harmony_active(true);
+                self.dock_state.app_harmony_mix = 1.0;
+            }
         }
 
         // Render Frame 1 offscreen on active windows, THEN uncloak & show -> ZERO startup white flash!
@@ -756,10 +841,6 @@ impl ZlyApp {
         Win32Shell::set_window_round_hit_region(dock_hwnd, Some(init_rgn));
         self.dock_hit_region = Some(Some(init_rgn));
 
-        if self.state.settings.block_windows_snap_bar {
-            self.guard.track_win_arranging();
-            Win32Shell::set_win_arranging(false);
-        }
         if self.state.settings.enable_zly_notifications
             && self.state.settings.suppress_windows_native_toasts
         {
@@ -772,6 +853,21 @@ impl ZlyApp {
         if self.state.settings.enable_genie_animation {
             self.guard.track_min_animate();
             Win32Shell::set_min_animate(false);
+        }
+
+        // Join the parallel Explorer refresh thread BEFORE touching desktop icons, hiding the
+        // fresh Shell_TrayWnd, or registering AppBars (by now GPU init overlapped ~200–300ms!).
+        if let Some(handle) = explorer_refresh_thread
+            && let Ok(rep) = handle.join()
+            && crate::diag::is_enabled()
+        {
+            crate::diag::log(
+                "EXPLORER_SYNC_STARTUP",
+                &format!(
+                    "restarted={} saved_folders={} reopened={} elapsed_ms={}",
+                    rep.restarted, rep.saved_folders, rep.reopened_folders, rep.elapsed_ms
+                ),
+            );
         }
 
         crate::diag::log_desktop_checkpoint("STARTUP_BASELINE");
@@ -861,6 +957,14 @@ impl ZlyApp {
             metrics.mon_h,
         );
         go_bundle.pos_phys = [metrics.mon_x, metrics.mon_y];
+        Win32Shell::set_overlay_bounds(
+            so_hwnd,
+            metrics.mon_x,
+            metrics.mon_y,
+            metrics.mon_w,
+            metrics.mon_h,
+        );
+        so_bundle.pos_phys = [metrics.mon_x, metrics.mon_y];
 
         // Immediately shift any already-open window whose titlebar was at `y = 0` cleanly below Top Bar!
         if self.state.settings.show_topbar {
@@ -900,10 +1004,16 @@ impl ZlyApp {
         self.fps_pop = Some(fp_bundle);
         self.clip_pop = Some(cp_bundle);
         self.overflow_pop = Some(ov_bundle);
+        self.snap_overlay = Some(so_bundle);
+        self.snap_assist = Some(sa_bundle);
         if self.start_with_settings_open {
             self.show_settings_window();
         }
         self.sync_backdrop_exclude_rects();
+        // Smoothly crossfade out the freeze-frame transition curtain now that TopBar & Dock are live!
+        if let Some(curtain) = startup_curtain {
+            curtain.fade_out_and_close(130);
+        }
     }
 
 }

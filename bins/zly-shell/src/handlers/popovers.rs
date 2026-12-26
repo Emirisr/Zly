@@ -1074,9 +1074,7 @@ impl ZlyApp {
     pub(crate) fn handle_switcher_event(&mut self, event: WindowEvent) {
         match event {
             WindowEvent::Focused(false) => {
-                if let Some(sw) = &mut self.switcher {
-                    sw.set_shown(false);
-                }
+                self.close_switcher();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some(sw) = &self.switcher {
@@ -1101,9 +1099,7 @@ impl ZlyApp {
                 if let Some(act) = self.switcher_state.hit_test(lx, ly) {
                     match act {
                         SwitcherAction::FocusApp(hwnd) => {
-                            if let Some(sw) = &mut self.switcher {
-                                sw.set_shown(false);
-                            }
+                            self.close_switcher();
                             Win32Shell::focus_or_toggle_window(hwnd);
                         }
                         SwitcherAction::CloseApp(hwnd) => {
@@ -1112,6 +1108,7 @@ impl ZlyApp {
                             if self.switcher_state.selected >= self.switcher_state.apps.len() {
                                 self.switcher_state.selected = 0;
                             }
+                            self.layout_switcher_window();
                             self.switcher_dirty = true;
                         }
                         SwitcherAction::TileAllBsp => {
@@ -1120,49 +1117,53 @@ impl ZlyApp {
                                 .as_ref()
                                 .map(|s| s.window.scale_factor() as f32)
                                 .unwrap_or(1.5);
-                            if let Some(sw) = &mut self.switcher {
-                                sw.set_shown(false);
-                            }
+                            self.close_switcher();
                             let hwnds = self.all_zly_hwnds();
                             Win32Shell::tile_windows_bsp(&hwnds, (10.0 * sf).round() as i32);
                         }
                         SwitcherAction::SnapSelected(mode) => {
-                            let sf = self
-                                .switcher
-                                .as_ref()
-                                .map(|s| s.window.scale_factor() as f32)
-                                .unwrap_or(1.5);
                             let target = self
                                 .switcher_state
                                 .selected_hwnd()
                                 .or((self.last_external_fg_hwnd != 0)
                                     .then_some(self.last_external_fg_hwnd));
-                            if let Some(sw) = &mut self.switcher {
-                                sw.set_shown(false);
-                            }
+                            self.close_switcher();
                             if let Some(hwnd) = target {
-                                Win32Shell::snap_window(hwnd, mode, (10.0 * sf).round() as i32);
+                                Win32Shell::snap_window(hwnd, mode, 0);
+                                if let Some(companion) = mode.companion_zone() {
+                                    self.open_snap_assist(companion, hwnd);
+                                }
+                                self.recheck_dock_harmony_now(None);
                             }
                         }
                         SwitcherAction::MinimizeAll => {
-                            if let Some(sw) = &mut self.switcher {
-                                sw.set_shown(false);
-                            }
+                            self.close_switcher();
                             let hwnds = self.all_zly_hwnds();
                             Win32Shell::minimize_all_user_windows(&hwnds);
+                        }
+                        SwitcherAction::SetStyle(style) => {
+                            if self.state.settings.mission_control_style != style {
+                                self.state.settings.mission_control_style = style;
+                                save_settings(&self.state.settings);
+                                self.switcher_thumbs.clear();
+                                self.switcher_state.live_thumb_ok.clear();
+                                self.layout_switcher_window();
+                                self.mark_all_dirty();
+                            }
                         }
                     }
                 }
             }
             WindowEvent::KeyboardInput {
+                event: KeyEvent { logical_key: Key::Named(NamedKey::Escape), state: ElementState::Pressed, .. },
+                ..
+            } => {
+                self.close_switcher();
+            }
+            WindowEvent::KeyboardInput {
                 event: KeyEvent { logical_key, state: ElementState::Pressed, .. },
                 ..
             } => match logical_key {
-                Key::Named(NamedKey::Escape) => {
-                    if let Some(sw) = &mut self.switcher {
-                        sw.set_shown(false);
-                    }
-                }
                 Key::Named(NamedKey::ArrowRight) | Key::Named(NamedKey::Tab) => {
                     self.switcher_state.step_selection(1);
                     self.switcher_dirty = true;
@@ -1173,9 +1174,7 @@ impl ZlyApp {
                 }
                 Key::Named(NamedKey::Enter) => {
                     if let Some(hwnd) = self.switcher_state.selected_hwnd() {
-                        if let Some(sw) = &mut self.switcher {
-                            sw.set_shown(false);
-                        }
+                        self.close_switcher();
                         Win32Shell::focus_or_toggle_window(hwnd);
                     }
                 }
@@ -1184,17 +1183,17 @@ impl ZlyApp {
             WindowEvent::Resized(new_size) => {
                 if let (Some(core), Some(sw)) = (&self.gpu_core, &mut self.switcher) {
                     if sw.handle_resize(core, new_size) {
+                        let sf = sw.window.scale_factor() as f32;
+                        self.switcher_state.width_log = new_size.width as f32 / sf;
+                        self.switcher_state.height_log = new_size.height as f32 / sf;
                         self.switcher_dirty = true;
                     }
                 }
                 self.sync_backdrop_exclude_rects();
             }
             WindowEvent::ScaleFactorChanged { .. } => {
-                if let (Some(core), Some(sw)) = (&self.gpu_core, &mut self.switcher) {
-                    let sz = sw.window.inner_size();
-                    sw.handle_resize(core, sz);
-                    self.switcher_dirty = true;
-                }
+                self.layout_switcher_window();
+                self.switcher_dirty = true;
             }
             WindowEvent::RedrawRequested => {
                 if let (Some(core), Some(sw)) = (&mut self.gpu_core, &mut self.switcher) {
@@ -1213,7 +1212,159 @@ impl ZlyApp {
                         &mut sw.scene,
                     );
                     sw.render_and_present(core);
-                    self.switcher_dirty = false;
+                    // Sync zero-copy live 60-240Hz DWM thumbnails inside the rendered preview slots!
+                    let live_ok = if sw.visible
+                        && self.state.settings.mission_control_style
+                            == crate::storage::MissionControlStyle::LivePreview
+                    {
+                        self.switcher_thumbs
+                            .sync(&self.switcher_state.live_thumb_placements)
+                    } else {
+                        self.switcher_thumbs.clear();
+                        Vec::new()
+                    };
+                    if live_ok != self.switcher_state.live_thumb_ok {
+                        self.switcher_state.live_thumb_ok = live_ok;
+                        self.switcher_dirty = true;
+                        sw.window.request_redraw();
+                    } else {
+                        self.switcher_dirty = false;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn handle_snap_overlay_event(&mut self, event: WindowEvent) {
+        match event {
+            WindowEvent::Resized(new_size) => {
+                if let (Some(core), Some(so)) = (&self.gpu_core, &mut self.snap_overlay)
+                    && so.handle_resize(core, new_size)
+                {
+                    self.snap_overlay_dirty = true;
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                if let (Some(core), Some(so)) = (&mut self.gpu_core, &mut self.snap_overlay) {
+                    let sf = so.window.scale_factor() as f32;
+                    let mon_w_log = so.size_phys[0] as f32 / sf;
+                    let mon_h_log = so.size_phys[1] as f32 / sf;
+                    let t = self.state.start_time.elapsed().as_secs_f32();
+                    self.snap_overlay_state.build_scene(
+                        mon_w_log,
+                        mon_h_log,
+                        sf,
+                        &self.state.settings,
+                        core.dcomp_supported,
+                        t,
+                        &mut so.scene,
+                    );
+                    so.render_and_present(core);
+                    self.snap_overlay_dirty = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn handle_snap_assist_event(&mut self, event: WindowEvent) {
+        use crate::snap_overlay::SnapAssistAction;
+        match event {
+            WindowEvent::Focused(false) => {
+                self.close_snap_assist();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some(sa) = &self.snap_assist {
+                    let sf = sa.window.scale_factor() as f32;
+                    self.snap_assist_state.cursor_log =
+                        [position.x as f32 / sf, position.y as f32 / sf];
+                    self.snap_assist_state.hovered = true;
+                    self.snap_assist_dirty = true;
+                    sa.window.request_redraw();
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.snap_assist_state.hovered = false;
+                self.snap_assist_dirty = true;
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let [lx, ly] = self.snap_assist_state.cursor_log;
+                if let Some(act) = self.snap_assist_state.hit_test(lx, ly) {
+                    match act {
+                        SnapAssistAction::PickWindow(hwnd) => {
+                            let zone = self.snap_assist_state.target_zone;
+                            self.close_snap_assist();
+                            Win32Shell::snap_window(hwnd, zone, 0);
+                            self.recheck_dock_harmony_now(None);
+                        }
+                        SnapAssistAction::Dismiss => {
+                            self.close_snap_assist();
+                        }
+                    }
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        logical_key: Key::Named(NamedKey::Escape),
+                        state: ElementState::Pressed,
+                        ..
+                    },
+                ..
+            } => {
+                self.close_snap_assist();
+            }
+            WindowEvent::Resized(new_size) => {
+                if let (Some(core), Some(sa)) = (&self.gpu_core, &mut self.snap_assist)
+                    && sa.handle_resize(core, new_size)
+                {
+                    let sf = sa.window.scale_factor() as f32;
+                    self.snap_assist_state.width_log = new_size.width as f32 / sf;
+                    self.snap_assist_state.height_log = new_size.height as f32 / sf;
+                    self.snap_assist_dirty = true;
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                if let (Some(core), Some(sa)) = (&mut self.gpu_core, &mut self.snap_assist) {
+                    let sf = sa.window.scale_factor() as f32;
+                    let metrics = Win32Shell::primary_monitor_metrics();
+                    let norm = Self::win_rect_norm_for(sa.pos_phys, sa.size_phys, metrics);
+                    let t = self.state.start_time.elapsed().as_secs_f32();
+                    self.snap_assist_state.build_scene(
+                        &core.renderer,
+                        &mut self.state.icon_loader,
+                        sf,
+                        &self.state.settings,
+                        norm,
+                        core.dcomp_supported,
+                        t,
+                        self.snap_assist_scale.value,
+                        self.snap_assist_opacity.value,
+                        &mut sa.scene,
+                    );
+                    sa.render_and_present(core);
+                    let live_ok = if sa.visible
+                        && self.state.settings.mission_control_style
+                            == crate::storage::MissionControlStyle::LivePreview
+                    {
+                        self.snap_assist_thumbs
+                            .sync(&self.snap_assist_state.live_thumb_placements)
+                    } else {
+                        self.snap_assist_thumbs.clear();
+                        Vec::new()
+                    };
+                    if live_ok != self.snap_assist_state.live_thumb_ok {
+                        self.snap_assist_state.live_thumb_ok = live_ok;
+                        self.snap_assist_dirty = true;
+                        sa.window.request_redraw();
+                    } else {
+                        self.snap_assist_dirty = false;
+                    }
                 }
             }
             _ => {}

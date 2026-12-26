@@ -16,8 +16,8 @@ use zly_win32::{HotkeyActionId, HotkeyBinding, KeyChord, PingMonitor};
 
 use crate::icons::AsyncIconLoader;
 use crate::storage::{
-    ContextMenuScope, CustomAppSlot, DockStyle, PopoverStyleMode, RimOpticsPreset, RimOpticsScope,
-    SurfaceTheme, ThemePalette, TopBarOverflowStyle, UserSettings,
+    ContextMenuScope, CustomAppSlot, DockStyle, MissionControlStyle, PopoverStyleMode,
+    RimOpticsPreset, RimOpticsScope, SurfaceTheme, ThemePalette, TopBarOverflowStyle, UserSettings,
 };
 use crate::ui_kit::{HitBox, slider_frac as kit_slider_frac};
 
@@ -138,6 +138,7 @@ pub enum SettingsSection {
     RimOptics,
     PopoverAppearance,
     Dock,
+    WindowsSnap,
     Notifications,
     ModulesHub,
     ModuleDetail(ModuleSubPage),
@@ -147,9 +148,10 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const SIDEBAR: [(SettingsSection, &'static str, u32); 6] = [
+    pub const SIDEBAR: [(SettingsSection, &'static str, u32); 7] = [
         (Self::Appearance, "Appearance", 20),
         (Self::Dock, "Dock & Taskbar", 3),
+        (Self::WindowsSnap, "Windows & Snap", 21),
         (Self::Notifications, "Notifications", 43),
         (Self::ModulesHub, "Modules", 25),
         (Self::Shortcuts, "Shortcuts", 35),
@@ -171,6 +173,7 @@ impl SettingsSection {
             Self::RimOptics => "Appearance  ›  Edge Reflection & Refraction".to_owned(),
             Self::PopoverAppearance => "Appearance  ›  Popovers & Menus Theme".to_owned(),
             Self::Dock => "Dock & Taskbar".to_owned(),
+            Self::WindowsSnap => "Windows, Snap & Gestures".to_owned(),
             Self::Notifications => "Notifications & Banners".to_owned(),
             Self::ModulesHub => "Modules Hub".to_owned(),
             Self::ModuleDetail(sub) => format!("Modules  ›  {}", sub.title()),
@@ -350,6 +353,11 @@ pub enum SettingsWinAction {
     ToggleDesktopMenu,
     ToggleGenieAnim,
     ToggleBlockSnapBar,
+    SetMissionControlStyle(MissionControlStyle),
+    ToggleTopBarSnapZone,
+    ToggleSnapAssist,
+    ToggleTouchpadGestures,
+    OpenMissionControl,
     ToggleHideRecycleBin,
     ToggleZlyNotifications,
     ToggleSuppressWindowsToasts,
@@ -1592,6 +1600,94 @@ impl SettingsWindowState {
             }
             SettingsSection::Shortcuts => {
                 self.build_shortcuts_page(scene, s, pal, card_a, bdr, hotkeys, cx, y0, cw, half, col_gap);
+            }
+            SettingsSection::WindowsSnap => {
+                let mut y = y0;
+                self.draw_section_lbl(scene, s, cx, y, "MISSION CONTROL VIEW STYLE");
+                y += 18.0;
+                for (i, mode) in MissionControlStyle::ALL.into_iter().enumerate() {
+                    let bx = cx + i as f32 * (half + col_gap);
+                    let active = settings.mission_control_style == mode;
+                    let lbl = match mode {
+                        MissionControlStyle::LivePreview => "Live Preview (Default · 60-240Hz)",
+                        MissionControlStyle::IconCards => "Icon Cards (Ultra-Fast · Minimal RAM)",
+                    };
+                    self.draw_small_pill(
+                        scene,
+                        s,
+                        pal,
+                        bdr,
+                        bx,
+                        y,
+                        half,
+                        34.0,
+                        lbl,
+                        active,
+                        SettingsWinAction::SetMissionControlStyle(mode),
+                    );
+                }
+                y += 50.0;
+                self.draw_section_lbl(scene, s, cx, y, "TOP BAR LIQUID SNAP & TOUCHPAD GESTURES");
+                y += 18.0;
+                let items = [
+                    (
+                        "Liquid TopBar Snap Bar",
+                        "Flows down to cursor when dragging windows up",
+                        settings.enable_topbar_snap_zone,
+                        SettingsWinAction::ToggleTopBarSnapZone,
+                    ),
+                    (
+                        "Zly Quick Snap Assist",
+                        "Pick a 2nd window inside the remaining zone",
+                        settings.enable_snap_assist,
+                        SettingsWinAction::ToggleSnapAssist,
+                    ),
+                    (
+                        "Block Windows Grey Snap Bar",
+                        "Hides Windows 11 top snap pill cleanly",
+                        settings.block_windows_snap_bar,
+                        SettingsWinAction::ToggleBlockSnapBar,
+                    ),
+                    (
+                        "3/4-Finger Touchpad Gestures",
+                        "Swipe up: Mission Control · Left/Right: switch",
+                        settings.enable_touchpad_gestures,
+                        SettingsWinAction::ToggleTouchpadGestures,
+                    ),
+                    (
+                        "Show 'Windows' on Top Bar",
+                        "Quick access button beside Settings",
+                        settings.show_topbar_switcher,
+                        SettingsWinAction::ToggleTopBarSwitcher,
+                    ),
+                    (
+                        "Global macOS Genie Minimize",
+                        "20x40 Quartz funnel on every app",
+                        settings.enable_genie_animation,
+                        SettingsWinAction::ToggleGenieAnim,
+                    ),
+                ];
+                for (i, (t, sub, on, act)) in items.into_iter().enumerate() {
+                    let col = i % 2;
+                    let row = i / 2;
+                    let tx = cx + col as f32 * (half + col_gap);
+                    let ty = y + row as f32 * 58.0;
+                    self.draw_toggle_card(scene, s, pal, card_a, bdr, tx, ty, half, t, sub, on, act);
+                }
+                y += 3.0 * 58.0 + 16.0;
+                self.draw_action_btn(
+                    scene,
+                    s,
+                    pal,
+                    card_a,
+                    bdr,
+                    cx,
+                    y,
+                    half,
+                    34.0,
+                    "Open Mission Control Now",
+                    SettingsWinAction::OpenMissionControl,
+                );
             }
             SettingsSection::System => {
                 let mut y = y0;

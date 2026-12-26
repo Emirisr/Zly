@@ -132,6 +132,9 @@ pub struct TopBarState {
     pub inline_page_count: usize,
     pager_anim_start: f32,
     pager_slide_dir: f32,
+    /// When `true`, suppresses Top Bar's bottom 1px hairline while the Liquid Snap Droplet is open
+    /// so TopBar never needs per-frame redraws during 144Hz horizontal drag tracking!
+    pub snap_drop_active: bool,
 }
 
 impl TopBarState {
@@ -174,6 +177,7 @@ impl TopBarState {
             inline_page_count: 1,
             pager_anim_start: -10.0,
             pager_slide_dir: 1.0,
+            snap_drop_active: false,
         }
     }
 
@@ -271,33 +275,41 @@ impl TopBarState {
             scene.quads.push(UiQuad::backdrop_preview(w, h));
         }
 
-        // Pure calm flat Top Bar surface (strictly single-tone matte/smoked — zero gradients!)
-        scene.quads.push(UiQuad::squircle(
-            0.0,
-            0.0,
-            w,
-            h,
-            0.0,
-            srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
-            [0.0; 4],
-            0.0,
-            if glass_mix > 0.005 { 1.0 } else { 0.0 },
-        ));
-        scene.quads.push(UiQuad::squircle(
-            0.0,
-            h - 1.0 * s,
-            w,
-            1.0 * s,
-            0.0,
-            if glass_mix > 0.12 {
+        // Pure calm flat Top Bar surface (strictly single-tone matte/smoked — zero gradients!).
+        // Extend height by +2px and clip strictly at `[0, 0, w, h]` so row `y = h - 1` keeps
+        // `shape_alpha = 1.000` (ZERO bottom AA fade gap) while NEVER spilling into `y >= h`!
+        scene.quads.push(
+            UiQuad::squircle(
+                0.0,
+                0.0,
+                w,
+                h + 2.0 * s,
+                0.0,
+                srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
+                [0.0; 4],
+                0.0,
+                if glass_mix > 0.005 { 1.0 } else { 0.0 },
+            )
+            .with_clip([0.0, 0.0, w, h]),
+        );
+        if !self.snap_drop_active {
+            let hairline_col = if glass_mix > 0.12 {
                 srgb_rgba(0xFF, 0xFF, 0xFF, 0.10)
             } else {
                 srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 0.90)
-            },
-            [0.0; 4],
-            0.0,
-            0.0,
-        ));
+            };
+            scene.quads.push(UiQuad::squircle(
+                0.0,
+                h - 1.0 * s,
+                w,
+                1.0 * s,
+                0.0,
+                hairline_col,
+                [0.0; 4],
+                0.0,
+                0.0,
+            ));
+        }
 
         // === LEFT CLUSTER ===
         let mut x_log = 8.0f32;
@@ -682,12 +694,13 @@ impl TopBarState {
             rx -= 3.0;
         }
 
-        // 5. Audio Volume Icon
+        // 5. Audio Volume Icon (clean muted speaker glyph — ZERO persistent framed box when muted!)
         if settings.show_topbar_volume {
-            let glyph = if self.volume_muted || self.volume_pct == 0 { 18 } else { 17 };
+            let is_muted = self.volume_muted || self.volume_pct == 0;
+            let glyph = if is_muted { 18 } else { 17 };
             rx = self.push_icon_btn(
                 scene, s, pal, glass_mix, hov_fill_a, hov_bdr, rx, 26.0, glyph,
-                self.volume_muted, TopBarAction::ToggleAudioPopover, FULL_CLIP, 1.0,
+                false, TopBarAction::ToggleAudioPopover, FULL_CLIP, if is_muted { 0.72 } else { 1.0 },
             ) - 2.0;
         }
 

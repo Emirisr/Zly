@@ -955,46 +955,6 @@ impl Win32Shell {
         any_ok
     }
 
-    /// Reads whether Windows Snap Bar flyout is enabled (NEVER touches `SPI_SETWINARRANGING`
-    /// because disabling `SPI_SETWINARRANGING` freezes dragging maximized windows!).
-    pub fn get_win_arranging() -> bool {
-        true
-    }
-
-    /// Toggles ONLY the Windows 11 top-of-screen Snap Bar flyout (`HKCU\...\Advanced\EnableSnapBar`)
-    /// without EVER touching `SPI_SETWINARRANGING` (so dragging maximized windows ALWAYS works!).
-    pub fn set_win_arranging(enabled: bool) {
-        unsafe {
-            let mut hkey = windows::Win32::System::Registry::HKEY::default();
-            if RegCreateKeyW(
-                HKEY_CURRENT_USER,
-                w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"),
-                &mut hkey,
-            )
-            .is_ok()
-            {
-                let v: u32 = if enabled { 1 } else { 0 };
-                let _ = RegSetValueExW(
-                    hkey,
-                    w!("EnableSnapBar"),
-                    Some(0),
-                    REG_DWORD,
-                    Some(&v.to_le_bytes()),
-                );
-                let _ = RegCloseKey(hkey);
-                let _ = SendMessageTimeoutW(
-                    HWND_BROADCAST,
-                    WM_SETTINGCHANGE,
-                    WPARAM(0),
-                    LPARAM(w!("TraySettings").as_ptr() as isize),
-                    SMTO_ABORTIFHUNG,
-                    150,
-                    None,
-                );
-            }
-        }
-    }
-
     /// Reads whether native Windows 11 bottom-right toast banners are enabled (`NOC_GLOBAL_SETTING_TOASTS_ENABLED`).
     pub fn get_windows_toasts_enabled() -> bool {
         unsafe {

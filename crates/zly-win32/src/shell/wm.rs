@@ -103,7 +103,23 @@ impl Win32Shell {
     /// Returns `true` when an external user app window is currently maximized (or fills the screen
     /// width down toward the Dock) — drives Zly's optional `Adaptive App Harmony` Dock shelf!
     pub fn is_external_window_maximized(exclude_hwnds: &[isize]) -> bool {
+        !Self::bottom_app_harmony_spans(exclude_hwnds).is_empty()
+    }
+
+    /// Computes normalized `[x0, x1]` (`0.0..=1.0`) horizontal spans along the bottom edge of the
+    /// primary monitor work area whenever visible user windows achieve full coverage — either a
+    /// single maximized window (`[[0.0, 1.0]]`) OR snapped side-by-side / multi-column windows
+    /// covering >= 88% of the monitor width (`[[0.0, 0.5], [0.5, 1.0]]`, 65/35, thirds, etc.).
+    /// Enables pixel-aligned multi-zone Split-Color Adaptive App Harmony behind Zly's Dock!
+    pub fn bottom_app_harmony_spans(exclude_hwnds: &[isize]) -> Vec<[f32; 2]> {
         let metrics = Self::primary_monitor_metrics();
+        let mon_w = metrics.mon_w.max(1) as f32;
+        let wy = metrics.work_y;
+        let ww = metrics.work_w as i32;
+        let wh = metrics.work_h as i32;
+        if ww <= 0 || wh <= 0 {
+            return Vec::new();
+        }
         let is_shell_or_desktop = |hwnd: HWND| -> bool {
             let cls = window_class_name(hwnd);
             matches!(
@@ -119,9 +135,7 @@ impl Win32Shell {
             )
         };
         let fg = unsafe { GetForegroundWindow() };
-        // If the user explicitly clicked on empty Desktop (`Progman` / `WorkerW`),
-        // immediately return `false` unless a real maximized app is actually visible on top!
-        let mut check_list = Vec::with_capacity(8);
+        let mut check_list = Vec::with_capacity(12);
         if !fg.is_invalid()
             && !exclude_hwnds.contains(&(fg.0 as isize))
             && !is_shell_or_desktop(fg)
@@ -136,6 +150,8 @@ impl Win32Shell {
                 }
             }
         }
+
+        let mut bottom_rects: Vec<[f32; 2]> = Vec::with_capacity(6);
         for hwnd in check_list {
             if !unsafe { IsWindowVisible(hwnd).as_bool() } {
                 continue;
@@ -154,20 +170,27 @@ impl Win32Shell {
                 continue;
             }
             if unsafe { IsZoomed(hwnd).as_bool() } {
-                return true;
+                return vec![[0.0, 1.0]];
             }
-            let mut r = RECT::default();
-            if unsafe { GetWindowRect(hwnd, &mut r).is_ok() } {
-                let w = r.right - r.left;
-                let h = r.bottom - r.top;
-                if w >= (metrics.mon_w as i32 * 92) / 100
-                    && h >= (metrics.mon_h as i32 * 82) / 100
-                {
-                    return true;
+            if let Some([ax, ay, aw, ah]) = Self::window_extended_frame_bounds(hwnd.0 as isize) {
+                if aw >= (ww * 92) / 100 && ah >= (wh * 82) / 100 {
+                    return vec![[0.0, 1.0]];
+                }
+                // Check if this snapped/tiled window touches the lower work-area band cleanly
+                let touches_bottom = (ay + ah) >= wy + (wh * 84) / 100;
+                let tall_enough = ah >= (wh * 40) / 100;
+                let wide_enough = aw >= (ww * 18) / 100;
+                if touches_bottom && tall_enough && wide_enough {
+                    let x0 = ((ax - metrics.mon_x) as f32 / mon_w).clamp(0.0, 1.0);
+                    let x1 = ((ax + aw - metrics.mon_x) as f32 / mon_w).clamp(0.0, 1.0);
+                    if x1 - x0 >= 0.16 {
+                        bottom_rects.push([x0, x1]);
+                    }
                 }
             }
         }
-        false
+
+        compute_harmony_coverage_spans(&bottom_rects)
     }
 
     /// Returns true ONLY when an actual exclusive Direct3D fullscreen game is active
@@ -524,19 +547,84 @@ impl Win32Shell {
         }
     }
 
+    /// Computes the exact physical pixel rectangle `[x, y, w, h]` for a `WindowSnapMode`
+    /// inside `metrics` work area with `gap_px` macOS breathing margins.
+    /// Shared single source of truth for BOTH Zly Ghost Preview and actual `snap_window()`!
+    pub fn snap_zone_rect(mode: WindowSnapMode, metrics: MonitorMetrics, gap_px: i32) -> [i32; 4] {
+        let wx = metrics.work_x;
+        let wy = metrics.work_y;
+        let ww = metrics.work_w as i32;
+        let wh = metrics.work_h as i32;
+        let g = gap_px.max(0);
+        match mode {
+            WindowSnapMode::Maximize => [wx, wy, ww, wh],
+            WindowSnapMode::LeftHalf => [wx + g, wy + g, (ww - g * 3) / 2, wh - g * 2],
+            WindowSnapMode::RightHalf => {
+                let half = (ww - g * 3) / 2;
+                [wx + g * 2 + half, wy + g, ww - g * 3 - half, wh - g * 2]
+            }
+            WindowSnapMode::TopHalf => [wx + g, wy + g, ww - g * 2, (wh - g * 3) / 2],
+            WindowSnapMode::BottomHalf => {
+                let half = (wh - g * 3) / 2;
+                [wx + g, wy + g * 2 + half, ww - g * 2, wh - g * 3 - half]
+            }
+            WindowSnapMode::Left65 => {
+                let left_w = ((ww - g * 3) as f32 * 0.65).round() as i32;
+                [wx + g, wy + g, left_w, wh - g * 2]
+            }
+            WindowSnapMode::Right35 => {
+                let left_w = ((ww - g * 3) as f32 * 0.65).round() as i32;
+                [wx + g * 2 + left_w, wy + g, ww - g * 3 - left_w, wh - g * 2]
+            }
+            WindowSnapMode::ThirdLeft => {
+                let tw = (ww - g * 4) / 3;
+                [wx + g, wy + g, tw, wh - g * 2]
+            }
+            WindowSnapMode::ThirdCenter => {
+                let tw = (ww - g * 4) / 3;
+                [wx + g * 2 + tw, wy + g, tw, wh - g * 2]
+            }
+            WindowSnapMode::ThirdRight => {
+                let tw = (ww - g * 4) / 3;
+                [wx + g * 3 + tw * 2, wy + g, ww - g * 4 - tw * 2, wh - g * 2]
+            }
+            WindowSnapMode::TopLeft => {
+                let hw = (ww - g * 3) / 2;
+                let hh = (wh - g * 3) / 2;
+                [wx + g, wy + g, hw, hh]
+            }
+            WindowSnapMode::TopRight => {
+                let hw = (ww - g * 3) / 2;
+                let hh = (wh - g * 3) / 2;
+                [wx + g * 2 + hw, wy + g, ww - g * 3 - hw, hh]
+            }
+            WindowSnapMode::BottomLeft => {
+                let hw = (ww - g * 3) / 2;
+                let hh = (wh - g * 3) / 2;
+                [wx + g, wy + g * 2 + hh, hw, wh - g * 3 - hh]
+            }
+            WindowSnapMode::BottomRight => {
+                let hw = (ww - g * 3) / 2;
+                let hh = (wh - g * 3) / 2;
+                [wx + g * 2 + hw, wy + g * 2 + hh, ww - g * 3 - hw, wh - g * 3 - hh]
+            }
+            WindowSnapMode::Center75 => {
+                let cw = (ww * 3) / 4;
+                let ch = (wh * 4) / 5;
+                [wx + (ww - cw) / 2, wy + (wh - ch) / 2, cw, ch]
+            }
+        }
+    }
+
     /// Hybrid Window Manager (GlazeWM / Komorebi / Loop style):
-    /// Snaps a single window cleanly inside the live monitor work area with macOS breathing gaps!
+    /// Snaps a single window cleanly inside the live monitor work area with macOS breathing gaps
+    /// AND compensates for Windows 11's invisible 7px DWM resize shadow margin so edges align razor-flush!
     pub fn snap_window(hwnd_raw: isize, mode: WindowSnapMode, gap_px: i32) {
         if hwnd_raw == 0 {
             return;
         }
         let hwnd = HWND(hwnd_raw as *mut _);
         let m = Self::primary_monitor_metrics();
-        let wx = m.work_x;
-        let wy = m.work_y;
-        let ww = m.work_w as i32;
-        let wh = m.work_h as i32;
-        let g = gap_px.max(0);
 
         unsafe {
             if mode == WindowSnapMode::Maximize {
@@ -550,38 +638,57 @@ impl Win32Shell {
             if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
-            let (x, y, w, h) = match mode {
-                WindowSnapMode::LeftHalf => {
-                    (wx + g, wy + g, (ww - g * 3) / 2, wh - g * 2)
-                }
-                WindowSnapMode::RightHalf => {
-                    let half = (ww - g * 3) / 2;
-                    (wx + g * 2 + half, wy + g, ww - g * 3 - half, wh - g * 2)
-                }
-                WindowSnapMode::TopHalf => {
-                    (wx + g, wy + g, ww - g * 2, (wh - g * 3) / 2)
-                }
-                WindowSnapMode::BottomHalf => {
-                    let half = (wh - g * 3) / 2;
-                    (wx + g, wy + g * 2 + half, ww - g * 2, wh - g * 3 - half)
-                }
-                WindowSnapMode::Center75 => {
-                    let cw = (ww * 3) / 4;
-                    let ch = (wh * 4) / 5;
-                    (wx + (ww - cw) / 2, wy + (wh - ch) / 2, cw, ch)
-                }
-                WindowSnapMode::Maximize => unreachable!(),
+            let [tx, ty, tw, th] = Self::snap_zone_rect(mode, m, gap_px);
+            // Measure invisible DWM resize shadow padding (`GetWindowRect` vs `DWMWA_EXTENDED_FRAME_BOUNDS`)
+            let mut wr = RECT::default();
+            let mut ef = RECT::default();
+            let (pad_l, pad_t, pad_r, pad_b) = if GetWindowRect(hwnd, &mut wr).is_ok()
+                && DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    &mut ef as *mut _ as *mut _,
+                    std::mem::size_of::<RECT>() as u32,
+                )
+                .is_ok()
+            {
+                (
+                    (ef.left - wr.left).clamp(0, 16),
+                    (ef.top - wr.top).clamp(0, 16),
+                    (wr.right - ef.right).clamp(0, 16),
+                    (wr.bottom - ef.bottom).clamp(0, 16),
+                )
+            } else {
+                (0, 0, 0, 0)
             };
             let _ = SetWindowPos(
                 hwnd,
                 None,
-                x,
-                y,
-                w.max(320),
-                h.max(240),
+                tx - pad_l,
+                ty - pad_t,
+                (tw + pad_l + pad_r).max(320),
+                (th + pad_t + pad_b).max(240),
                 SWP_NOZORDER | SWP_FRAMECHANGED,
             );
             let _ = SetForegroundWindow(hwnd);
+        }
+    }
+
+    /// Cleanly dismisses Windows 11's native Task View (`XamlExplorerHostIslandWindow` / `MultitaskingViewFrame`)
+    /// if it popped up concurrently with Zly Mission Control on a 3/4-finger touchpad swipe.
+    pub fn dismiss_native_task_view() {
+        unsafe {
+            for cls in [w!("XamlExplorerHostIslandWindow"), w!("MultitaskingViewFrame")] {
+                let mut cur = HWND::default();
+                while let Ok(h) = FindWindowExW(None, Some(cur), cls, None) {
+                    if h.is_invalid() {
+                        break;
+                    }
+                    cur = h;
+                    if IsWindowVisible(h).as_bool() {
+                        let _ = ShowWindow(h, SW_HIDE);
+                    }
+                }
+            }
         }
     }
 
@@ -756,10 +863,11 @@ impl Win32Shell {
         unsafe { GetForegroundWindow().0 as isize }
     }
 
-    /// Applies zero-injection DWM rounded corners + themed top title bar (`DWMWA_CAPTION_COLOR`)
-    /// + crisp title text (`DWMWA_TEXT_COLOR`) + hairline border (`DWMWA_BORDER_COLOR`)
-    /// ONLY to genuine standard captioned user app windows (NEVER XAML context menus or toasts!).
-    pub fn apply_dwm_style_to_hwnd(hwnd_raw: isize, caption_rgb: [u8; 3], border_rgb: [u8; 3]) {
+    /// Applies optional hairline DWM border (`DWMWA_BORDER_COLOR`) to standard captioned apps
+    /// while strictly leaving Windows 11's native caption/tab bar (`DWMWA_CAPTION_COLOR`,
+    /// `DWMWA_TEXT_COLOR`) and corner preference untouched so Mica/tabbed apps (File Explorer,
+    /// Chrome, Terminal, WinUI 3) never suffer black caption-band slicing.
+    pub fn apply_dwm_style_to_hwnd(hwnd_raw: isize, _caption_rgb: [u8; 3], border_rgb: [u8; 3]) {
         if hwnd_raw == 0 {
             return;
         }
@@ -767,21 +875,11 @@ impl Win32Shell {
         if !Self::is_styleable_app_window(hwnd) {
             return;
         }
-        let corner = DWMWCP_ROUND;
+        let default_color: u32 = 0xFFFF_FFFF; // DWMWA_COLOR_DEFAULT
         // COLORREF = 0x00BBGGRR
-        let caption_color: u32 = ((caption_rgb[2] as u32) << 16)
-            | ((caption_rgb[1] as u32) << 8)
-            | (caption_rgb[0] as u32);
         let border_color: u32 =
             ((border_rgb[2] as u32) << 16) | ((border_rgb[1] as u32) << 8) | (border_rgb[0] as u32);
-        let text_color: u32 = 0x00F5_F4F4; // #F4F4F5 in 0x00BBGGRR
         unsafe {
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                &corner as *const _ as *const _,
-                std::mem::size_of_val(&corner) as u32,
-            );
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_BORDER_COLOR,
@@ -791,20 +889,20 @@ impl Win32Shell {
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_CAPTION_COLOR,
-                &caption_color as *const _ as *const _,
-                std::mem::size_of_val(&caption_color) as u32,
+                &default_color as *const _ as *const _,
+                std::mem::size_of_val(&default_color) as u32,
             );
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_TEXT_COLOR,
-                &text_color as *const _ as *const _,
-                std::mem::size_of_val(&text_color) as u32,
+                &default_color as *const _ as *const _,
+                std::mem::size_of_val(&default_color) as u32,
             );
         }
     }
 
-    /// Safely applies macOS-like rounded corners + themed title bar & hairline border
-    /// to external top-level app windows using official DWM attributes (ZERO DLL injection!).
+    /// Safely applies optional hairline DWM border to external top-level app windows
+    /// without mutating native Windows 11 caption/titlebar rendering (ZERO DLL injection!).
     pub fn apply_macos_dwm_style_to_apps(
         exclude_hwnds: &[isize],
         caption_rgb: [u8; 3],
@@ -819,13 +917,22 @@ impl Win32Shell {
         }
     }
 
-    /// Restores default Windows 11 DWM border & caption colors on external app windows.
+    /// Restores 100% pure native Windows 11 DWM border, caption, text, and corner attributes
+    /// on all external app windows (`DWMWA_COLOR_DEFAULT` + `DWMWCP_DEFAULT`).
     pub fn reset_macos_dwm_style_on_apps(exclude_hwnds: &[isize]) {
+        use windows::Win32::Graphics::Dwm::DWMWCP_DEFAULT;
         let default_color: u32 = 0xFFFF_FFFF; // DWMWA_COLOR_DEFAULT
+        let default_corner = DWMWCP_DEFAULT;
         let apps = Self::list_running_apps(exclude_hwnds);
         for app in apps {
             let hwnd = HWND(app.hwnd as *mut _);
             unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    &default_corner as *const _ as *const _,
+                    std::mem::size_of_val(&default_corner) as u32,
+                );
                 let _ = DwmSetWindowAttribute(
                     hwnd,
                     DWMWA_BORDER_COLOR,
@@ -921,6 +1028,88 @@ pub(super) fn query_window_aumid(hwnd: HWND) -> Option<String> {
             }
         }
         None
+    }
+}
+
+/// Computes non-overlapping, left-to-right horizontal spans `[x0, x1]` (`0.0..=1.0`) from
+/// front-to-back Z-ordered bottom-touching windows whenever their union covers >= 88% of width.
+pub(crate) fn compute_harmony_coverage_spans(z_ordered: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    let mut visible: Vec<[f32; 2]> = Vec::with_capacity(6);
+    for &[a0, a1] in z_ordered {
+        let mut rem = vec![[a0.clamp(0.0, 1.0), a1.clamp(0.0, 1.0)]];
+        for &[c0, c1] in &visible {
+            let mut next = Vec::with_capacity(rem.len() + 1);
+            for [r0, r1] in rem {
+                if r1 <= c0 || r0 >= c1 {
+                    next.push([r0, r1]);
+                } else {
+                    if r0 < c0 {
+                        next.push([r0, c0]);
+                    }
+                    if r1 > c1 {
+                        next.push([c1, r1]);
+                    }
+                }
+            }
+            rem = next;
+        }
+        for seg in rem {
+            if seg[1] - seg[0] >= 0.08 {
+                visible.push(seg);
+            }
+        }
+    }
+    if visible.is_empty() {
+        return Vec::new();
+    }
+    visible.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let total_cov: f32 = visible.iter().map(|s| s[1] - s[0]).sum();
+    if total_cov < 0.88 {
+        return Vec::new();
+    }
+    // Snap tiny edge/seam gaps (< 3%) so split-screen Dock harmony meets razor-flush with zero slit!
+    if let Some(first) = visible.first_mut()
+        && first[0] < 0.03
+    {
+        first[0] = 0.0;
+    }
+    if let Some(last) = visible.last_mut()
+        && last[1] > 0.97
+    {
+        last[1] = 1.0;
+    }
+    for i in 0..visible.len().saturating_sub(1) {
+        let gap = visible[i + 1][0] - visible[i][1];
+        if gap > 0.0 && gap < 0.03 {
+            let mid = (visible[i][1] + visible[i + 1][0]) * 0.5;
+            visible[i][1] = mid;
+            visible[i + 1][0] = mid;
+        }
+    }
+    visible.truncate(4);
+    visible
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harmony_spans_detects_split_and_thirds_layouts() {
+        assert_eq!(
+            compute_harmony_coverage_spans(&[[0.0, 0.5], [0.5, 1.0]]),
+            vec![[0.0, 0.5], [0.5, 1.0]]
+        );
+        assert_eq!(
+            compute_harmony_coverage_spans(&[[0.0, 0.65], [0.65, 1.0]]),
+            vec![[0.0, 0.65], [0.65, 1.0]]
+        );
+        assert_eq!(
+            compute_harmony_coverage_spans(&[[0.0, 0.333], [0.333, 0.667], [0.667, 1.0]]),
+            vec![[0.0, 0.333], [0.333, 0.667], [0.667, 1.0]]
+        );
+        // Single floating window covering 50% must NOT trigger App Harmony
+        assert!(compute_harmony_coverage_spans(&[[0.25, 0.75]]).is_empty());
     }
 }
 

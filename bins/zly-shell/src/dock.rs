@@ -298,6 +298,10 @@ pub struct DockState {
     pub app_harmony_mix: f32,
     pub app_harmony_rgb: [f32; 3],
     pub app_harmony_target_rgb: [u8; 3],
+    /// Multi-Zone Split-Color App Harmony segments (`[x0_norm, x1_norm]`, smoothed `[r, g, b]`)
+    /// so side-by-side snapped apps tint their exact half/third of the Dock shelf independently!
+    pub app_harmony_segments: Vec<([f32; 2], [f32; 3])>,
+    pub app_harmony_target_segments: Vec<([f32; 2], [u8; 3])>,
     pub items: Vec<DockItem>,
     pub scales: Vec<f32>,
     /// Smooth macOS launch/focus bounce phase (`0.0` = idle, `> 0.0` = active hop timer).
@@ -353,6 +357,8 @@ impl DockState {
             app_harmony_mix: 0.0,
             app_harmony_rgb: [24.0, 24.0, 28.0],
             app_harmony_target_rgb: [0x18, 0x18, 0x1C],
+            app_harmony_segments: Vec::new(),
+            app_harmony_target_segments: Vec::new(),
             items: Vec::with_capacity(24),
             scales: Vec::with_capacity(24),
             bounce_timers: Vec::with_capacity(24),
@@ -379,6 +385,31 @@ impl DockState {
 
     pub fn set_app_harmony_color(&mut self, rgb: [u8; 3]) {
         self.app_harmony_target_rgb = rgb;
+    }
+
+    pub fn set_app_harmony_segments(&mut self, segs: Vec<([f32; 2], [u8; 3])>) {
+        if segs.len() < 2 {
+            self.app_harmony_target_segments.clear();
+            self.app_harmony_segments.clear();
+            return;
+        }
+        let shape_changed = self.app_harmony_segments.len() != segs.len()
+            || self
+                .app_harmony_segments
+                .iter()
+                .zip(segs.iter())
+                .any(|((a, _), (b, _))| (a[0] - b[0]).abs() > 0.03 || (a[1] - b[1]).abs() > 0.03);
+        if shape_changed {
+            self.app_harmony_segments = segs
+                .iter()
+                .map(|&(sp, rgb)| (sp, [rgb[0] as f32, rgb[1] as f32, rgb[2] as f32]))
+                .collect();
+        } else {
+            for (cur, &(sp, _)) in self.app_harmony_segments.iter_mut().zip(segs.iter()) {
+                cur.0 = sp;
+            }
+        }
+        self.app_harmony_target_segments = segs;
     }
 
     pub fn set_app_harmony_active(&mut self, active: bool) -> bool {
@@ -1041,6 +1072,21 @@ impl DockState {
                     self.app_harmony_rgb[ch] = tgt;
                 }
             }
+            for (cur, &(_, tgt_rgb)) in self
+                .app_harmony_segments
+                .iter_mut()
+                .zip(self.app_harmony_target_segments.iter())
+            {
+                for ch in 0..3 {
+                    let tgt = tgt_rgb[ch] as f32;
+                    if (cur.1[ch] - tgt).abs() > 0.35 {
+                        cur.1[ch] += (tgt - cur.1[ch]) * harmony_alpha;
+                        harmony_animating = true;
+                    } else {
+                        cur.1[ch] = tgt;
+                    }
+                }
+            }
         }
 
         let preview_active = if self.preview_timer > 0.0 {
@@ -1354,7 +1400,42 @@ impl DockState {
         if hmix > 0.01 && has_reserved_strip && harmony_opacity > 0.005 {
             let shelf_y = (pill_y - 2.0).max(0.0);
             let shelf_h = (self.height_log - shelf_y).max(pill_h + 2.0);
-            if settings.dock_harmony_blur && harmony_opacity < 0.995 {
+            let use_split_segments = self.app_harmony_segments.len() >= 2;
+            if use_split_segments {
+                for &(span, seg_f) in &self.app_harmony_segments {
+                    let seg_rgb = [
+                        blend_ch(pal.surface[0], seg_f[0], hmix * 0.92),
+                        blend_ch(pal.surface[1], seg_f[1], hmix * 0.92),
+                        blend_ch(pal.surface[2], seg_f[2], hmix * 0.92),
+                    ];
+                    let sx = (span[0] * self.width_log).floor();
+                    let sx1 = (span[1] * self.width_log).ceil();
+                    let sw = (sx1 - sx).max(1.0);
+                    if settings.dock_harmony_blur && harmony_opacity < 0.995 {
+                        scene.quads.push(UiQuad::frosted_harmony_shelf(
+                            sx * s,
+                            shelf_y * s,
+                            sw * s,
+                            shelf_h * s,
+                            srgb_rgba(seg_rgb[0], seg_rgb[1], seg_rgb[2], hmix),
+                            harmony_opacity,
+                        ));
+                    } else {
+                        let shelf_alpha = harmony_opacity * hmix;
+                        scene.quads.push(UiQuad::squircle(
+                            sx * s,
+                            shelf_y * s,
+                            sw * s,
+                            shelf_h * s,
+                            0.0,
+                            srgb_rgba(seg_rgb[0], seg_rgb[1], seg_rgb[2], shelf_alpha),
+                            [0.0; 4],
+                            0.0,
+                            0.0,
+                        ));
+                    }
+                }
+            } else if settings.dock_harmony_blur && harmony_opacity < 0.995 {
                 // H2 Customizable Live-Blur Mode: smooth Dual-Kawase frosted glass shelf!
                 scene.quads.push(UiQuad::frosted_harmony_shelf(
                     0.0,
@@ -1396,17 +1477,40 @@ impl DockState {
         match settings.dock_style {
             DockStyle::FullWidthFlat => {
                 self.pill_radius_log = 0.0;
-                scene.quads.push(UiQuad::squircle(
-                    0.0,
-                    pill_y * s,
-                    self.width_log * s,
-                    pill_h * s,
-                    0.0,
-                    srgb_rgba(dock_rgb[0], dock_rgb[1], dock_rgb[2], 1.0),
-                    [0.0; 4],
-                    0.0,
-                    if dock_mix > 0.005 { 1.0 } else { 0.0 },
-                ));
+                if hmix > 0.01 && self.app_harmony_segments.len() >= 2 {
+                    for &(span, seg_f) in &self.app_harmony_segments {
+                        let seg_rgb = [
+                            blend_ch(pal.surface[0], seg_f[0], hmix * 0.92),
+                            blend_ch(pal.surface[1], seg_f[1], hmix * 0.92),
+                            blend_ch(pal.surface[2], seg_f[2], hmix * 0.92),
+                        ];
+                        let sx = (span[0] * self.width_log).floor();
+                        let sw = ((span[1] * self.width_log).ceil() - sx).max(1.0);
+                        scene.quads.push(UiQuad::squircle(
+                            sx * s,
+                            pill_y * s,
+                            sw * s,
+                            pill_h * s,
+                            0.0,
+                            srgb_rgba(seg_rgb[0], seg_rgb[1], seg_rgb[2], 1.0),
+                            [0.0; 4],
+                            0.0,
+                            if dock_mix > 0.005 { 1.0 } else { 0.0 },
+                        ));
+                    }
+                } else {
+                    scene.quads.push(UiQuad::squircle(
+                        0.0,
+                        pill_y * s,
+                        self.width_log * s,
+                        pill_h * s,
+                        0.0,
+                        srgb_rgba(dock_rgb[0], dock_rgb[1], dock_rgb[2], 1.0),
+                        [0.0; 4],
+                        0.0,
+                        if dock_mix > 0.005 { 1.0 } else { 0.0 },
+                    ));
+                }
                 scene.quads.push(UiQuad::squircle(
                     0.0,
                     pill_y * s,

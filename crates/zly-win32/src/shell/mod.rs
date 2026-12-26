@@ -3,13 +3,21 @@
 use std::path::PathBuf;
 
 mod app_icons;
+mod curtain;
 mod desktop;
+mod explorer_sync;
 mod hooks;
+mod live_thumb;
 mod taskbar;
+mod touchpad;
 mod wm;
 mod wpn;
 
-pub use hooks::{DesktopRightClickHook, GlobalMinimizeHook};
+pub use curtain::DesktopTransitionCurtain;
+pub use explorer_sync::{ExplorerRestartReport, OsShellPolicyBackup};
+pub use hooks::{DesktopRightClickHook, GlobalMinimizeHook, WindowDragEvent, WindowDragHook};
+pub use live_thumb::{DwmThumbnailHost, LiveThumbPlacement};
+pub use touchpad::{TouchpadGesture, TouchpadGestureWatcher};
 pub use wpn::{AsyncWpnWatcher, WpnNotificationWatcher};
 
 pub(self) use app_icons::{friendly_app_name_from_path, friendly_app_name_from_primary_id, friendly_uwp_name, is_aumid_char, resolve_icon_key_for_app};
@@ -91,15 +99,67 @@ impl CapturedNotification {
     }
 }
 
-/// Loop / GlazeWM-inspired quick snap target for Zly's Hybrid Window Manager.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Loop / GlazeWM / macOS-inspired quick snap target for Zly's Hybrid Window Manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WindowSnapMode {
     LeftHalf,
     RightHalf,
     TopHalf,
     BottomHalf,
+    Left65,
+    Right35,
+    ThirdLeft,
+    ThirdCenter,
+    ThirdRight,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
     Center75,
     Maximize,
+}
+
+impl WindowSnapMode {
+    /// Human-readable short label for Snap Bar / Ghost Preview / Snap Assist headers.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LeftHalf => "Left Half",
+            Self::RightHalf => "Right Half",
+            Self::TopHalf => "Top Half",
+            Self::BottomHalf => "Bottom Half",
+            Self::Left65 => "Primary 65%",
+            Self::Right35 => "Side 35%",
+            Self::ThirdLeft => "Left Third",
+            Self::ThirdCenter => "Center Third",
+            Self::ThirdRight => "Right Third",
+            Self::TopLeft => "Top Left",
+            Self::TopRight => "Top Right",
+            Self::BottomLeft => "Bottom Left",
+            Self::BottomRight => "Bottom Right",
+            Self::Center75 => "Centered",
+            Self::Maximize => "Maximize",
+        }
+    }
+
+    /// Returns the natural remaining empty zone to offer in Zly Snap Assist after snapping here.
+    pub fn companion_zone(self) -> Option<Self> {
+        match self {
+            Self::LeftHalf => Some(Self::RightHalf),
+            Self::RightHalf => Some(Self::LeftHalf),
+            Self::TopHalf => Some(Self::BottomHalf),
+            Self::BottomHalf => Some(Self::TopHalf),
+            Self::Left65 => Some(Self::Right35),
+            Self::Right35 => Some(Self::Left65),
+            Self::ThirdLeft => Some(Self::ThirdRight),
+            Self::ThirdRight => Some(Self::ThirdLeft),
+            Self::ThirdCenter => Some(Self::ThirdRight),
+            Self::TopLeft => Some(Self::TopRight),
+            Self::TopRight => Some(Self::TopLeft),
+            Self::BottomLeft => Some(Self::BottomRight),
+            Self::BottomRight => Some(Self::BottomLeft),
+            Self::Center75 | Self::Maximize => None,
+        }
+    }
 }
 
 /// Live local time and hardware battery telemetry for the macOS Top Menu Bar.
@@ -221,5 +281,29 @@ mod tests {
         assert_eq!(taskbar::apply_stuck_rects_autohide_bit(0x03, false), 0x02);
         assert_eq!(taskbar::apply_stuck_rects_autohide_bit(0x02, false), 0x02);
         assert_eq!(taskbar::apply_stuck_rects_autohide_bit(0x03, true), 0x03);
+    }
+
+    #[test]
+    fn snap_zone_rects_and_companion_zones_partition_work_area_cleanly() {
+        let m = MonitorMetrics {
+            mon_x: 0,
+            mon_y: 0,
+            mon_w: 1920,
+            mon_h: 1080,
+            work_x: 0,
+            work_y: 48,
+            work_w: 1920,
+            work_h: 1032,
+        };
+        let left = Win32Shell::snap_zone_rect(WindowSnapMode::LeftHalf, m, 10);
+        let right = Win32Shell::snap_zone_rect(WindowSnapMode::RightHalf, m, 10);
+        assert_eq!(left[0], 10);
+        assert_eq!(left[1], 58);
+        assert_eq!(left[0] + left[2] + 10, right[0]);
+        assert_eq!(right[0] + right[2] + 10, 1920);
+        assert_eq!(WindowSnapMode::LeftHalf.companion_zone(), Some(WindowSnapMode::RightHalf));
+        assert_eq!(WindowSnapMode::Left65.companion_zone(), Some(WindowSnapMode::Right35));
+        assert_eq!(WindowSnapMode::TopLeft.companion_zone(), Some(WindowSnapMode::TopRight));
+        assert_eq!(WindowSnapMode::Maximize.companion_zone(), None);
     }
 }

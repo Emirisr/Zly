@@ -107,6 +107,8 @@ impl ZlyApp {
             &self.fps_pop,
             &self.clip_pop,
             &self.overflow_pop,
+            &self.snap_overlay,
+            &self.snap_assist,
         ] {
             if let Some(w) = opt {
                 out.push(w.hwnd_raw);
@@ -133,6 +135,8 @@ impl ZlyApp {
         self.fps_pop_dirty = true;
         self.clip_pop_dirty = true;
         self.overflow_pop_dirty = true;
+        self.snap_overlay_dirty = true;
+        self.snap_assist_dirty = true;
         for opt in [
             &self.spotlight,
             &self.topbar,
@@ -150,6 +154,8 @@ impl ZlyApp {
             &self.fps_pop,
             &self.clip_pop,
             &self.overflow_pop,
+            &self.snap_overlay,
+            &self.snap_assist,
         ] {
             if let Some(w) = opt
                 && w.visible
@@ -200,6 +206,10 @@ impl ZlyApp {
         if let Some(w) = &mut self.overflow_pop {
             w.set_shown(false);
         }
+        if let Some(w) = &mut self.snap_assist {
+            w.set_shown(false);
+        }
+        self.snap_assist_thumbs.clear();
         if self.topbar_state.overflow_open {
             self.topbar_state.overflow_open = false;
             self.topbar_dirty = true;
@@ -1011,26 +1021,139 @@ impl ZlyApp {
         self.sync_backdrop_exclude_rects();
     }
 
+    pub(crate) fn close_switcher(&mut self) {
+        self.switcher_thumbs.clear();
+        if let Some(sw) = &mut self.switcher {
+            sw.set_shown(false);
+        }
+        self.sync_backdrop_exclude_rects();
+    }
+
+    /// Resizes and centers Mission Control (`Switcher`) dynamically for `LivePreview` vs `IconCards`.
+    pub(crate) fn layout_switcher_window(&mut self) {
+        let Some(core) = &self.gpu_core else {
+            return;
+        };
+        let Some(sw) = &mut self.switcher else {
+            return;
+        };
+        let sf = (sw.window.scale_factor() as f32).max(1.0);
+        let metrics = Win32Shell::primary_monitor_metrics();
+        let mon_w_log = metrics.mon_w as f32 / sf;
+        let mon_h_log = metrics.mon_h as f32 / sf;
+        let (want_w_log, want_h_log) = self.switcher_state.preferred_size_log(
+            self.state.settings.mission_control_style,
+            mon_w_log,
+            mon_h_log,
+        );
+        let want_w = align_up_4((want_w_log * sf).round().max(480.0) as u32);
+        let want_h = align_up_4((want_h_log * sf).round().max(180.0) as u32);
+        if sw.size_phys[0] != want_w || sw.size_phys[1] != want_h {
+            if let Some(actual) = sw
+                .window
+                .request_inner_size(PhysicalSize::new(want_w, want_h))
+            {
+                sw.handle_resize(core, actual);
+            } else {
+                sw.handle_resize(core, PhysicalSize::new(want_w, want_h));
+            }
+        }
+        let px = metrics.mon_x + ((metrics.mon_w as i32 - sw.size_phys[0] as i32) / 2);
+        let py = metrics.mon_y + ((metrics.mon_h as i32 - sw.size_phys[1] as i32) / 2);
+        if sw.pos_phys != [px, py] {
+            sw.window.set_outer_position(PhysicalPosition::new(px, py));
+            sw.pos_phys = [px, py];
+        }
+        self.switcher_state.width_log = sw.size_phys[0] as f32 / sf;
+        self.switcher_state.height_log = sw.size_phys[1] as f32 / sf;
+    }
+
     pub(crate) fn toggle_switcher(&mut self) {
         let was_open = self.switcher.as_ref().is_some_and(|w| w.visible);
         if was_open {
-            if let Some(sw) = &mut self.switcher {
-                sw.set_shown(false);
-            }
+            self.close_switcher();
         } else {
+            self.close_all_top_popovers();
             let hwnds = self.all_zly_hwnds();
             let running = Win32Shell::list_running_apps(&hwnds);
             self.switcher_state.refresh(running);
             if self.switcher_state.apps.len() > 1 {
                 self.switcher_state.selected = 1;
             }
+            self.layout_switcher_window();
             self.switcher_dirty = true;
             if let Some(sw) = &mut self.switcher {
                 sw.set_shown(true);
                 sw.window.focus_window();
                 sw.window.request_redraw();
             }
+            self.sync_backdrop_exclude_rects();
         }
+    }
+
+    /// Opens Zly's Quick Second-Window Picker (Snap Assist) cleanly inside `companion_zone`
+    /// right after the user drops a dragged window into a TopBar Snap Layout zone!
+    pub(crate) fn open_snap_assist(&mut self, companion_zone: WindowSnapMode, snapped_hwnd: isize) {
+        if !self.state.settings.enable_snap_assist {
+            return;
+        }
+        let hwnds = self.all_zly_hwnds();
+        let candidates: Vec<_> = Win32Shell::list_running_apps(&hwnds)
+            .into_iter()
+            .filter(|a| a.hwnd != snapped_hwnd)
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let metrics = Win32Shell::primary_monitor_metrics();
+        let (core, sa) = match (&self.gpu_core, &mut self.snap_assist) {
+            (Some(c), Some(w)) => (c, w),
+            _ => return,
+        };
+        let sf = (sa.window.scale_factor() as f32).max(1.0);
+        let [zx, zy, zw, zh] = Win32Shell::snap_zone_rect(companion_zone, metrics, 0);
+        let max_w_log = (zw as f32 / sf - 24.0).clamp(320.0, 660.0);
+        let max_h_log = (zh as f32 / sf - 24.0).clamp(240.0, 560.0);
+        let want_w = align_up_4((max_w_log * sf).round() as u32);
+        let want_h = align_up_4((max_h_log * sf).round() as u32);
+        if sa.size_phys[0] != want_w || sa.size_phys[1] != want_h {
+            if let Some(actual) = sa
+                .window
+                .request_inner_size(PhysicalSize::new(want_w, want_h))
+            {
+                sa.handle_resize(core, actual);
+            } else {
+                sa.handle_resize(core, PhysicalSize::new(want_w, want_h));
+            }
+        }
+        let px = zx + ((zw - sa.size_phys[0] as i32) / 2);
+        let py = zy + ((zh - sa.size_phys[1] as i32) / 2);
+        sa.window.set_outer_position(PhysicalPosition::new(px, py));
+        sa.pos_phys = [px, py];
+
+        self.snap_assist_state.open_for(
+            companion_zone,
+            candidates,
+            sa.size_phys[0] as f32 / sf,
+            sa.size_phys[1] as f32 / sf,
+        );
+        self.snap_assist_scale.snap_to(0.95);
+        self.snap_assist_scale.set_target(1.0);
+        self.snap_assist_opacity.snap_to(0.0);
+        self.snap_assist_opacity.set_target(1.0);
+        self.snap_assist_dirty = true;
+        sa.set_shown(true);
+        sa.window.focus_window();
+        sa.window.request_redraw();
+        self.sync_backdrop_exclude_rects();
+    }
+
+    pub(crate) fn close_snap_assist(&mut self) {
+        self.snap_assist_thumbs.clear();
+        if let Some(sa) = &mut self.snap_assist {
+            sa.set_shown(false);
+        }
+        self.sync_backdrop_exclude_rects();
     }
 
     pub(crate) fn quit_shell(&mut self, event_loop: &ActiveEventLoop) {
@@ -1038,6 +1161,13 @@ impl ZlyApp {
             return;
         }
         self.is_quitting = true;
+        // 3A: Capture & raise freeze-frame curtain BEFORE hiding Zly or restarting Explorer so
+        // shutdown transitions back into Windows 11 with ZERO taskbar blink or black flash!
+        let quit_curtain = if self.guard.has_modified_os_shell_policy() {
+            zly_win32::DesktopTransitionCurtain::capture_and_show()
+        } else {
+            None
+        };
         crate::diag::log_desktop_checkpoint("QUIT_BEFORE_CLEANUP");
         // 2A: Always restore the TRUE pre-Zly `startup_desktop_icons` baseline (NOT the
         // work-area-shifted positions while Zly's TopBar/Bottom AppBar were active!).
@@ -1105,6 +1235,14 @@ impl ZlyApp {
         if let Some(w) = &mut self.overflow_pop {
             w.set_shown(false);
         }
+        if let Some(w) = &mut self.snap_overlay {
+            w.set_shown(false);
+        }
+        if let Some(w) = &mut self.snap_assist {
+            w.set_shown(false);
+        }
+        self.switcher_thumbs.clear();
+        self.snap_assist_thumbs.clear();
         if self.topbar_state.overflow_open {
             self.topbar_state.overflow_open = false;
             self.topbar_dirty = true;
@@ -1118,7 +1256,6 @@ impl ZlyApp {
         crate::diag::log_desktop_checkpoint("QUIT_AFTER_RESTORE_WORKAREA");
         self.guard.restore_taskbar_now();
         crate::diag::log_desktop_checkpoint("QUIT_AFTER_RESTORE_TASKBAR");
-        self.guard.restore_win_arranging_now();
         self.guard.restore_windows_toasts_now();
         self.guard.restore_min_animate_now();
         // 2A: Quiescence-verified restore (waits until Explorer proves 3 consecutive 0-drift checks, max 650ms).
@@ -1134,7 +1271,85 @@ impl ZlyApp {
             }
         }
         self.guard.clear_saved_desktop_icons();
+        // Restore original Windows 11 Snap Bar & Precision Touchpad registry values LAST and
+        // refresh explorer.exe once so twinui.dll reloads the exact pre-Zly configuration!
+        if let Some(rep) = self.guard.restore_os_shell_policy_now(true)
+            && crate::diag::is_enabled()
+        {
+            crate::diag::log(
+                "EXPLORER_SYNC_QUIT",
+                &format!(
+                    "restarted={} saved_folders={} reopened={} elapsed_ms={}",
+                    rep.restarted, rep.saved_folders, rep.reopened_folders, rep.elapsed_ms
+                ),
+            );
+        }
+        if let Some(curtain) = quit_curtain {
+            curtain.fade_out_and_close(130);
+        }
         event_loop.exit();
+    }
+
+    /// Applies updated Snap Bar & Precision Touchpad policy live when toggled inside Settings
+    /// and re-asserts Zly's taskbar hiding & AppBar reservations if `explorer.exe` restarted.
+    pub(crate) fn sync_os_shell_policy_live(&mut self) {
+        let disable_snap = self.state.settings.block_windows_snap_bar;
+        let disable_tp = self.state.settings.enable_touchpad_gestures;
+        if !self
+            .guard
+            .prepare_os_shell_policy_change(disable_snap, disable_tp)
+        {
+            return;
+        }
+        let curtain = zly_win32::DesktopTransitionCurtain::capture_and_show();
+        let rep = Win32Shell::restart_explorer_preserving_folders();
+        if crate::diag::is_enabled() {
+            crate::diag::log(
+                "EXPLORER_SYNC_TOGGLE",
+                &format!(
+                    "restarted={} saved_folders={} reopened={} elapsed_ms={}",
+                    rep.restarted, rep.saved_folders, rep.reopened_folders, rep.elapsed_ms
+                ),
+            );
+        }
+        if rep.restarted {
+            // Re-assert Zly shell takeover against the freshly spawned Shell_TrayWnd!
+            if self.state.settings.hide_native_taskbar {
+                Win32Shell::set_taskbar_autohide(true);
+                Win32Shell::set_native_taskbar_visible(false);
+            }
+            let metrics = Win32Shell::primary_monitor_metrics();
+            if self.state.settings.show_topbar
+                && let Some(tb) = &mut self.topbar
+            {
+                Win32Shell::register_top_appbar(
+                    tb.hwnd_raw,
+                    metrics.mon_x,
+                    metrics.mon_y,
+                    metrics.mon_w,
+                    tb.size_phys[1],
+                );
+                tb.window
+                    .set_outer_position(PhysicalPosition::new(metrics.mon_x, metrics.mon_y));
+                tb.pos_phys = [metrics.mon_x, metrics.mon_y];
+            }
+            if self.state.settings.show_dock
+                && self.bottom_appbar_reserve > 0
+                && let Some(dk) = &mut self.dock
+            {
+                Win32Shell::register_bottom_appbar(
+                    dk.hwnd_raw,
+                    metrics.mon_x,
+                    metrics.mon_y,
+                    metrics.mon_w,
+                    metrics.mon_h,
+                    self.bottom_appbar_reserve,
+                );
+            }
+        }
+        if let Some(c) = curtain {
+            c.fade_out_and_close(130);
+        }
     }
 
     pub(crate) fn dismiss_spotlight(&mut self, event_loop: &ActiveEventLoop) {

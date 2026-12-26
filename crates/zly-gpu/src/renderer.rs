@@ -19,7 +19,7 @@ pub(crate) const ATLAS_SIZE: u32 = ICON_CELL * ATLAS_GRID;
 pub(crate) const PREVIEW_TEX_SIZE: u32 = 256;
 const MAX_INSTANCES: usize = 1024;
 const MAX_SPRITES: usize = 256;
-const NUM_WINDOW_SLOTS: usize = 20;
+const NUM_WINDOW_SLOTS: usize = 22;
 const GENIE_VERTS: u32 = 20 * 40 * 6;
 
 const INTER_REGULAR_TTF: &[u8] = include_bytes!("../assets/Inter-Regular.ttf");

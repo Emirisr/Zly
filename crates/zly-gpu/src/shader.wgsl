@@ -173,15 +173,41 @@ fn sd_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
     return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
 }
 
+fn sd_topbar_liquid_notch(
+    px: f32,
+    py: f32,
+    hw: f32,
+    h_tot: f32,
+    r_bot: f32,
+    r_neck: f32,
+) -> f32 {
+    if (py <= r_neck) {
+        var d_side = 0.0;
+        if (px <= hw + r_neck) {
+            d_side = r_neck - length(vec2<f32>(px - (hw + r_neck), py - r_neck));
+        } else {
+            d_side = length(vec2<f32>(px - (hw + r_neck), py));
+        }
+        return max(d_side, py - h_tot);
+    }
+    let bx = px - (hw - r_bot);
+    let by = py - (h_tot - r_bot);
+    if (bx > 0.0 && by > 0.0) {
+        return length(vec2<f32>(bx, by)) - r_bot;
+    }
+    return max(px - hw, py - h_tot);
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    if (in.screen_pos.x < in.clip_rect.x || in.screen_pos.y < in.clip_rect.y
-        || in.screen_pos.x > in.clip_rect.z || in.screen_pos.y > in.clip_rect.w) {
+    let kind = i32(in.params.z + 0.5);
+    if (kind != 48
+        && (in.screen_pos.x < in.clip_rect.x || in.screen_pos.y < in.clip_rect.y
+            || in.screen_pos.x > in.clip_rect.z || in.screen_pos.y > in.clip_rect.w)) {
         discard;
     }
 
     let win_alpha = clamp(globals.win_anim.y, 0.0, 1.0);
-    let kind = i32(in.params.z + 0.5);
     let r = in.params.x;
     let border_w = in.params.y;
     let glass_strength = in.params.w;
@@ -216,6 +242,83 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let blended = mix(calm_bg, in.fill_color.rgb, tint_opacity);
         let final_a = clamp(in.fill_color.a, 0.0, 1.0) * win_alpha;
         return vec4<f32>(lin_to_srgb(blended), final_a);
+    }
+
+    // --- Kind 47: TopBar-Attached Seamless Concave-Shoulder Liquid Droplet ---
+    // Discards `py < 0.0` (eliminates `vs_main`'s 2px AA padding from overlapping TopBar and
+    // creating a 2px double-stacked dark seam line!) and matches TopBar's exact glass formula.
+    if (kind == 47) {
+        let h_tot = max(in.half_size.y * 2.0, 1.0);
+        let py = in.local_pos.y + in.half_size.y;
+        if (py < 0.0) {
+            discard;
+        }
+        let px = abs(in.local_pos.x);
+        let r_neck = clamp(in.params.y, 0.0, min(in.half_size.x * 0.42, h_tot * 0.48));
+        let hw = max(in.half_size.x - r_neck, 1.0);
+        let r_bot = clamp(in.params.x, 0.0, min(hw, max(h_tot - r_neck, 0.0)));
+
+        let d = sd_topbar_liquid_notch(px, py, hw, h_tot, r_bot, r_neck);
+
+        let aa = max(fwidth(d) * 0.55, 0.55);
+        let shape_alpha = 1.0 - smoothstep(-aa, aa, d);
+        if (shape_alpha <= 0.001) {
+            discard;
+        }
+
+        var col = in.fill_color.rgb;
+        var alpha = in.fill_color.a;
+        let mix_t = clamp(globals.glass_mix, 0.0, 1.0);
+        let eff_mix = mix_t * clamp(glass_strength, 0.0, 1.0);
+        if (eff_mix > 0.005) {
+            // Identical formula to the Top Menu Bar (`!has_rounded_edge` path below)
+            // so TopBar and the hanging liquid droplet have 0.00% color or opacity mismatch!
+            alpha = mix(alpha, alpha * 0.62, eff_mix);
+            col = col * (1.0 + 0.14 * eff_mix);
+        }
+
+        let final_a = clamp(alpha * shape_alpha, 0.0, 1.0) * win_alpha;
+        return vec4<f32>(lin_to_srgb(col), final_a);
+    }
+
+    // --- Kind 48: Snap Ghost Preview with True CSG Boolean Subtraction of Liquid Droplet ---
+    // Computes `d = max(d_ghost, -d_notch)` so the Ghost Preview's thin border dynamically wraps
+    // around ONLY the exact touching concave shoulders, rounded corners, and bottom edge of the
+    // liquid droplet with razor-sharp fwidth AA and ZERO rectangular cuts or interior bleed!
+    if (kind == 48) {
+        var d = sd_squircle_n(in.local_pos, in.half_size, r, 4.2);
+
+        if (in.clip_rect.z > 0.5) {
+            let n_cx = in.fill_color_b.x;
+            let n_top = in.fill_color_b.y;
+            let n_hw = in.fill_color_b.z;
+            let n_h = in.fill_color_b.w;
+            let n_rbot = in.clip_rect.x;
+            let n_rneck = in.clip_rect.y;
+            let py_n = in.screen_pos.y - n_top;
+            if (py_n >= 0.0) {
+                let px_n = abs(in.screen_pos.x - n_cx);
+                let d_n = sd_topbar_liquid_notch(px_n, py_n, n_hw, n_h, n_rbot, n_rneck);
+                d = max(d, -d_n);
+            }
+        }
+
+        let aa = max(fwidth(d) * 0.55, 0.55);
+        let shape_alpha = 1.0 - smoothstep(-aa, aa, d);
+        if (shape_alpha <= 0.001) {
+            discard;
+        }
+
+        var col = in.fill_color.rgb;
+        var alpha = in.fill_color.a;
+        if (border_w > 0.01) {
+            let inner = smoothstep(-border_w - aa, -border_w, d);
+            let border_mask = inner * shape_alpha;
+            col = mix(col, in.border_color.rgb, border_mask * in.border_color.a);
+            alpha = max(alpha, in.border_color.a * border_mask);
+        }
+        let final_a = clamp(alpha * shape_alpha, 0.0, 1.0) * win_alpha;
+        return vec4<f32>(lin_to_srgb(col), final_a);
     }
 
     // --- Kind 0 (Squircle), Kind 22 (3D Glass Capsule), Kind 44 (Horiz Grad), Kind 45 (Flat TopBar-Matched Panel) ---

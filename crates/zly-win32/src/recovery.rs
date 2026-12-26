@@ -5,21 +5,24 @@
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::Win32::System::Console::SetConsoleCtrlHandler;
+use windows::Win32::System::Console::{
+    CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT, SetConsoleCtrlHandler,
+};
 use windows::core::BOOL;
 
-use crate::Win32Shell;
+use crate::{ExplorerRestartReport, OsShellPolicyBackup, Win32Shell};
 
 struct RecoveryInner {
     restore_taskbar: AtomicBool,
     orig_autohide: AtomicBool,
     autohide_saved: AtomicBool,
-    orig_win_arranging: AtomicBool,
-    win_arranging_saved: AtomicBool,
     orig_toasts_enabled: AtomicBool,
     toasts_saved: AtomicBool,
     orig_min_animate: AtomicBool,
     min_animate_saved: AtomicBool,
+    os_policy_saved: AtomicBool,
+    os_policy_modified: AtomicBool,
+    orig_os_policy: Mutex<OsShellPolicyBackup>,
     appbar_hwnd: AtomicIsize,
     bottom_appbar_hwnd: AtomicIsize,
     orig_work_area: Mutex<Option<[i32; 4]>>,
@@ -27,7 +30,7 @@ struct RecoveryInner {
 }
 
 impl RecoveryInner {
-    fn restore_all(&self) {
+    fn restore_all(&self, allow_explorer_restart: bool) {
         let h = self.appbar_hwnd.swap(0, Ordering::AcqRel);
         if h != 0 {
             Win32Shell::unregister_appbar(h);
@@ -52,9 +55,6 @@ impl RecoveryInner {
             Win32Shell::restore_native_taskbar_state(orig);
             Win32Shell::clear_taskbar_autohide_backup();
         }
-        if self.win_arranging_saved.swap(false, Ordering::AcqRel) {
-            Win32Shell::set_win_arranging(self.orig_win_arranging.load(Ordering::Acquire));
-        }
         if self.toasts_saved.swap(false, Ordering::AcqRel) {
             Win32Shell::restore_native_windows_toast_host();
             Win32Shell::set_windows_toasts_enabled(
@@ -71,18 +71,34 @@ impl RecoveryInner {
                 Win32Shell::clear_desktop_icon_backup_file();
             }
         }
+        // Restore Windows 11 Snap Bar & Precision Touchpad policy LAST (and refresh explorer.exe
+        // once if anything changed) so twinui.dll reloads the exact original user configuration!
+        if self.os_policy_saved.swap(false, Ordering::AcqRel) {
+            let was_modified = self.os_policy_modified.swap(false, Ordering::AcqRel);
+            let orig = self
+                .orig_os_policy
+                .lock()
+                .map(|g| *g)
+                .unwrap_or_default();
+            let changed = Win32Shell::restore_os_shell_policy(orig);
+            Win32Shell::clear_os_shell_policy_backup_file();
+            if allow_explorer_restart && (changed || was_modified) {
+                let _ = Win32Shell::restart_explorer_preserving_folders();
+            }
+        }
     }
 }
 
 static ACTIVE_RECOVERY: OnceLock<Mutex<Option<Arc<RecoveryInner>>>> = OnceLock::new();
 static CTRL_HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
 
-unsafe extern "system" fn console_ctrl_recovery_handler(_ctrl_type: u32) -> BOOL {
+unsafe extern "system" fn console_ctrl_recovery_handler(ctrl_type: u32) -> BOOL {
     if let Some(lock) = ACTIVE_RECOVERY.get()
         && let Ok(g) = lock.lock()
         && let Some(inner) = g.as_ref()
     {
-        inner.restore_all();
+        let allow_restart = ctrl_type != CTRL_LOGOFF_EVENT && ctrl_type != CTRL_SHUTDOWN_EVENT;
+        inner.restore_all(allow_restart);
     }
     // Return FALSE so Windows proceeds with default termination/logoff/shutdown cleanly
     // AFTER Zly has already restored the native taskbar and work area!
@@ -101,12 +117,13 @@ impl SafeRecoveryGuard {
             restore_taskbar: AtomicBool::new(restore_taskbar),
             orig_autohide: AtomicBool::new(false),
             autohide_saved: AtomicBool::new(false),
-            orig_win_arranging: AtomicBool::new(true),
-            win_arranging_saved: AtomicBool::new(false),
             orig_toasts_enabled: AtomicBool::new(true),
             toasts_saved: AtomicBool::new(false),
             orig_min_animate: AtomicBool::new(true),
             min_animate_saved: AtomicBool::new(false),
+            os_policy_saved: AtomicBool::new(false),
+            os_policy_modified: AtomicBool::new(false),
+            orig_os_policy: Mutex::new(OsShellPolicyBackup::default()),
             appbar_hwnd: AtomicIsize::new(0),
             bottom_appbar_hwnd: AtomicIsize::new(0),
             orig_work_area: Mutex::new(None),
@@ -133,7 +150,7 @@ impl SafeRecoveryGuard {
                 let _ = std::fs::create_dir_all(&dir);
                 let _ = std::fs::write(dir.join("last_panic.txt"), format!("{info}\n"));
             }
-            panic_inner.restore_all();
+            panic_inner.restore_all(true);
             prev(info);
         }));
 
@@ -194,18 +211,82 @@ impl SafeRecoveryGuard {
         }
     }
 
-    /// Snapshots original Windows Snap/Arranging state once before Zly blocks the top Snap Bar.
-    pub fn track_win_arranging(&self) {
-        if !self.inner.win_arranging_saved.swap(true, Ordering::AcqRel) {
-            let orig = Win32Shell::get_win_arranging();
-            self.inner.orig_win_arranging.store(orig, Ordering::Release);
+    /// Snapshots the user's true pre-Zly Windows 11 Snap Bar & Precision Touchpad slide policy
+    /// once per session (preferring any crash-recovery disk backup over live registry values so
+    /// a prior hard crash NEVER overwrites the true original Windows settings!).
+    pub fn track_os_shell_policy(&self) -> OsShellPolicyBackup {
+        if !self.inner.os_policy_saved.swap(true, Ordering::AcqRel) {
+            let orig = Win32Shell::read_os_shell_policy_backup_file()
+                .unwrap_or_else(Win32Shell::read_live_os_shell_policy);
+            Win32Shell::write_os_shell_policy_backup_file(orig);
+            if let Ok(mut g) = self.inner.orig_os_policy.lock() {
+                *g = orig;
+            }
+            orig
+        } else {
+            self.inner
+                .orig_os_policy
+                .lock()
+                .map(|g| *g)
+                .unwrap_or_default()
         }
     }
 
-    /// Restores the original Windows Snap/Arranging state immediately.
-    pub fn restore_win_arranging_now(&self) {
-        if self.inner.win_arranging_saved.swap(false, Ordering::AcqRel) {
-            Win32Shell::set_win_arranging(self.inner.orig_win_arranging.load(Ordering::Acquire));
+    /// Snapshots original policy once, writes HKCU diff if needed, and returns `true` ONLY when
+    /// at least one registry value actually changed (meaning `explorer.exe` must be refreshed).
+    pub fn prepare_os_shell_policy_change(
+        &self,
+        disable_snap_bar: bool,
+        disable_touchpad_slides: bool,
+    ) -> bool {
+        let orig = self.track_os_shell_policy();
+        let changed =
+            Win32Shell::apply_os_shell_policy(disable_snap_bar, disable_touchpad_slides, orig);
+        if changed {
+            self.inner.os_policy_modified.store(true, Ordering::Release);
+        }
+        changed
+    }
+
+    /// Returns `true` if Zly modified Windows Snap Bar / Touchpad registry keys during this session.
+    pub fn has_modified_os_shell_policy(&self) -> bool {
+        self.inner.os_policy_saved.load(Ordering::Acquire)
+            && self.inner.os_policy_modified.load(Ordering::Acquire)
+    }
+
+    /// Applies Zly's active Snap Bar & Precision Touchpad policy to HKCU Registry and performs
+    /// a controlled `explorer.exe` restart ONLY if at least one registry value actually changed.
+    pub fn apply_os_shell_policy_and_refresh(
+        &self,
+        disable_snap_bar: bool,
+        disable_touchpad_slides: bool,
+    ) -> Option<ExplorerRestartReport> {
+        if self.prepare_os_shell_policy_change(disable_snap_bar, disable_touchpad_slides) {
+            Some(Win32Shell::restart_explorer_preserving_folders())
+        } else {
+            None
+        }
+    }
+
+    /// Restores the exact original pre-Zly Snap Bar & Precision Touchpad policy immediately
+    /// and restarts `explorer.exe` once if any value changed (preserving open Explorer folders).
+    pub fn restore_os_shell_policy_now(&self, restart_explorer: bool) -> Option<ExplorerRestartReport> {
+        if !self.inner.os_policy_saved.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        let was_modified = self.inner.os_policy_modified.swap(false, Ordering::AcqRel);
+        let orig = self
+            .inner
+            .orig_os_policy
+            .lock()
+            .map(|g| *g)
+            .unwrap_or_default();
+        let changed = Win32Shell::restore_os_shell_policy(orig);
+        Win32Shell::clear_os_shell_policy_backup_file();
+        if restart_explorer && (changed || was_modified) {
+            Some(Win32Shell::restart_explorer_preserving_folders())
+        } else {
+            None
         }
     }
 
@@ -268,6 +349,6 @@ impl SafeRecoveryGuard {
 
 impl Drop for SafeRecoveryGuard {
     fn drop(&mut self) {
-        self.inner.restore_all();
+        self.inner.restore_all(true);
     }
 }

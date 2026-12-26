@@ -131,6 +131,62 @@ impl UiQuad {
         }
     }
 
+    /// TopBar-attached seamless concave-shoulder liquid droplet (`kind = 47`):
+    /// - `(x, y, w, h)` spans the full droplet INCLUDING both concave shoulders (`w = body_w + 2 * neck_radius`).
+    /// - Renders with the exact TopBar surface/translucency formula and continuous 1px outer hairline
+    ///   flowing smoothly from the TopBar bottom edge through both concave shoulders and bottom corners.
+    #[inline]
+    pub fn topbar_liquid_notch(
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        bottom_radius: f32,
+        neck_radius: f32,
+        fill: [f32; 4],
+        border: [f32; 4],
+        glass_strength: f32,
+    ) -> Self {
+        Self {
+            rect: [x, y, w, h],
+            fill_color: fill,
+            fill_color_b: fill,
+            border_color: border,
+            params: [bottom_radius, neck_radius, 47.0, glass_strength],
+            clip_rect: FULL_CLIP,
+        }
+    }
+
+    /// Snap Ghost Preview (`kind = 48`) with exact complementary curved cutout matching
+    /// `topbar_liquid_notch` (`kind = 47`): zero rectangular bite around concave shoulders and
+    /// zero ghost bleed through the translucent TopBar-matched droplet!
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn snap_ghost_with_notch_cutout(
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        fill: [f32; 4],
+        border: [f32; 4],
+        border_w: f32,
+        notch_geom: Option<[f32; 6]>, // [cx_px, top_y_px, body_hw_px, h_px, r_bot_px, r_neck_px]
+    ) -> Self {
+        let (n_box, n_rad) = match notch_geom {
+            Some([cx, ty, hw, nh, rb, rn]) => ([cx, ty, hw, nh], [rb, rn, 1.0, 0.0]),
+            None => ([0.0; 4], [0.0; 4]),
+        };
+        Self {
+            rect: [x, y, w, h],
+            fill_color: fill,
+            fill_color_b: n_box,
+            border_color: border,
+            params: [radius, border_w, 48.0, 0.0],
+            clip_rect: n_rad,
+        }
+    }
+
     /// Applies a smooth top-to-bottom vertical GPU color gradient (`fill_color` -> `bottom`).
     #[inline]
     pub fn with_v_gradient(mut self, bottom: [f32; 4]) -> Self {
