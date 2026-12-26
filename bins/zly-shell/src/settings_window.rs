@@ -15,8 +15,8 @@ use zly_gpu::{UiQuad, UiScene, UiTextRun, srgb_rgba};
 use zly_win32::{HotkeyActionId, HotkeyBinding, KeyChord, PingMonitor};
 
 use crate::storage::{
-    CustomAppSlot, DockStyle, PopoverStyleMode, RimOpticsPreset, RimOpticsScope, SurfaceTheme,
-    ThemePalette, UserSettings,
+    ContextMenuScope, CustomAppSlot, DockStyle, PopoverStyleMode, RimOpticsPreset, RimOpticsScope,
+    SurfaceTheme, ThemePalette, UserSettings,
 };
 use crate::ui_kit::{HitBox, slider_frac as kit_slider_frac};
 
@@ -135,12 +135,14 @@ impl ShortcutCategory {
 pub enum SettingsSection {
     Appearance,
     RimOptics,
+    PopoverAppearance,
     Dock,
     Notifications,
     ModulesHub,
     ModuleDetail(ModuleSubPage),
     Shortcuts,
     System,
+    DesktopMenuCustomize,
 }
 
 impl SettingsSection {
@@ -156,7 +158,8 @@ impl SettingsSection {
     pub fn sidebar_matches(self, item: SettingsSection) -> bool {
         match (self, item) {
             (Self::ModuleDetail(_), Self::ModulesHub) => true,
-            (Self::RimOptics, Self::Appearance) => true,
+            (Self::RimOptics | Self::PopoverAppearance, Self::Appearance) => true,
+            (Self::DesktopMenuCustomize, Self::System) => true,
             (a, b) => a == b,
         }
     }
@@ -165,12 +168,14 @@ impl SettingsSection {
         match self {
             Self::Appearance => "Appearance & Theme".to_owned(),
             Self::RimOptics => "Appearance  ›  Edge Reflection & Refraction".to_owned(),
+            Self::PopoverAppearance => "Appearance  ›  Popovers & Menus Theme".to_owned(),
             Self::Dock => "Dock & Taskbar".to_owned(),
             Self::Notifications => "Notifications & Banners".to_owned(),
             Self::ModulesHub => "Modules Hub".to_owned(),
             Self::ModuleDetail(sub) => format!("Modules  ›  {}", sub.title()),
             Self::Shortcuts => "Global Multi-Key Shortcuts".to_owned(),
             Self::System => "System & Animations".to_owned(),
+            Self::DesktopMenuCustomize => "System  ›  Desktop Right-Click Menu".to_owned(),
         }
     }
 }
@@ -205,10 +210,30 @@ pub enum SettingsWinAction {
     SelectSection(SettingsSection),
     SelectShortcutCategory(ShortcutCategory),
     SetUnifiedTheme(SurfaceTheme),
+    SetPopoverTheme(Option<SurfaceTheme>),
     SetRimOpticsPreset(RimOpticsPreset),
     SetRimOpticsScope(RimOpticsScope),
     SetPopoverStyle(PopoverStyleMode),
     ToggleSyncPopoverWithTopBar,
+    // Desktop Right-Click Menu Customization (M1)
+    ToggleCtxNewFolder,
+    ToggleCtxNewTextFile,
+    ToggleCtxSpotlight,
+    ToggleCtxTerminal,
+    ToggleCtxDesktopFolder,
+    ToggleCtxCycleGlass,
+    ToggleCtxZlySettings,
+    ToggleCtxPersonalize,
+    ToggleCtxRefresh,
+    ToggleCtxItemTerminal,
+    ToggleCtxItemReveal,
+    ToggleCtxItemCopyPath,
+    ToggleCtxItemProperties,
+    AddCtxCustomFile,
+    AddCtxCustomFolder,
+    CycleCtxCustomScope(usize),
+    RemoveCtxCustomItem(usize),
+    ResetDesktopMenuDefaults,
     StartSlider(SettingsSliderKind),
     SetDockStyle(DockStyle),
     ToggleDockAppHarmony,
@@ -865,14 +890,120 @@ impl SettingsWindowState {
                 );
                 y += 58.0;
 
-                // Popover Design Style Picker (Monolith vs Flat Cards — strictly flat, zero gradients)
+                // Popover Design Style Picker + Drill-Down to Independent Popover Theme Customization
+                let ps_h = 62.0;
+                scene.quads.push(UiQuad::squircle(
+                    cx * s, y * s, cw * s, ps_h * s, 9.0 * s,
+                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a), bdr, 1.0 * s, 0.0,
+                ));
+                let pop_theme_lbl = settings
+                    .popover_theme
+                    .map(|t| t.label().to_owned())
+                    .unwrap_or_else(|| format!("Match Global ({})", settings.surface_theme.label()));
+                scene.texts.push(UiTextRun::single_line(
+                    format!("Popovers & Menus  ·  Theme: {pop_theme_lbl}"),
+                    (cx + 12.0) * s, (y + 8.0) * s, (cw - 160.0) * s,
+                    11.4 * s, 15.0 * s, TEXT_SECONDARY,
+                ));
+                self.draw_action_btn(
+                    scene, s, pal, card_a, bdr,
+                    cx + cw - 146.0, y + 5.0, 134.0, 21.0,
+                    "Popover Theme ›",
+                    SettingsWinAction::SelectSection(SettingsSection::PopoverAppearance),
+                );
+                let ps_gap = 8.0;
+                let ps_w = (cw - 24.0 - ps_gap) * 0.5;
+                for (i, mode) in PopoverStyleMode::ALL.into_iter().enumerate() {
+                    let px = cx + 12.0 + i as f32 * (ps_w + ps_gap);
+                    let py = y + 31.0;
+                    let active = settings.popover_style == mode;
+                    let hr = SettingsHit {
+                        x: px, y: py, w: ps_w, h: 24.0,
+                        action: SettingsWinAction::SetPopoverStyle(mode),
+                    };
+                    let hov = self.hovered && hr.contains(self.cursor_log[0], self.cursor_log[1]);
+                    scene.quads.push(UiQuad::squircle(
+                        px * s, py * s, ps_w * s, 24.0 * s, 6.0 * s,
+                        if active {
+                            srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], 0.96)
+                        } else if hov {
+                            srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], 0.85)
+                        } else {
+                            srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 0.72)
+                        },
+                        if active {
+                            srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.85)
+                        } else {
+                            bdr
+                        },
+                        1.0 * s, 0.0,
+                    ));
+                    scene.texts.push(
+                        UiTextRun::single_line(
+                            mode.label().to_owned(), px * s, (py + 4.5) * s, ps_w * s,
+                            11.4 * s, 15.0 * s, if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                        )
+                        .centered(),
+                    );
+                    self.hits.push(hr);
+                }
+            }
+            SettingsSection::PopoverAppearance => {
+                let mut y = y0;
+                self.draw_section_lbl(scene, s, cx, y, "POPOVER, NOTIFICATION & RIGHT-CLICK MENU THEME");
+                y += 18.0;
+
+                // Popover Independent Theme Card (`Match Global` + all 10 Theme Swatches)
+                let th_h = 84.0;
+                scene.quads.push(UiQuad::squircle(
+                    cx * s, y * s, cw * s, th_h * s, 9.0 * s,
+                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a), bdr, 1.0 * s, 0.0,
+                ));
+                let cur_pop_lbl = settings
+                    .popover_theme
+                    .map(|t| format!("Custom: {}", t.label()))
+                    .unwrap_or_else(|| format!("Match Global ({})", settings.surface_theme.label()));
+                scene.texts.push(UiTextRun::single_line(
+                    cur_pop_lbl,
+                    (cx + 12.0) * s, (y + 10.0) * s, (cw - 148.0) * s,
+                    12.0 * s, 16.0 * s, TEXT_PRIMARY,
+                ));
+                self.draw_small_pill(
+                    scene, s, pal, bdr,
+                    cx + cw - 126.0, y + 6.0, 114.0, 24.0,
+                    "Match Global",
+                    settings.popover_theme.is_none(),
+                    SettingsWinAction::SetPopoverTheme(None),
+                );
+                let gap = 7.0;
+                let n = SurfaceTheme::ALL.len() as f32;
+                let sw = (cw - 24.0 - gap * (n - 1.0)) / n;
+                for (i, th) in SurfaceTheme::ALL.into_iter().enumerate() {
+                    let sx = cx + 12.0 + i as f32 * (sw + gap);
+                    let sy = y + 42.0;
+                    let active = settings.popover_theme == Some(th);
+                    let rgb = th.surface_rgb();
+                    scene.quads.push(UiQuad::squircle(
+                        sx * s, sy * s, sw * s, 30.0 * s, 6.0 * s,
+                        srgb_rgba(rgb[0], rgb[1], rgb[2], 1.0),
+                        if active { srgb_rgba(0xF4, 0xF4, 0xF5, 0.96) } else { srgb_rgba(0xFF, 0xFF, 0xFF, 0.16) },
+                        if active { 2.0 * s } else { 1.0 * s }, 0.0,
+                    ));
+                    self.hits.push(SettingsHit {
+                        x: sx, y: sy, w: sw, h: 30.0,
+                        action: SettingsWinAction::SetPopoverTheme(Some(th)),
+                    });
+                }
+                y += th_h + 12.0;
+
+                // Popover Design Language (`Monolith` vs `Flat Cards`)
                 let ps_h = 58.0;
                 scene.quads.push(UiQuad::squircle(
                     cx * s, y * s, cw * s, ps_h * s, 9.0 * s,
                     srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a), bdr, 1.0 * s, 0.0,
                 ));
                 scene.texts.push(UiTextRun::single_line(
-                    "Top Bar Popover Style  ·  Zero Gradients, Calm Top Bar Matte/Glass".to_owned(),
+                    "Popover Layout Style  ·  Zero Gradients, Calm Flat Surfaces".to_owned(),
                     (cx + 12.0) * s, (y + 7.5) * s, (cw - 24.0) * s,
                     11.4 * s, 15.0 * s, TEXT_SECONDARY,
                 ));
@@ -912,6 +1043,61 @@ impl SettingsWindowState {
                     );
                     self.hits.push(hr);
                 }
+                y += ps_h + 12.0;
+
+                let pop_pct_val = if settings.sync_popover_with_topbar {
+                    format!("TopBar {}%", settings.topbar_glass_percent)
+                } else if settings.popover_glass_percent == 0 {
+                    "Matte".into()
+                } else {
+                    format!("{}%", settings.popover_glass_percent)
+                };
+                self.draw_slider_card(
+                    scene, s, pal, card_a, bdr, cx, y, half,
+                    "Popovers & Menus Glass",
+                    &pop_pct_val,
+                    if settings.sync_popover_with_topbar {
+                        settings.topbar_glass_percent as f32 / 100.0
+                    } else {
+                        settings.popover_glass_percent as f32 / 100.0
+                    },
+                    SettingsSliderKind::PopoverGlass,
+                );
+                self.draw_slider_card(
+                    scene, s, pal, card_a, bdr, cx + half + col_gap, y, half,
+                    "Notification Banners Glass",
+                    &if settings.notif_glass_percent == 0 { "Matte".into() } else { format!("{}%", settings.notif_glass_percent) },
+                    settings.notif_glass_percent as f32 / 100.0,
+                    SettingsSliderKind::NotifGlass,
+                );
+                y += 64.0;
+
+                self.draw_toggle_card(
+                    scene, s, pal, card_a, bdr, cx, y, half,
+                    "Sync Glass % with Top Bar",
+                    "Keep popovers & Top Bar at identical translucency",
+                    settings.sync_popover_with_topbar,
+                    SettingsWinAction::ToggleSyncPopoverWithTopBar,
+                );
+                self.draw_toggle_card(
+                    scene, s, pal, card_a, bdr, cx + half + col_gap, y, half,
+                    "Control Center Footer Tiles",
+                    "Show quick-layout actions at bottom of popover",
+                    settings.show_cc_footer,
+                    SettingsWinAction::ToggleCcFooter,
+                );
+                y += 64.0;
+
+                self.draw_action_btn(
+                    scene, s, pal, card_a, bdr, cx, y, half, 34.0,
+                    "Edge Reflection & Refraction  ›",
+                    SettingsWinAction::SelectSection(SettingsSection::RimOptics),
+                );
+                self.draw_action_btn(
+                    scene, s, pal, card_a, bdr, cx + half + col_gap, y, half, 34.0,
+                    "Customize Right-Click Menu  ›",
+                    SettingsWinAction::SelectSection(SettingsSection::DesktopMenuCustomize),
+                );
             }
             SettingsSection::RimOptics => {
                 let mut y = y0;
@@ -1366,10 +1552,105 @@ impl SettingsWindowState {
                     );
                 }
                 y += 44.0;
-                self.draw_action_btn(scene, s, pal, card_a, bdr, cx, y, half, 34.0, "Preview Liquid Glass Notification", SettingsWinAction::PreviewNotification);
+                self.draw_action_btn(scene, s, pal, card_a, bdr, cx, y, half, 34.0, "Customize Right-Click Menu  ›", SettingsWinAction::SelectSection(SettingsSection::DesktopMenuCustomize));
                 self.draw_action_btn(scene, s, pal, card_a, bdr, cx + half + col_gap, y, half, 34.0, "Restore Removed Dock Apps", SettingsWinAction::RestoreDockItems);
                 y += 44.0;
-                self.draw_action_btn(scene, s, pal, card_a, bdr, cx, y, cw, 34.0, "Quit Zly & Restore Windows Taskbar", SettingsWinAction::QuitShell);
+                self.draw_action_btn(scene, s, pal, card_a, bdr, cx, y, half, 34.0, "Preview Liquid Glass Notification", SettingsWinAction::PreviewNotification);
+                self.draw_action_btn(scene, s, pal, card_a, bdr, cx + half + col_gap, y, half, 34.0, "Quit Zly & Restore Taskbar", SettingsWinAction::QuitShell);
+            }
+            SettingsSection::DesktopMenuCustomize => {
+                let mut y = y0;
+                let cfg = &settings.desktop_menu;
+                self.draw_section_lbl(scene, s, cx, y, "EMPTY DESKTOP RIGHT-CLICK OPTIONS (TOGGLE VISIBILITY)");
+                y += 16.0;
+                let empty_items = [
+                    ("New Folder", cfg.show_new_folder, SettingsWinAction::ToggleCtxNewFolder),
+                    ("New Text Note", cfg.show_new_text_file, SettingsWinAction::ToggleCtxNewTextFile),
+                    ("Spotlight Search", cfg.show_spotlight, SettingsWinAction::ToggleCtxSpotlight),
+                    ("Open Terminal", cfg.show_terminal, SettingsWinAction::ToggleCtxTerminal),
+                    ("Desktop Folder", cfg.show_desktop_folder, SettingsWinAction::ToggleCtxDesktopFolder),
+                    ("Cycle Liquid Glass", cfg.show_cycle_glass, SettingsWinAction::ToggleCtxCycleGlass),
+                    ("Zly Settings", cfg.show_zly_settings, SettingsWinAction::ToggleCtxZlySettings),
+                    ("Personalize Display", cfg.show_personalize, SettingsWinAction::ToggleCtxPersonalize),
+                    ("Refresh Desktop", cfg.show_refresh, SettingsWinAction::ToggleCtxRefresh),
+                ];
+                let col3_gap = 8.0;
+                let col3_w = (cw - col3_gap * 2.0) / 3.0;
+                for (i, (lbl, on, act)) in empty_items.into_iter().enumerate() {
+                    let bx = cx + (i % 3) as f32 * (col3_w + col3_gap);
+                    let by = y + (i / 3) as f32 * 38.0;
+                    self.draw_compact_check_chip(scene, s, pal, card_a, bdr, bx, by, col3_w, 32.0, lbl, on, act);
+                }
+                y += 3.0 * 38.0 + 10.0;
+
+                self.draw_section_lbl(scene, s, cx, y, "FILE & FOLDER OPTIONS (OPEN & MOVE TO TRASH STAY ALWAYS AVAILABLE)");
+                y += 16.0;
+                let file_items = [
+                    ("Open in Terminal (Folders)", cfg.show_item_terminal, SettingsWinAction::ToggleCtxItemTerminal),
+                    ("Show in Explorer (Files)", cfg.show_item_reveal, SettingsWinAction::ToggleCtxItemReveal),
+                    ("Copy Path", cfg.show_item_copy_path, SettingsWinAction::ToggleCtxItemCopyPath),
+                    ("Properties", cfg.show_item_properties, SettingsWinAction::ToggleCtxItemProperties),
+                ];
+                for (i, (lbl, on, act)) in file_items.into_iter().enumerate() {
+                    let bx = cx + (i % 2) as f32 * (half + col_gap);
+                    let by = y + (i / 2) as f32 * 38.0;
+                    self.draw_compact_check_chip(scene, s, pal, card_a, bdr, bx, by, half, 32.0, lbl, on, act);
+                }
+                y += 2.0 * 38.0 + 12.0;
+
+                self.draw_section_lbl(
+                    scene, s, cx, y,
+                    &format!("CUSTOM RIGHT-CLICK ACTIONS ({} ADDED)", cfg.custom_items.len()),
+                );
+                y += 16.0;
+                self.draw_action_btn(scene, s, pal, card_a, bdr, cx, y, 176.0, 30.0, "+ Add App / File...", SettingsWinAction::AddCtxCustomFile);
+                self.draw_action_btn(scene, s, pal, card_a, bdr, cx + 184.0, y, 152.0, 30.0, "+ Add Folder...", SettingsWinAction::AddCtxCustomFolder);
+                self.draw_action_btn(scene, s, pal, card_a, bdr, cx + cw - 134.0, y, 134.0, 30.0, "Reset Defaults", SettingsWinAction::ResetDesktopMenuDefaults);
+                y += 38.0;
+
+                if cfg.custom_items.is_empty() {
+                    scene.texts.push(UiTextRun::single_line(
+                        "No custom right-click actions yet. Click '+ Add App / File...' to launch any tool or open right-clicked files with it.".to_owned(),
+                        cx * s, (y + 8.0) * s, cw * s, 11.2 * s, 15.0 * s, TEXT_SECONDARY,
+                    ));
+                } else {
+                    for (idx, item) in cfg.custom_items.iter().take(6).enumerate() {
+                        let rh = 34.0;
+                        scene.quads.push(UiQuad::squircle(
+                            cx * s, y * s, cw * s, rh * s, 7.0 * s,
+                            srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a), bdr, 1.0 * s, 0.0,
+                        ));
+                        scene.texts.push(
+                            UiTextRun::single_line(
+                                item.label.clone(),
+                                (cx + 10.0) * s, (y + 9.0) * s, 150.0 * s, 11.8 * s, 15.0 * s, TEXT_PRIMARY,
+                            )
+                            .bold(),
+                        );
+                        scene.texts.push(UiTextRun::single_line(
+                            item.command.clone(),
+                            (cx + 166.0) * s, (y + 9.5) * s, (cw - 294.0) * s, 10.6 * s, 14.0 * s, TEXT_SECONDARY,
+                        ));
+                        let scope_lbl = format!("Show: {}", item.scope.label());
+                        self.draw_small_pill(
+                            scene, s, pal, bdr,
+                            cx + cw - 120.0, y + 4.0, 88.0, 26.0,
+                            &scope_lbl, item.scope == ContextMenuScope::Both,
+                            SettingsWinAction::CycleCtxCustomScope(idx),
+                        );
+                        let rm_hit = SettingsHit {
+                            x: cx + cw - 26.0, y: y + 4.0, w: 22.0, h: 26.0,
+                            action: SettingsWinAction::RemoveCtxCustomItem(idx),
+                        };
+                        let rm_hov = self.hovered && rm_hit.contains(self.cursor_log[0], self.cursor_log[1]);
+                        scene.quads.push(UiQuad::glyph(
+                            (rm_hit.x + 6.0) * s, (rm_hit.y + 8.0) * s, 10.0 * s, 8,
+                            if rm_hov { srgb_rgba(0xF8, 0x71, 0x71, 1.0) } else { srgb_rgba(0x84, 0x84, 0x8E, 0.92) },
+                        ));
+                        self.hits.push(rm_hit);
+                        y += rh + 6.0;
+                    }
+                }
             }
         }
     }
@@ -2000,8 +2281,9 @@ impl SettingsWindowState {
             )
             .right(),
         );
-        let gap = 8.0;
-        let sw = (w - 24.0 - gap * 7.0) / 8.0;
+        let gap = 7.0;
+        let n = SurfaceTheme::ALL.len() as f32;
+        let sw = (w - 24.0 - gap * (n - 1.0)) / n;
         for (i, th) in SurfaceTheme::ALL.into_iter().enumerate() {
             let sx = x + 12.0 + i as f32 * (sw + gap);
             let sy = y + 32.0;
@@ -2018,6 +2300,59 @@ impl SettingsWindowState {
                 action: SettingsWinAction::SetUnifiedTheme(th),
             });
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_compact_check_chip(
+        &mut self,
+        scene: &mut UiScene,
+        s: f32,
+        pal: ThemePalette,
+        card_a: f32,
+        bdr: [f32; 4],
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        label: &str,
+        on: bool,
+        action: SettingsWinAction,
+    ) {
+        let hr = SettingsHit { x, y, w, h, action };
+        let hov = self.hovered && hr.contains(self.cursor_log[0], self.cursor_log[1]);
+        scene.quads.push(UiQuad::squircle(
+            x * s, y * s, w * s, h * s, 7.0 * s,
+            if hov {
+                srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], 0.90)
+            } else {
+                srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a)
+            },
+            bdr, 1.0 * s, 0.0,
+        ));
+        let bx = x + 10.0;
+        let by = y + (h - 15.0) * 0.5;
+        scene.quads.push(UiQuad::squircle(
+            bx * s, by * s, 15.0 * s, 15.0 * s, 4.0 * s,
+            if on {
+                srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], 1.0)
+            } else {
+                srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 1.0)
+            },
+            if on { srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.90) } else { bdr },
+            1.0 * s, 0.0,
+        ));
+        if on {
+            scene.quads.push(UiQuad::glyph(
+                (bx + 2.5) * s, (by + 2.5) * s, 10.0 * s, 12,
+                srgb_rgba(0xF4, 0xF4, 0xF5, 1.0),
+            ));
+        }
+        scene.texts.push(UiTextRun::single_line(
+            label.to_owned(),
+            (x + 32.0) * s, (y + (h - 15.0) * 0.5) * s, (w - 40.0) * s,
+            11.4 * s, 15.0 * s, if on { TEXT_PRIMARY } else { TEXT_SECONDARY },
+        ));
+        self.hits.push(hr);
     }
 
     #[allow(clippy::too_many_arguments)]

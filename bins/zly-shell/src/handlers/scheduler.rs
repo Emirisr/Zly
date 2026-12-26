@@ -196,6 +196,36 @@ impl ZlyApp {
                     self.open_desktop_context_menu(px, py);
                 }
             }
+            ZlyUserEvent::FilePicked { target, path } => {
+                match target {
+                    crate::window_host::FilePickerTarget::DesktopMenuCustomItem => {
+                        let label = path
+                            .file_stem()
+                            .or_else(|| path.file_name())
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "Custom Action".to_owned());
+                        let command = path.to_string_lossy().into_owned();
+                        let scope = if path.is_dir() {
+                            crate::storage::ContextMenuScope::EmptyDesktop
+                        } else {
+                            crate::storage::ContextMenuScope::Both
+                        };
+                        self.state.settings.desktop_menu.custom_items.push(
+                            crate::storage::CustomContextMenuItem {
+                                label,
+                                command,
+                                args: String::new(),
+                                scope,
+                            },
+                        );
+                        crate::storage::save_desktop_menu_config(
+                            &self.state.settings.desktop_menu,
+                        );
+                        self.mark_all_dirty();
+                    }
+                }
+            }
         }
     }
 

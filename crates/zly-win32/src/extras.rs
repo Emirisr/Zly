@@ -9,7 +9,7 @@
 //!
 //! 100% Pure Ring-3, ZERO Admin required, ZERO DLL injection.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use windows::Win32::Devices::Bluetooth::{
@@ -28,7 +28,10 @@ use windows::Win32::NetworkManagement::WiFi::{
     WLAN_INTERFACE_INFO_LIST, WlanCloseHandle, WlanConnect, WlanDisconnect, WlanEnumInterfaces,
     WlanFreeMemory, WlanGetAvailableNetworkList, WlanOpenHandle, WlanScan, wlan_connection_mode_profile,
 };
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, STGM_READ};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize, STGM_READ,
+};
 use windows::Win32::System::Power::{
     ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
 };
@@ -44,7 +47,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
     VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{
+    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+    SIGDN_FILESYSPATH, ShellExecuteW,
+};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{GUID, Interface, PCWSTR, PWSTR, w};
 
@@ -784,6 +790,47 @@ impl Win32Extras {
         let _ = std::process::Command::new("shutdown.exe")
             .args(["/s", "/t", "0"])
             .spawn();
+    }
+
+    /// Opens Microsoft's official pure Ring-3 COM `IFileOpenDialog` to let the user choose any
+    /// file, `.exe`, `.lnk`, or script. Call from a background thread (never on the UI render loop!).
+    pub fn pick_file_dialog(title: &str) -> Option<PathBuf> {
+        run_open_dialog(title, false)
+    }
+
+    /// Opens Microsoft's official pure Ring-3 COM `IFileOpenDialog` (`FOS_PICKFOLDERS`) to let
+    /// the user choose any folder. Call from a background thread (never on the UI render loop!).
+    pub fn pick_folder_dialog(title: &str) -> Option<PathBuf> {
+        run_open_dialog(title, true)
+    }
+}
+
+fn run_open_dialog(title: &str, pick_folders: bool) -> Option<PathBuf> {
+    unsafe {
+        let hr_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let should_uninit = hr_init.is_ok();
+        let result = (|| -> Option<PathBuf> {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+            let mut opts = dialog.GetOptions().ok()?;
+            opts |= FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST;
+            if pick_folders {
+                opts |= FOS_PICKFOLDERS;
+            }
+            dialog.SetOptions(opts).ok()?;
+            let wide_title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+            let _ = dialog.SetTitle(PCWSTR(wide_title.as_ptr()));
+            dialog.Show(None).ok()?;
+            let item = dialog.GetResult().ok()?;
+            let pw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path_str = pw.to_string().ok();
+            CoTaskMemFree(Some(pw.0 as *const _));
+            path_str.filter(|s| !s.is_empty()).map(PathBuf::from)
+        })();
+        if should_uninit {
+            CoUninitialize();
+        }
+        result
     }
 }
 

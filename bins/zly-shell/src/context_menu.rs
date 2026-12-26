@@ -51,9 +51,27 @@ pub enum DesktopMenuAction {
     OpenItems(Vec<PathBuf>),
     CopyItemPaths(Vec<PathBuf>),
     DeleteItemsToTrash(Vec<PathBuf>),
+    // User-configured custom right-click command (app/file/folder with optional `{path}`)
+    RunCustom {
+        command: String,
+        args: String,
+        target_path: Option<PathBuf>,
+    },
 }
 
 pub type DesktopMenuRow = HitBox<DesktopMenuAction>;
+
+enum MenuEntry {
+    Header(String),
+    Item {
+        label: String,
+        hint: &'static str,
+        glyph: u32,
+        danger: bool,
+        action: DesktopMenuAction,
+    },
+    Divider,
+}
 
 pub struct DesktopContextMenuState {
     pub target: DesktopHitTarget,
@@ -84,6 +102,302 @@ impl DesktopContextMenuState {
             .map(|r| r.action.clone())
     }
 
+    /// Computes exact dynamic window height (logical px) for the currently visible built-in & custom items.
+    pub fn preferred_height_log(&self, settings: &UserSettings) -> f32 {
+        let items = self.build_entries(settings);
+        let row_h = 29.0f32;
+        let mut content_h = 16.0f32 + 22.0;
+        for e in &items {
+            content_h += match e {
+                MenuEntry::Header(_) => 26.0,
+                MenuEntry::Divider => 9.0,
+                MenuEntry::Item { .. } => row_h + 1.0,
+            };
+        }
+        (content_h + PAD_Y * 2.0).clamp(112.0, 560.0)
+    }
+
+    fn build_entries(&self, settings: &UserSettings) -> Vec<MenuEntry> {
+        let cfg = &settings.desktop_menu;
+        let mut raw: Vec<MenuEntry> = match &self.target {
+            DesktopHitTarget::EmptyDesktop => {
+                let mut v = Vec::with_capacity(16);
+                if cfg.show_new_folder {
+                    v.push(MenuEntry::Item {
+                        label: "New Folder".into(),
+                        hint: "",
+                        glyph: 2,
+                        danger: false,
+                        action: DesktopMenuAction::NewFolder,
+                    });
+                }
+                if cfg.show_new_text_file {
+                    v.push(MenuEntry::Item {
+                        label: "New Text Note".into(),
+                        hint: "",
+                        glyph: 4,
+                        danger: false,
+                        action: DesktopMenuAction::NewTextFile,
+                    });
+                }
+                v.push(MenuEntry::Divider);
+                if cfg.show_spotlight {
+                    v.push(MenuEntry::Item {
+                        label: "Spotlight Search".into(),
+                        hint: "Alt+Space",
+                        glyph: 1,
+                        danger: false,
+                        action: DesktopMenuAction::OpenSpotlight,
+                    });
+                }
+                if cfg.show_terminal {
+                    v.push(MenuEntry::Item {
+                        label: "Open Terminal Here".into(),
+                        hint: "",
+                        glyph: 7,
+                        danger: false,
+                        action: DesktopMenuAction::OpenTerminal,
+                    });
+                }
+                if cfg.show_desktop_folder {
+                    v.push(MenuEntry::Item {
+                        label: "Open Desktop Folder".into(),
+                        hint: "",
+                        glyph: 6,
+                        danger: false,
+                        action: DesktopMenuAction::OpenDesktopExplorer,
+                    });
+                }
+                v.push(MenuEntry::Divider);
+                if cfg.show_cycle_glass {
+                    v.push(MenuEntry::Item {
+                        label: "Cycle Liquid Glass".into(),
+                        hint: "Glass",
+                        glyph: 20,
+                        danger: false,
+                        action: DesktopMenuAction::CycleLiquidGlass,
+                    });
+                }
+                if cfg.show_zly_settings {
+                    v.push(MenuEntry::Item {
+                        label: "Zly Settings...".into(),
+                        hint: "",
+                        glyph: 11,
+                        danger: false,
+                        action: DesktopMenuAction::OpenZlySettings,
+                    });
+                }
+                if cfg.show_personalize {
+                    v.push(MenuEntry::Item {
+                        label: "Personalize Display".into(),
+                        hint: "",
+                        glyph: 3,
+                        danger: false,
+                        action: DesktopMenuAction::OpenPersonalize,
+                    });
+                }
+                v.push(MenuEntry::Divider);
+                if cfg.show_refresh {
+                    v.push(MenuEntry::Item {
+                        label: "Refresh Desktop".into(),
+                        hint: "F5",
+                        glyph: 21,
+                        danger: false,
+                        action: DesktopMenuAction::RefreshDesktop,
+                    });
+                }
+                let custom: Vec<_> = cfg
+                    .custom_items
+                    .iter()
+                    .filter(|c| c.scope.matches_empty())
+                    .collect();
+                if !custom.is_empty() {
+                    v.push(MenuEntry::Divider);
+                    for c in custom {
+                        v.push(MenuEntry::Item {
+                            label: c.label.clone(),
+                            hint: "",
+                            glyph: 42,
+                            danger: false,
+                            action: DesktopMenuAction::RunCustom {
+                                command: c.command.clone(),
+                                args: c.args.clone(),
+                                target_path: None,
+                            },
+                        });
+                    }
+                }
+                // Safety fallback: never display an empty menu if user toggled every item off!
+                if !v.iter().any(|e| matches!(e, MenuEntry::Item { .. })) {
+                    v.push(MenuEntry::Item {
+                        label: "Zly Settings...".into(),
+                        hint: "",
+                        glyph: 11,
+                        danger: false,
+                        action: DesktopMenuAction::OpenZlySettings,
+                    });
+                }
+                v
+            }
+            DesktopHitTarget::RecycleBin { name } => vec![
+                MenuEntry::Header(name.clone()),
+                MenuEntry::Item {
+                    label: "Open Recycle Bin".into(),
+                    hint: "Enter",
+                    glyph: 2,
+                    danger: false,
+                    action: DesktopMenuAction::OpenRecycleBin,
+                },
+                MenuEntry::Item {
+                    label: "Empty Recycle Bin".into(),
+                    hint: "",
+                    glyph: 8,
+                    danger: true,
+                    action: DesktopMenuAction::EmptyRecycleBin,
+                },
+                MenuEntry::Divider,
+                MenuEntry::Item {
+                    label: "Remove from Desktop".into(),
+                    hint: "Override",
+                    glyph: 8,
+                    danger: true,
+                    action: DesktopMenuAction::RemoveRecycleBinFromDesktop,
+                },
+                MenuEntry::Divider,
+                MenuEntry::Item {
+                    label: "Refresh Desktop".into(),
+                    hint: "F5",
+                    glyph: 21,
+                    danger: false,
+                    action: DesktopMenuAction::RefreshDesktop,
+                },
+            ],
+            DesktopHitTarget::FileOrFolder { name, path, is_dir } => {
+                let mut v = vec![
+                    MenuEntry::Header(name.clone()),
+                    MenuEntry::Item {
+                        label: "Open".into(),
+                        hint: "Enter",
+                        glyph: if *is_dir { 2 } else { 4 },
+                        danger: false,
+                        action: DesktopMenuAction::OpenItem(path.clone()),
+                    },
+                ];
+                if *is_dir && cfg.show_item_terminal {
+                    v.push(MenuEntry::Item {
+                        label: "Open in Terminal".into(),
+                        hint: "",
+                        glyph: 7,
+                        danger: false,
+                        action: DesktopMenuAction::OpenItemTerminal(path.clone()),
+                    });
+                } else if !*is_dir && cfg.show_item_reveal {
+                    v.push(MenuEntry::Item {
+                        label: "Show in Explorer".into(),
+                        hint: "",
+                        glyph: 6,
+                        danger: false,
+                        action: DesktopMenuAction::RevealItem(path.clone()),
+                    });
+                }
+                if cfg.show_item_copy_path {
+                    v.push(MenuEntry::Item {
+                        label: "Copy Path".into(),
+                        hint: "Ctrl+C",
+                        glyph: 4,
+                        danger: false,
+                        action: DesktopMenuAction::CopyItemPath(path.clone()),
+                    });
+                }
+                let custom: Vec<_> = cfg
+                    .custom_items
+                    .iter()
+                    .filter(|c| c.scope.matches_item())
+                    .collect();
+                if !custom.is_empty() {
+                    v.push(MenuEntry::Divider);
+                    for c in custom {
+                        v.push(MenuEntry::Item {
+                            label: c.label.clone(),
+                            hint: "",
+                            glyph: 42,
+                            danger: false,
+                            action: DesktopMenuAction::RunCustom {
+                                command: c.command.clone(),
+                                args: c.args.clone(),
+                                target_path: Some(path.clone()),
+                            },
+                        });
+                    }
+                }
+                v.push(MenuEntry::Divider);
+                v.push(MenuEntry::Item {
+                    label: "Move to Trash".into(),
+                    hint: "Del",
+                    glyph: 8,
+                    danger: true,
+                    action: DesktopMenuAction::DeleteItemToTrash(path.clone()),
+                });
+                if cfg.show_item_properties {
+                    v.push(MenuEntry::Item {
+                        label: "Properties".into(),
+                        hint: "",
+                        glyph: 11,
+                        danger: false,
+                        action: DesktopMenuAction::ItemProperties(path.clone()),
+                    });
+                }
+                v
+            }
+            DesktopHitTarget::MultipleItems { paths } => {
+                let count = paths.len();
+                vec![
+                    MenuEntry::Header(format!("{count} items selected")),
+                    MenuEntry::Item {
+                        label: format!("Open All ({count})"),
+                        hint: "Enter",
+                        glyph: 4,
+                        danger: false,
+                        action: DesktopMenuAction::OpenItems(paths.clone()),
+                    },
+                    MenuEntry::Item {
+                        label: "Copy All Paths".into(),
+                        hint: "Ctrl+C",
+                        glyph: 4,
+                        danger: false,
+                        action: DesktopMenuAction::CopyItemPaths(paths.clone()),
+                    },
+                    MenuEntry::Divider,
+                    MenuEntry::Item {
+                        label: format!("Move {count} Items to Trash"),
+                        hint: "Del",
+                        glyph: 8,
+                        danger: true,
+                        action: DesktopMenuAction::DeleteItemsToTrash(paths.clone()),
+                    },
+                ]
+            }
+        };
+
+        // Collapse leading, trailing, or consecutive dividers cleanly
+        let mut cleaned: Vec<MenuEntry> = Vec::with_capacity(raw.len());
+        for entry in raw.drain(..) {
+            if matches!(entry, MenuEntry::Divider) {
+                let prev_is_item = cleaned
+                    .last()
+                    .is_some_and(|e| matches!(e, MenuEntry::Item { .. }));
+                if !prev_is_item {
+                    continue;
+                }
+            }
+            cleaned.push(entry);
+        }
+        while matches!(cleaned.last(), Some(MenuEntry::Divider)) {
+            cleaned.pop();
+        }
+        cleaned
+    }
+
     pub fn build_scene(
         &mut self,
         scale: f32,
@@ -105,7 +419,8 @@ impl DesktopContextMenuState {
 
         let s = scale;
         let glass_mix = settings.popover_glass_mix();
-        let pal = settings.palette();
+        let pal = settings.popover_palette();
+        let win_h_log = self.preferred_height_log(settings);
 
         scene.scale_factor = scale;
         scene.time_sec = time_sec;
@@ -124,218 +439,23 @@ impl DesktopContextMenuState {
         if !dcomp_active {
             scene.quads.push(UiQuad::backdrop_preview(
                 CTX_MENU_W_LOGICAL * s,
-                CTX_MENU_H_LOGICAL * s,
+                win_h_log * s,
             ));
         }
 
-        enum Entry {
-            Header(String),
-            Item {
-                label: String,
-                hint: &'static str,
-                glyph: u32,
-                danger: bool,
-                action: DesktopMenuAction,
-            },
-            Divider,
-        }
-
-        let items: Vec<Entry> = match &self.target {
-            DesktopHitTarget::EmptyDesktop => vec![
-                Entry::Item {
-                    label: "New Folder".into(),
-                    hint: "",
-                    glyph: 2,
-                    danger: false,
-                    action: DesktopMenuAction::NewFolder,
-                },
-                Entry::Item {
-                    label: "New Text Note".into(),
-                    hint: "",
-                    glyph: 4,
-                    danger: false,
-                    action: DesktopMenuAction::NewTextFile,
-                },
-                Entry::Divider,
-                Entry::Item {
-                    label: "Spotlight Search".into(),
-                    hint: "Alt+Space",
-                    glyph: 1,
-                    danger: false,
-                    action: DesktopMenuAction::OpenSpotlight,
-                },
-                Entry::Item {
-                    label: "Open Terminal Here".into(),
-                    hint: "",
-                    glyph: 7,
-                    danger: false,
-                    action: DesktopMenuAction::OpenTerminal,
-                },
-                Entry::Item {
-                    label: "Open Desktop Folder".into(),
-                    hint: "",
-                    glyph: 6,
-                    danger: false,
-                    action: DesktopMenuAction::OpenDesktopExplorer,
-                },
-                Entry::Divider,
-                Entry::Item {
-                    label: "Cycle Liquid Glass".into(),
-                    hint: "Glass",
-                    glyph: 20,
-                    danger: false,
-                    action: DesktopMenuAction::CycleLiquidGlass,
-                },
-                Entry::Item {
-                    label: "Zly Settings...".into(),
-                    hint: "",
-                    glyph: 11,
-                    danger: false,
-                    action: DesktopMenuAction::OpenZlySettings,
-                },
-                Entry::Item {
-                    label: "Personalize Display".into(),
-                    hint: "",
-                    glyph: 3,
-                    danger: false,
-                    action: DesktopMenuAction::OpenPersonalize,
-                },
-                Entry::Divider,
-                Entry::Item {
-                    label: "Refresh Desktop".into(),
-                    hint: "F5",
-                    glyph: 21,
-                    danger: false,
-                    action: DesktopMenuAction::RefreshDesktop,
-                },
-            ],
-            DesktopHitTarget::RecycleBin { name } => vec![
-                Entry::Header(name.clone()),
-                Entry::Item {
-                    label: "Open Recycle Bin".into(),
-                    hint: "Enter",
-                    glyph: 2,
-                    danger: false,
-                    action: DesktopMenuAction::OpenRecycleBin,
-                },
-                Entry::Item {
-                    label: "Empty Recycle Bin".into(),
-                    hint: "",
-                    glyph: 8,
-                    danger: true,
-                    action: DesktopMenuAction::EmptyRecycleBin,
-                },
-                Entry::Divider,
-                Entry::Item {
-                    label: "Remove from Desktop".into(),
-                    hint: "Override",
-                    glyph: 8,
-                    danger: true,
-                    action: DesktopMenuAction::RemoveRecycleBinFromDesktop,
-                },
-                Entry::Divider,
-                Entry::Item {
-                    label: "Refresh Desktop".into(),
-                    hint: "F5",
-                    glyph: 21,
-                    danger: false,
-                    action: DesktopMenuAction::RefreshDesktop,
-                },
-            ],
-            DesktopHitTarget::FileOrFolder { name, path, is_dir } => {
-                let mut v = vec![
-                    Entry::Header(name.clone()),
-                    Entry::Item {
-                        label: "Open".into(),
-                        hint: "Enter",
-                        glyph: if *is_dir { 2 } else { 4 },
-                        danger: false,
-                        action: DesktopMenuAction::OpenItem(path.clone()),
-                    },
-                ];
-                if *is_dir {
-                    v.push(Entry::Item {
-                        label: "Open in Terminal".into(),
-                        hint: "",
-                        glyph: 7,
-                        danger: false,
-                        action: DesktopMenuAction::OpenItemTerminal(path.clone()),
-                    });
-                } else {
-                    v.push(Entry::Item {
-                        label: "Show in Explorer".into(),
-                        hint: "",
-                        glyph: 6,
-                        danger: false,
-                        action: DesktopMenuAction::RevealItem(path.clone()),
-                    });
-                }
-                v.push(Entry::Item {
-                    label: "Copy Path".into(),
-                    hint: "Ctrl+C",
-                    glyph: 4,
-                    danger: false,
-                    action: DesktopMenuAction::CopyItemPath(path.clone()),
-                });
-                v.push(Entry::Divider);
-                v.push(Entry::Item {
-                    label: "Move to Trash".into(),
-                    hint: "Del",
-                    glyph: 8,
-                    danger: true,
-                    action: DesktopMenuAction::DeleteItemToTrash(path.clone()),
-                });
-                v.push(Entry::Item {
-                    label: "Properties".into(),
-                    hint: "",
-                    glyph: 11,
-                    danger: false,
-                    action: DesktopMenuAction::ItemProperties(path.clone()),
-                });
-                v
-            }
-            DesktopHitTarget::MultipleItems { paths } => {
-                let count = paths.len();
-                vec![
-                    Entry::Header(format!("{count} items selected")),
-                    Entry::Item {
-                        label: format!("Open All ({count})"),
-                        hint: "Enter",
-                        glyph: 4,
-                        danger: false,
-                        action: DesktopMenuAction::OpenItems(paths.clone()),
-                    },
-                    Entry::Item {
-                        label: "Copy All Paths".into(),
-                        hint: "Ctrl+C",
-                        glyph: 4,
-                        danger: false,
-                        action: DesktopMenuAction::CopyItemPaths(paths.clone()),
-                    },
-                    Entry::Divider,
-                    Entry::Item {
-                        label: format!("Move {count} Items to Trash"),
-                        hint: "Del",
-                        glyph: 8,
-                        danger: true,
-                        action: DesktopMenuAction::DeleteItemsToTrash(paths.clone()),
-                    },
-                ]
-            }
-        };
-
+        let items = self.build_entries(settings);
         let row_h = 29.0f32;
         let mut content_h = 16.0f32 + 22.0; // top/bottom padding + bottom hint
         for e in &items {
             content_h += match e {
-                Entry::Header(_) => 26.0,
-                Entry::Divider => 9.0,
-                Entry::Item { .. } => row_h + 1.0,
+                MenuEntry::Header(_) => 26.0,
+                MenuEntry::Divider => 9.0,
+                MenuEntry::Item { .. } => row_h + 1.0,
             };
         }
 
         let mw = CTX_MENU_W_LOGICAL - PAD_X * 2.0;
-        let mh = content_h.min(CTX_MENU_H_LOGICAL - PAD_Y * 2.0);
+        let mh = content_h.min(win_h_log - PAD_Y * 2.0);
 
         // 3D Sculpted Liquid Glass Menu Capsule (tight 4.5px optical rim + soft 3D shadow!)
         scene.quads.push(UiQuad::glass_capsule(
@@ -356,7 +476,7 @@ impl DesktopContextMenuState {
 
         for entry in items {
             match entry {
-                Entry::Header(title) => {
+                MenuEntry::Header(title) => {
                     scene.texts.push(
                         UiTextRun::single_line(
                             title,
@@ -371,7 +491,7 @@ impl DesktopContextMenuState {
                     );
                     y += 26.0;
                 }
-                Entry::Divider => {
+                MenuEntry::Divider => {
                     scene.quads.push(UiQuad::squircle(
                         (PAD_X + 12.0) * s,
                         (y + 4.0) * s,
@@ -389,7 +509,7 @@ impl DesktopContextMenuState {
                     ));
                     y += 9.0;
                 }
-                Entry::Item {
+                MenuEntry::Item {
                     label,
                     hint,
                     glyph,

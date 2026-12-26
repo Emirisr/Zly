@@ -742,6 +742,16 @@ impl ZlyApp {
         self.last_desktop_rclick_phys = [px, py];
         let target = Win32Shell::inspect_desktop_item_at(px, py);
         self.desktop_menu_state.set_target(target);
+        let want_h_log = self
+            .desktop_menu_state
+            .preferred_height_log(&self.state.settings);
+        Self::sync_popover_bounds(
+            &self.gpu_core,
+            &mut self.desktop_menu,
+            CTX_MENU_W_LOGICAL,
+            want_h_log,
+            None,
+        );
 
         let metrics = Win32Shell::primary_monitor_metrics();
         if let Some(dm) = &mut self.desktop_menu {

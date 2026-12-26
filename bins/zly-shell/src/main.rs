@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::WindowId;
 use zly_core::spring::{Spring, SpringParams};
 use zly_index::{load_snapshot, save_snapshot, scan_roots_parallel};
@@ -108,6 +108,7 @@ impl PendingIconRestore {
 }
 
 pub(crate) struct ZlyApp {
+    pub(crate) event_proxy: EventLoopProxy<ZlyUserEvent>,
     pub(crate) state: AppState,
     pub(crate) settings_saver: SettingsSaveScheduler,
     pub(crate) guard: SafeRecoveryGuard,
@@ -400,8 +401,10 @@ fn main() {
         Win32Extras::set_caffeine(true);
     }
 
+    let event_proxy = event_loop.create_proxy();
     let init_dock_h = dock_window_height_log(&state.settings);
     let mut app = ZlyApp {
+        event_proxy,
         state,
         settings_saver: SettingsSaveScheduler::new(Duration::from_millis(250)),
         guard,

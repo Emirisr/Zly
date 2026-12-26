@@ -282,6 +282,43 @@ impl ZlyApp {
                     Win32Shell::delete_paths_to_recycle_bin(&paths);
                 });
             }
+            DesktopMenuAction::RunCustom {
+                command,
+                args,
+                target_path,
+            } => {
+                std::thread::spawn(move || {
+                    Win32Platform::init_com_thread();
+                    let cmd_trim = command.trim();
+                    if cmd_trim.is_empty() {
+                        return;
+                    }
+                    let target_str = target_path
+                        .as_ref()
+                        .unwrap_or(&desktop_dir)
+                        .to_string_lossy()
+                        .into_owned();
+                    let is_exe = Path::new(cmd_trim)
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"));
+                    if !args.trim().is_empty() {
+                        let expanded = args.replace("{path}", &target_str);
+                        let _ = std::process::Command::new(cmd_trim)
+                            .args(expanded.split_whitespace())
+                            .spawn();
+                    } else if is_exe {
+                        let mut c = std::process::Command::new(cmd_trim);
+                        if let Some(ref tp) = target_path {
+                            c.arg(tp);
+                        }
+                        if c.spawn().is_err() {
+                            let _ = Win32Platform.open_path(Path::new(cmd_trim));
+                        }
+                    } else {
+                        let _ = Win32Platform.open_path(Path::new(cmd_trim));
+                    }
+                });
+            }
         }
     }
 

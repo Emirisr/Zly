@@ -363,6 +363,143 @@ impl ZlyApp {
                         SettingsWinAction::SetUnifiedTheme(theme) => {
                             self.apply_unified_theme(theme);
                         }
+                        SettingsWinAction::SetPopoverTheme(opt_theme) => {
+                            self.state.settings.popover_theme = opt_theme;
+                            save_settings(&self.state.settings);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleCtxNewFolder => {
+                            self.state.settings.desktop_menu.show_new_folder =
+                                !self.state.settings.desktop_menu.show_new_folder;
+                            crate::storage::save_desktop_menu_config(&self.state.settings.desktop_menu);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleCtxNewTextFile => {
+                            self.state.settings.desktop_menu.show_new_text_file =
+                                !self.state.settings.desktop_menu.show_new_text_file;
+                            crate::storage::save_desktop_menu_config(&self.state.settings.desktop_menu);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleCtxSpotlight => {
+                            self.state.settings.desktop_menu.show_spotlight =
+                                !self.state.settings.desktop_menu.show_spotlight;
+                            crate::storage::save_desktop_menu_config(&self.state.settings.desktop_menu);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleCtxTerminal => {
+                            self.state.settings.desktop_menu.show_terminal =
+                                !self.state.settings.desktop_menu.show_terminal;
+                            crate::storage::save_desktop_menu_config(&self.state.settings.desktop_menu);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleCtxDesktopFolder => {
+                            self.state.settings.desktop_menu.show_desktop_folder =
+                                !self.state.settings.desktop_menu.show_desktop_folder;
+                            crate::storage::save_desktop_menu_config(&self.state.settings.desktop_menu);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleCtxCycleGlass => {
+                            self.state.settings.desktop_menu.show_cycle_glass =
+                                !self.state.settings.desktop_menu.show_cycle_glass;
+                            crate::storage::save_desktop_menu_config(&self.state.settings.desktop_menu);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleCtxZlySettings => {
+                            self.state.settings.desktop_menu.show_zly_settings =
+                                !self.state.settings.desktop_menu.show_zly_settings;
+                            crate::storage::save_desktop_menu_config(&self.state.settings.desktop_menu);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleCtxPersonalize => {
+                            self.state.settings.desktop_menu.show_personalize =
+                                !self.state.settings.desktop_menu.show_personalize;
+                            crate::storage::save_desktop_menu_config(&self.state.settings.desktop_menu);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleCtxRefresh => {
+                            self.state.settings.desktop_menu.show_refresh =
+                                !self.state.settings.desktop_menu.show_refresh;
+                            crate::storage::save_desktop_menu_config(&self.state.settings.desktop_menu);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleCtxItemTerminal => {
+                            self.state.settings.desktop_menu.show_item_terminal =
+                                !self.state.settings.desktop_menu.show_item_terminal;
+                            crate::storage::save_desktop_menu_config(&self.state.settings.desktop_menu);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleCtxItemReveal => {
+                            self.state.settings.desktop_menu.show_item_reveal =
+                                !self.state.settings.desktop_menu.show_item_reveal;
+                            crate::storage::save_desktop_menu_config(&self.state.settings.desktop_menu);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleCtxItemCopyPath => {
+                            self.state.settings.desktop_menu.show_item_copy_path =
+                                !self.state.settings.desktop_menu.show_item_copy_path;
+                            crate::storage::save_desktop_menu_config(&self.state.settings.desktop_menu);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleCtxItemProperties => {
+                            self.state.settings.desktop_menu.show_item_properties =
+                                !self.state.settings.desktop_menu.show_item_properties;
+                            crate::storage::save_desktop_menu_config(&self.state.settings.desktop_menu);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::AddCtxCustomFile => {
+                            let proxy = self.event_proxy.clone();
+                            std::thread::spawn(move || {
+                                if let Some(path) = Win32Extras::pick_file_dialog(
+                                    "Select App, File, or Script for Right-Click Menu",
+                                ) {
+                                    let _ = proxy.send_event(ZlyUserEvent::FilePicked {
+                                        target: crate::window_host::FilePickerTarget::DesktopMenuCustomItem,
+                                        path,
+                                    });
+                                }
+                            });
+                        }
+                        SettingsWinAction::AddCtxCustomFolder => {
+                            let proxy = self.event_proxy.clone();
+                            std::thread::spawn(move || {
+                                if let Some(path) = Win32Extras::pick_folder_dialog(
+                                    "Select Folder for Right-Click Menu",
+                                ) {
+                                    let _ = proxy.send_event(ZlyUserEvent::FilePicked {
+                                        target: crate::window_host::FilePickerTarget::DesktopMenuCustomItem,
+                                        path,
+                                    });
+                                }
+                            });
+                        }
+                        SettingsWinAction::CycleCtxCustomScope(idx) => {
+                            if let Some(it) =
+                                self.state.settings.desktop_menu.custom_items.get_mut(idx)
+                            {
+                                it.scope = it.scope.cycle_next();
+                                crate::storage::save_desktop_menu_config(
+                                    &self.state.settings.desktop_menu,
+                                );
+                                self.mark_all_dirty();
+                            }
+                        }
+                        SettingsWinAction::RemoveCtxCustomItem(idx) => {
+                            if idx < self.state.settings.desktop_menu.custom_items.len() {
+                                self.state.settings.desktop_menu.custom_items.remove(idx);
+                                crate::storage::save_desktop_menu_config(
+                                    &self.state.settings.desktop_menu,
+                                );
+                                self.mark_all_dirty();
+                            }
+                        }
+                        SettingsWinAction::ResetDesktopMenuDefaults => {
+                            self.state.settings.desktop_menu =
+                                crate::storage::DesktopMenuConfig::default();
+                            crate::storage::save_desktop_menu_config(
+                                &self.state.settings.desktop_menu,
+                            );
+                            self.mark_all_dirty();
+                        }
                         SettingsWinAction::SetRimOpticsPreset(preset) => {
                             self.state.settings.apply_rim_preset(preset);
                             save_settings(&self.state.settings);

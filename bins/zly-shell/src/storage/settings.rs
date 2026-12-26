@@ -39,6 +39,11 @@ pub struct UserSettings {
     /// SINGLE unified Theme Color applied across EVERY Zly window, Top Bar, Dock, Popovers, Menus,
     /// Notifications, AND external app DWM titlebars/borders!
     pub surface_theme: SurfaceTheme,
+    /// Optional independent theme override for Top Bar Popovers, Notifications, Desktop Right-Click
+    /// Menu, and Dock Menu (`None` = match `surface_theme`).
+    pub popover_theme: Option<SurfaceTheme>,
+    /// Customizable Desktop Right-Click Menu item visibility & custom user commands (`context_menu.txt`).
+    pub desktop_menu: DesktopMenuConfig,
     /// Mirrors `surface_theme` (kept in sync for backwards compatibility with saved configs).
     pub dock_theme: SurfaceTheme,
     /// 3-mode Dock layout: Floating Pill | Full-Width Glass Retina | Full-Width Flat Bar.
@@ -195,6 +200,8 @@ impl Default for UserSettings {
             rim_specular_pct: 72,
             rim_depth_pct: 22,
             surface_theme: SurfaceTheme::AegisCarbon,
+            popover_theme: None,
+            desktop_menu: DesktopMenuConfig::default(),
             dock_theme: SurfaceTheme::AegisCarbon,
             dock_style: DockStyle::FloatingPill,
             dock_app_harmony: true,
@@ -414,6 +421,108 @@ impl UserSettings {
     pub fn palette(&self) -> ThemePalette {
         self.surface_theme.palette()
     }
+
+    #[inline]
+    pub fn popover_palette(&self) -> ThemePalette {
+        self.popover_theme.unwrap_or(self.surface_theme).palette()
+    }
+}
+
+/// Where a custom user-defined Desktop Right-Click Menu item appears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextMenuScope {
+    EmptyDesktop = 0,
+    FileOrFolder = 1,
+    Both = 2,
+}
+
+impl ContextMenuScope {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::FileOrFolder,
+            2 => Self::Both,
+            _ => Self::EmptyDesktop,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn cycle_next(self) -> Self {
+        match self {
+            Self::EmptyDesktop => Self::FileOrFolder,
+            Self::FileOrFolder => Self::Both,
+            Self::Both => Self::EmptyDesktop,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::EmptyDesktop => "Desktop",
+            Self::FileOrFolder => "Files",
+            Self::Both => "Both",
+        }
+    }
+
+    #[inline]
+    pub fn matches_empty(self) -> bool {
+        matches!(self, Self::EmptyDesktop | Self::Both)
+    }
+
+    #[inline]
+    pub fn matches_item(self) -> bool {
+        matches!(self, Self::FileOrFolder | Self::Both)
+    }
+}
+
+/// Custom user-added Desktop Right-Click Menu action (executable, script, folder, or file).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomContextMenuItem {
+    pub label: String,
+    pub command: String,
+    pub args: String,
+    pub scope: ContextMenuScope,
+}
+
+/// Full customization config for Zly's Liquid Glass Desktop Right-Click Menu (`context_menu.txt`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopMenuConfig {
+    pub show_new_folder: bool,
+    pub show_new_text_file: bool,
+    pub show_spotlight: bool,
+    pub show_terminal: bool,
+    pub show_desktop_folder: bool,
+    pub show_cycle_glass: bool,
+    pub show_zly_settings: bool,
+    pub show_personalize: bool,
+    pub show_refresh: bool,
+    pub show_item_terminal: bool,
+    pub show_item_reveal: bool,
+    pub show_item_copy_path: bool,
+    pub show_item_properties: bool,
+    pub custom_items: Vec<CustomContextMenuItem>,
+}
+
+impl Default for DesktopMenuConfig {
+    fn default() -> Self {
+        Self {
+            show_new_folder: true,
+            show_new_text_file: true,
+            show_spotlight: true,
+            show_terminal: true,
+            show_desktop_folder: true,
+            show_cycle_glass: true,
+            show_zly_settings: true,
+            show_personalize: true,
+            show_refresh: true,
+            show_item_terminal: true,
+            show_item_reveal: true,
+            show_item_copy_path: true,
+            show_item_properties: true,
+            custom_items: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -577,5 +686,20 @@ mod tests {
         assert_eq!(s.popover_style, PopoverStyleMode::Monolith);
         assert_eq!(PopoverStyleMode::from_u8(1), PopoverStyleMode::FlatCards);
         assert_eq!(PopoverStyleMode::from_u8(0), PopoverStyleMode::Monolith);
+    }
+
+    #[test]
+    fn ultra_dark_themes_and_independent_popover_theme_work() {
+        assert_eq!(SurfaceTheme::ALL.len(), 10);
+        assert_eq!(SurfaceTheme::from_u8(8), SurfaceTheme::VoidOled);
+        assert_eq!(SurfaceTheme::from_u8(9), SurfaceTheme::PitchCarbon);
+        assert_eq!(SurfaceTheme::VoidOled.palette().canvas, [0, 0, 0]);
+        assert!(SurfaceTheme::PitchCarbon.palette().surface[0] < SurfaceTheme::AegisCarbon.palette().surface[0]);
+
+        let mut s = UserSettings::default();
+        assert_eq!(s.popover_palette().surface, s.palette().surface);
+        s.popover_theme = Some(SurfaceTheme::VoidOled);
+        assert_eq!(s.popover_palette().canvas, [0, 0, 0]);
+        assert_ne!(s.popover_palette().surface, s.palette().surface);
     }
 }

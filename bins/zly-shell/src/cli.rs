@@ -162,6 +162,10 @@ impl CliOptions {
                 "--section" if i + 1 < args.len() => {
                     opts.settings_section_override = match args[i + 1].as_str() {
                         "rim" | "optics" => Some(SettingsSection::RimOptics),
+                        "popovers" | "popover" => Some(SettingsSection::PopoverAppearance),
+                        "context-menu" | "rclick" | "menu" => {
+                            Some(SettingsSection::DesktopMenuCustomize)
+                        }
                         "dock" | "1" => Some(SettingsSection::Dock),
                         "notifications" | "notif" => Some(SettingsSection::Notifications),
                         "modules" | "topbar" | "2" => Some(SettingsSection::ModulesHub),

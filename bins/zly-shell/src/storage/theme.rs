@@ -229,7 +229,7 @@ pub struct ThemePalette {
     pub accent: [u8; 3],
 }
 
-/// 8 Refined Architectural Whole-UI Theme Palettes — unmistakably distinct, never cheap neon.
+/// 10 Refined Architectural Whole-UI Theme Palettes — from true OLED black to smoked mineral tones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SurfaceTheme {
     AegisCarbon = 0,
@@ -240,10 +240,14 @@ pub enum SurfaceTheme {
     SmokedAsh = 5,
     DeepCrimson = 6,
     NordicTeal = 7,
+    VoidOled = 8,
+    PitchCarbon = 9,
 }
 
 impl SurfaceTheme {
-    pub const ALL: [SurfaceTheme; 8] = [
+    pub const ALL: [SurfaceTheme; 10] = [
+        Self::VoidOled,
+        Self::PitchCarbon,
         Self::AegisCarbon,
         Self::ObsidianPitch,
         Self::DeepCharcoal,
@@ -263,6 +267,8 @@ impl SurfaceTheme {
             5 => Self::SmokedAsh,
             6 => Self::DeepCrimson,
             7 => Self::NordicTeal,
+            8 => Self::VoidOled,
+            9 => Self::PitchCarbon,
             _ => Self::AegisCarbon,
         }
     }
@@ -273,6 +279,8 @@ impl SurfaceTheme {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::VoidOled => "Void OLED",
+            Self::PitchCarbon => "Pitch",
             Self::AegisCarbon => "Obsidian",
             Self::ObsidianPitch => "Sapphire",
             Self::DeepCharcoal => "Emerald",
@@ -286,6 +294,30 @@ impl SurfaceTheme {
 
     pub fn palette(self) -> ThemePalette {
         match self {
+            // 0. True Void OLED Black (pure #000000 canvas, ultra-deep #050506 surface)
+            Self::VoidOled => ThemePalette {
+                canvas: [0x00, 0x00, 0x00],
+                surface: [0x05, 0x05, 0x06],
+                card: [0x0A, 0x0A, 0x0D],
+                elevated: [0x11, 0x11, 0x15],
+                hover: [0x18, 0x18, 0x1E],
+                pressed: [0x07, 0x07, 0x09],
+                border: [0x17, 0x17, 0x1C],
+                border_hover: [0x2C, 0x2C, 0x36],
+                accent: [0x9A, 0x9A, 0xA4],
+            },
+            // 0b. Deep Pitch Carbon (darker than Obsidian, softer than pure #000000)
+            Self::PitchCarbon => ThemePalette {
+                canvas: [0x05, 0x05, 0x07],
+                surface: [0x0B, 0x0B, 0x0E],
+                card: [0x12, 0x12, 0x17],
+                elevated: [0x19, 0x19, 0x20],
+                hover: [0x22, 0x22, 0x2B],
+                pressed: [0x0E, 0x0E, 0x12],
+                border: [0x1E, 0x1E, 0x26],
+                border_hover: [0x36, 0x36, 0x42],
+                accent: [0xA1, 0xA1, 0xAA],
+            },
             // 1. Pure Architectural Obsidian Carbon (Linear / Vercel / AegisDL default)
             Self::AegisCarbon => ThemePalette {
                 canvas: [0x09, 0x09, 0x0B],
@@ -386,7 +418,11 @@ impl SurfaceTheme {
     }
 
     pub fn surface_rgb(self) -> [u8; 3] {
-        self.palette().elevated
+        match self {
+            Self::VoidOled => [0x03, 0x03, 0x04],
+            Self::PitchCarbon => [0x0E, 0x0E, 0x13],
+            _ => self.palette().elevated,
+        }
     }
 }
 

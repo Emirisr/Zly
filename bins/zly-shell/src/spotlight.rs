@@ -2391,8 +2391,9 @@ impl AppState {
                         )
                         .right(),
                     );
-                    let sw_gap = 6.0f32;
-                    let sw_w = (half_w - 24.0 - sw_gap * 5.0) / 6.0;
+                    let sw_gap = 4.0f32;
+                    let sw_n = SurfaceTheme::ALL.len() as f32;
+                    let sw_w = (half_w - 24.0 - sw_gap * (sw_n - 1.0)) / sw_n;
                     let sw_y = cur_y_log + 30.0;
                     for (i, theme) in SurfaceTheme::ALL.into_iter().enumerate() {
                         let sw_x = sx + 12.0 + i as f32 * (sw_w + sw_gap);

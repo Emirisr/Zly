@@ -5,7 +5,10 @@ use std::path::PathBuf;
 
 use zly_win32::{HotkeyActionId, HotkeyBinding, KeyChord, Win32Platform};
 
-use super::settings::{CustomAppSlot, PlaceKind, SavedPlace, UserSettings, default_app_slots};
+use super::settings::{
+    ContextMenuScope, CustomAppSlot, CustomContextMenuItem, DesktopMenuConfig, PlaceKind,
+    SavedPlace, UserSettings, default_app_slots,
+};
 use super::theme::{
     DockStyle, GlassMode, PopoverStyleMode, RimOpticsPreset, RimOpticsScope, SurfaceTheme,
 };
@@ -74,6 +77,14 @@ pub fn load_settings() -> UserSettings {
                     let th = SurfaceTheme::from_u8(v.trim().parse().unwrap_or(0));
                     s.surface_theme = th;
                     s.dock_theme = th;
+                }
+                "popover_theme" => {
+                    let vt = v.trim();
+                    if vt.eq_ignore_ascii_case("match") || vt.eq_ignore_ascii_case("none") || vt.is_empty() {
+                        s.popover_theme = None;
+                    } else if let Ok(n) = vt.parse::<u8>() {
+                        s.popover_theme = Some(SurfaceTheme::from_u8(n));
+                    }
                 }
                 "dock_style" => {
                     s.dock_style = DockStyle::from_u8(v.trim().parse().unwrap_or(0))
@@ -232,7 +243,95 @@ pub fn load_settings() -> UserSettings {
             }
         }
     }
+    s.desktop_menu = load_desktop_menu_config();
     s
+}
+
+pub fn load_desktop_menu_config() -> DesktopMenuConfig {
+    let mut cfg = DesktopMenuConfig::default();
+    let path = config_dir().join("context_menu.txt");
+    let Ok(content) = fs::read_to_string(path) else {
+        return cfg;
+    };
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("custom=") {
+            let parts: Vec<&str> = rest.split('|').collect();
+            if parts.len() >= 3 {
+                let scope = ContextMenuScope::from_u8(parts[0].trim().parse().unwrap_or(2));
+                let label = parts[1].trim().to_owned();
+                let command = parts[2].trim().to_owned();
+                let args = parts.get(3).map(|s| s.trim().to_owned()).unwrap_or_default();
+                if !label.is_empty() && !command.is_empty() {
+                    cfg.custom_items.push(CustomContextMenuItem {
+                        label,
+                        command,
+                        args,
+                        scope,
+                    });
+                }
+            }
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let b = v.trim() == "1" || v.trim().eq_ignore_ascii_case("true");
+            match k.trim() {
+                "show_new_folder" => cfg.show_new_folder = b,
+                "show_new_text_file" => cfg.show_new_text_file = b,
+                "show_spotlight" => cfg.show_spotlight = b,
+                "show_terminal" => cfg.show_terminal = b,
+                "show_desktop_folder" => cfg.show_desktop_folder = b,
+                "show_cycle_glass" => cfg.show_cycle_glass = b,
+                "show_zly_settings" => cfg.show_zly_settings = b,
+                "show_personalize" => cfg.show_personalize = b,
+                "show_refresh" => cfg.show_refresh = b,
+                "show_item_terminal" => cfg.show_item_terminal = b,
+                "show_item_reveal" => cfg.show_item_reveal = b,
+                "show_item_copy_path" => cfg.show_item_copy_path = b,
+                "show_item_properties" => cfg.show_item_properties = b,
+                _ => {}
+            }
+        }
+    }
+    cfg
+}
+
+pub fn save_desktop_menu_config(cfg: &DesktopMenuConfig) {
+    let dir = config_dir();
+    let _ = fs::create_dir_all(&dir);
+    let b = |v: bool| if v { 1 } else { 0 };
+    let mut out = format!(
+        "show_new_folder={}\nshow_new_text_file={}\nshow_spotlight={}\nshow_terminal={}\nshow_desktop_folder={}\nshow_cycle_glass={}\nshow_zly_settings={}\nshow_personalize={}\nshow_refresh={}\nshow_item_terminal={}\nshow_item_reveal={}\nshow_item_copy_path={}\nshow_item_properties={}\n",
+        b(cfg.show_new_folder),
+        b(cfg.show_new_text_file),
+        b(cfg.show_spotlight),
+        b(cfg.show_terminal),
+        b(cfg.show_desktop_folder),
+        b(cfg.show_cycle_glass),
+        b(cfg.show_zly_settings),
+        b(cfg.show_personalize),
+        b(cfg.show_refresh),
+        b(cfg.show_item_terminal),
+        b(cfg.show_item_reveal),
+        b(cfg.show_item_copy_path),
+        b(cfg.show_item_properties),
+    );
+    for item in &cfg.custom_items {
+        let lbl = item.label.replace('|', " ");
+        let cmd = item.command.replace('|', "");
+        let args = item.args.replace('|', " ");
+        out.push_str(&format!(
+            "custom={}|{}|{}|{}\n",
+            item.scope.as_u8(),
+            lbl,
+            cmd,
+            args
+        ));
+    }
+    let _ = fs::write(dir.join("context_menu.txt"), out);
 }
 
 pub fn save_settings(s: &UserSettings) {
@@ -338,8 +437,12 @@ pub fn save_settings(s: &UserSettings) {
         b(s.show_net_ip),
     ));
     let dock_order_joined = s.dock_pinned_order.join("|");
+    let pop_theme_val = s
+        .popover_theme
+        .map(|th| th.as_u8().to_string())
+        .unwrap_or_else(|| "match".to_owned());
     body.push_str(&format!(
-        "show_health_footer={}\nshow_fps_footer={}\nshow_net_footer={}\nshow_cc_footer={}\ndock_icon_spacing={}\nsuppress_windows_native_toasts={}\nnotif_show_banners={}\nnotif_show_app_icon={}\nnotif_glass_percent={}\nnotif_compact_mode={}\nnotif_duration_secs={}\nnotif_max_banners={}\nsync_popover_with_topbar={}\npopover_style={}\nrim_optics_preset={}\nrim_optics_scope={}\nrim_refract_pct={}\nrim_bevel_pct={}\nrim_specular_pct={}\nrim_depth_pct={}\ngpu_preference={}\ndock_pinned_order={}\n",
+        "show_health_footer={}\nshow_fps_footer={}\nshow_net_footer={}\nshow_cc_footer={}\ndock_icon_spacing={}\nsuppress_windows_native_toasts={}\nnotif_show_banners={}\nnotif_show_app_icon={}\nnotif_glass_percent={}\nnotif_compact_mode={}\nnotif_duration_secs={}\nnotif_max_banners={}\nsync_popover_with_topbar={}\npopover_style={}\nrim_optics_preset={}\nrim_optics_scope={}\nrim_refract_pct={}\nrim_bevel_pct={}\nrim_specular_pct={}\nrim_depth_pct={}\ngpu_preference={}\ndock_pinned_order={}\npopover_theme={}\n",
         b(s.show_health_footer),
         b(s.show_fps_footer),
         b(s.show_net_footer),
@@ -362,6 +465,7 @@ pub fn save_settings(s: &UserSettings) {
         s.rim_depth_pct,
         s.gpu_preference.as_u8(),
         dock_order_joined,
+        pop_theme_val,
     ));
     let _ = fs::write(dir.join("settings.txt"), body);
 }

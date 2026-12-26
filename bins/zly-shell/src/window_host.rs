@@ -47,6 +47,11 @@ impl WindowSlot {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FilePickerTarget {
+    DesktopMenuCustomItem,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum ZlyUserEvent {
     ChordAction(HotkeyActionId),
@@ -54,6 +59,10 @@ pub(crate) enum ZlyUserEvent {
     ChordRecorded(KeyChord),
     ExternalMinimizeStarted(isize),
     DesktopRightClick(i32, i32),
+    FilePicked {
+        target: FilePickerTarget,
+        path: std::path::PathBuf,
+    },
 }
 
 /// Active live 20x40 curved Pour-Into-Dock macOS Quartz Genie minimize animation.

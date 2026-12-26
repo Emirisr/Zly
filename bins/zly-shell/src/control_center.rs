@@ -236,13 +236,15 @@ impl ControlCenterState {
             .right(),
         );
 
-        let swatch_gap = 6.0f32;
-        let swatch_w = (card_w - 24.0 - swatch_gap * 7.0) / 8.0;
+        let swatch_gap = 5.0f32;
+        let swatch_n = SurfaceTheme::ALL.len() as f32;
+        let swatch_w = (card_w - 24.0 - swatch_gap * (swatch_n - 1.0)) / swatch_n;
         let sy = y + 29.0;
         for (i, theme) in SurfaceTheme::ALL.into_iter().enumerate() {
             let sx = pad + 12.0 + i as f32 * (swatch_w + swatch_gap);
             let active = settings.surface_theme == theme;
             let tpal = theme.palette();
+            let rgb = theme.surface_rgb();
             let hit = CcHit {
                 x: sx,
                 y: sy,
@@ -257,7 +259,7 @@ impl ControlCenterState {
                 swatch_w * s,
                 23.0 * s,
                 5.0 * s,
-                srgb_rgba(tpal.elevated[0], tpal.elevated[1], tpal.elevated[2], 1.0),
+                srgb_rgba(rgb[0], rgb[1], rgb[2], 1.0),
                 if active {
                     srgb_rgba(tpal.accent[0], tpal.accent[1], tpal.accent[2], 1.0)
                 } else if hov {

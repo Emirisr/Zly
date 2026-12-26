@@ -183,7 +183,7 @@ impl DockMenuState {
 
         let s = scale;
         let mix = settings.dock_glass_mix();
-        let pal = settings.palette();
+        let pal = settings.popover_palette();
 
         scene.scale_factor = scale;
         scene.time_sec = time_sec;
