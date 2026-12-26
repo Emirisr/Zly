@@ -281,19 +281,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(lin_to_srgb(col), final_a);
     }
 
-    // --- Kind 48: Snap Ghost Preview with Exact Complementary Curved Notch Cutout ---
-    // Renders an unbroken full-zone Ghost Preview frame and cuts out ONLY the exact curved SDF
-    // silhouette of `kind == 47` (`smoothstep(-aa, aa, d_notch)`), so there is ZERO rectangular
-    // bite around the concave shoulders AND ZERO ghost bleed behind the translucent droplet!
+    // --- Kind 48: Snap Ghost Preview with True CSG Boolean Subtraction of Liquid Droplet ---
+    // Computes `d = max(d_ghost, -d_notch)` so the Ghost Preview's thin border dynamically wraps
+    // around ONLY the exact touching concave shoulders, rounded corners, and bottom edge of the
+    // liquid droplet with razor-sharp fwidth AA and ZERO rectangular cuts or interior bleed!
     if (kind == 48) {
-        let d = sd_squircle_n(in.local_pos, in.half_size, r, 4.2);
-        let aa = max(fwidth(d) * 0.55, 0.55);
-        var shape_alpha = 1.0 - smoothstep(-aa, aa, d);
-        if (shape_alpha <= 0.001) {
-            discard;
-        }
+        var d = sd_squircle_n(in.local_pos, in.half_size, r, 4.2);
 
-        // Exact complementary cutout along the curved TopBar liquid droplet boundary
         if (in.clip_rect.z > 0.5) {
             let n_cx = in.fill_color_b.x;
             let n_top = in.fill_color_b.y;
@@ -305,12 +299,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             if (py_n >= 0.0) {
                 let px_n = abs(in.screen_pos.x - n_cx);
                 let d_n = sd_topbar_liquid_notch(px_n, py_n, n_hw, n_h, n_rbot, n_rneck);
-                let n_aa = max(fwidth(d_n) * 0.55, 0.55);
-                shape_alpha *= smoothstep(-n_aa, n_aa, d_n);
-                if (shape_alpha <= 0.001) {
-                    discard;
-                }
+                d = max(d, -d_n);
             }
+        }
+
+        let aa = max(fwidth(d) * 0.55, 0.55);
+        let shape_alpha = 1.0 - smoothstep(-aa, aa, d);
+        if (shape_alpha <= 0.001) {
+            discard;
         }
 
         var col = in.fill_color.rgb;
