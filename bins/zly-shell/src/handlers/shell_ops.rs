@@ -1250,10 +1250,8 @@ impl ZlyApp {
         crate::diag::log_desktop_checkpoint("QUIT_AFTER_RESTORE_WORKAREA");
         self.guard.restore_taskbar_now();
         crate::diag::log_desktop_checkpoint("QUIT_AFTER_RESTORE_TASKBAR");
-        self.guard.restore_win_arranging_now();
         self.guard.restore_windows_toasts_now();
         self.guard.restore_min_animate_now();
-        self.guard.restore_touchpad_slides_now();
         // 2A: Quiescence-verified restore (waits until Explorer proves 3 consecutive 0-drift checks, max 650ms).
         if !quit_desktop_icons.is_empty() {
             let (total_restored, checks) =
@@ -1267,7 +1265,78 @@ impl ZlyApp {
             }
         }
         self.guard.clear_saved_desktop_icons();
+        // Restore original Windows 11 Snap Bar & Precision Touchpad registry values LAST and
+        // refresh explorer.exe once so twinui.dll reloads the exact pre-Zly configuration!
+        if let Some(rep) = self.guard.restore_os_shell_policy_now(true)
+            && crate::diag::is_enabled()
+        {
+            crate::diag::log(
+                "EXPLORER_SYNC_QUIT",
+                &format!(
+                    "restarted={} saved_folders={} reopened={} elapsed_ms={}",
+                    rep.restarted, rep.saved_folders, rep.reopened_folders, rep.elapsed_ms
+                ),
+            );
+        }
         event_loop.exit();
+    }
+
+    /// Applies updated Snap Bar & Precision Touchpad policy live when toggled inside Settings
+    /// and re-asserts Zly's taskbar hiding & AppBar reservations if `explorer.exe` restarted.
+    pub(crate) fn sync_os_shell_policy_live(&mut self) {
+        let disable_snap = self.state.settings.block_windows_snap_bar;
+        let disable_tp = self.state.settings.enable_touchpad_gestures;
+        let Some(rep) = self
+            .guard
+            .apply_os_shell_policy_and_refresh(disable_snap, disable_tp)
+        else {
+            return;
+        };
+        if crate::diag::is_enabled() {
+            crate::diag::log(
+                "EXPLORER_SYNC_TOGGLE",
+                &format!(
+                    "restarted={} saved_folders={} reopened={} elapsed_ms={}",
+                    rep.restarted, rep.saved_folders, rep.reopened_folders, rep.elapsed_ms
+                ),
+            );
+        }
+        if !rep.restarted {
+            return;
+        }
+        // Re-assert Zly shell takeover against the freshly spawned Shell_TrayWnd!
+        if self.state.settings.hide_native_taskbar {
+            Win32Shell::set_taskbar_autohide(true);
+            Win32Shell::set_native_taskbar_visible(false);
+        }
+        let metrics = Win32Shell::primary_monitor_metrics();
+        if self.state.settings.show_topbar
+            && let Some(tb) = &mut self.topbar
+        {
+            Win32Shell::register_top_appbar(
+                tb.hwnd_raw,
+                metrics.mon_x,
+                metrics.mon_y,
+                metrics.mon_w,
+                tb.size_phys[1],
+            );
+            tb.window
+                .set_outer_position(PhysicalPosition::new(metrics.mon_x, metrics.mon_y));
+            tb.pos_phys = [metrics.mon_x, metrics.mon_y];
+        }
+        if self.state.settings.show_dock
+            && self.bottom_appbar_reserve > 0
+            && let Some(dk) = &mut self.dock
+        {
+            Win32Shell::register_bottom_appbar(
+                dk.hwnd_raw,
+                metrics.mon_x,
+                metrics.mon_y,
+                metrics.mon_w,
+                metrics.mon_h,
+                self.bottom_appbar_reserve,
+            );
+        }
     }
 
     pub(crate) fn dismiss_spotlight(&mut self, event_loop: &ActiveEventLoop) {

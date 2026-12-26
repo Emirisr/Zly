@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 mod app_icons;
 mod desktop;
+mod explorer_sync;
 mod hooks;
 mod live_thumb;
 mod taskbar;
@@ -11,9 +12,10 @@ mod touchpad;
 mod wm;
 mod wpn;
 
+pub use explorer_sync::{ExplorerRestartReport, OsShellPolicyBackup};
 pub use hooks::{DesktopRightClickHook, GlobalMinimizeHook, WindowDragEvent, WindowDragHook};
 pub use live_thumb::{DwmThumbnailHost, LiveThumbPlacement};
-pub use touchpad::{TouchpadGesture, TouchpadGestureWatcher, TouchpadSlideBackup};
+pub use touchpad::{TouchpadGesture, TouchpadGestureWatcher};
 pub use wpn::{AsyncWpnWatcher, WpnNotificationWatcher};
 
 pub(self) use app_icons::{friendly_app_name_from_path, friendly_app_name_from_primary_id, friendly_uwp_name, is_aumid_char, resolve_icon_key_for_app};

@@ -19,10 +19,6 @@ use windows::Win32::Devices::HumanInterfaceDevice::{
 };
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Registry::{
-    HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_DWORD, RegCloseKey, RegCreateKeyW,
-    RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::{
     GetRawInputData, GetRawInputDeviceInfoW, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
@@ -30,9 +26,8 @@ use windows::Win32::UI::Input::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
-    HWND_BROADCAST, MSG, PostThreadMessageW, RegisterClassW, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
-    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT, WM_QUIT, WM_SETTINGCHANGE,
-    WNDCLASSW,
+    MSG, PostThreadMessageW, RegisterClassW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_INPUT, WM_QUIT, WNDCLASSW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -47,14 +42,6 @@ pub enum TouchpadGesture {
     SwipeLeft(u8),
     /// 3 or 4 fingers swiped right -> focus next open window!
     SwipeRight(u8),
-}
-
-/// Snapshot of user's original HKCU `PrecisionTouchPad` 3/4-finger slide registry settings
-/// (`None` means the registry value did not exist originally -> delete on restore!).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct TouchpadSlideBackup {
-    pub three_finger: Option<u32>,
-    pub four_finger: Option<u32>,
 }
 
 /// RAII handle owning the Precision Touchpad Raw Input listener thread.
@@ -471,105 +458,6 @@ impl super::Win32Shell {
             });
 
         TouchpadGestureWatcher { thread_id, enabled }
-    }
-
-    /// Reads the user's current HKCU `PrecisionTouchPad` 3- and 4-finger slide policy values.
-    pub fn get_touchpad_slide_backup() -> TouchpadSlideBackup {
-        let mut out = TouchpadSlideBackup::default();
-        unsafe {
-            let mut hkey = windows::Win32::System::Registry::HKEY::default();
-            if RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                w!(r"Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad"),
-                Some(0),
-                KEY_QUERY_VALUE,
-                &mut hkey,
-            )
-            .is_err()
-            {
-                return out;
-            }
-            for (name, slot) in [
-                (w!("ThreeFingerSlideEnabled"), &mut out.three_finger),
-                (w!("FourFingerSlideEnabled"), &mut out.four_finger),
-            ] {
-                let mut val: u32 = 0;
-                let mut sz: u32 = std::mem::size_of::<u32>() as u32;
-                if RegQueryValueExW(
-                    hkey,
-                    name,
-                    None,
-                    None,
-                    Some(&mut val as *mut u32 as *mut u8),
-                    Some(&mut sz),
-                )
-                .is_ok()
-                {
-                    *slot = Some(val);
-                }
-            }
-            let _ = RegCloseKey(hkey);
-        }
-        out
-    }
-
-    /// Disables Windows 11's native 3/4-finger Task View slide so Zly Mission Control owns
-    /// 3/4-finger gestures with zero double-popup collision (always restored by `SafeRecoveryGuard`).
-    pub fn set_native_touchpad_slides_disabled(disabled: bool, backup: TouchpadSlideBackup) {
-        unsafe {
-            let mut hkey = windows::Win32::System::Registry::HKEY::default();
-            if RegCreateKeyW(
-                HKEY_CURRENT_USER,
-                w!(r"Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad"),
-                &mut hkey,
-            )
-            .is_err()
-            {
-                return;
-            }
-            if disabled {
-                let zero = 0u32.to_le_bytes();
-                let _ = RegSetValueExW(
-                    hkey,
-                    w!("ThreeFingerSlideEnabled"),
-                    Some(0),
-                    REG_DWORD,
-                    Some(&zero),
-                );
-                let _ = RegSetValueExW(
-                    hkey,
-                    w!("FourFingerSlideEnabled"),
-                    Some(0),
-                    REG_DWORD,
-                    Some(&zero),
-                );
-            } else {
-                for (name, orig) in [
-                    (w!("ThreeFingerSlideEnabled"), backup.three_finger),
-                    (w!("FourFingerSlideEnabled"), backup.four_finger),
-                ] {
-                    match orig {
-                        Some(v) => {
-                            let bytes = v.to_le_bytes();
-                            let _ = RegSetValueExW(hkey, name, Some(0), REG_DWORD, Some(&bytes));
-                        }
-                        None => {
-                            let _ = RegDeleteValueW(hkey, name);
-                        }
-                    }
-                }
-            }
-            let _ = RegCloseKey(hkey);
-            let _ = SendMessageTimeoutW(
-                HWND_BROADCAST,
-                WM_SETTINGCHANGE,
-                WPARAM(0),
-                LPARAM(0),
-                SMTO_ABORTIFHUNG,
-                150,
-                None,
-            );
-        }
     }
 }
 

@@ -87,6 +87,27 @@ impl ZlyApp {
             return;
         }
 
+        // Apply Windows 11 Snap Bar & Precision Touchpad takeover policy BEFORE reading work area,
+        // snapshotting desktop icons, hiding Shell_TrayWnd, or registering AppBars so any
+        // controlled explorer.exe refresh completes cleanly first with ZERO lost AppBars!
+        let disable_snap = self.state.settings.block_windows_snap_bar;
+        let disable_tp = self.state.settings.enable_touchpad_gestures;
+        if disable_snap || disable_tp {
+            if let Some(rep) = self
+                .guard
+                .apply_os_shell_policy_and_refresh(disable_snap, disable_tp)
+                && crate::diag::is_enabled()
+            {
+                crate::diag::log(
+                    "EXPLORER_SYNC_STARTUP",
+                    &format!(
+                        "restarted={} saved_folders={} reopened={} elapsed_ms={}",
+                        rep.restarted, rep.saved_folders, rep.reopened_folders, rep.elapsed_ms
+                    ),
+                );
+            }
+        }
+
         let metrics = Win32Shell::primary_monitor_metrics();
         self.guard.save_original_work_area(
             metrics.work_x,
@@ -815,10 +836,6 @@ impl ZlyApp {
         Win32Shell::set_window_round_hit_region(dock_hwnd, Some(init_rgn));
         self.dock_hit_region = Some(Some(init_rgn));
 
-        if self.state.settings.block_windows_snap_bar {
-            self.guard.track_win_arranging();
-            Win32Shell::set_win_arranging(false);
-        }
         if self.state.settings.enable_zly_notifications
             && self.state.settings.suppress_windows_native_toasts
         {
@@ -831,10 +848,6 @@ impl ZlyApp {
         if self.state.settings.enable_genie_animation {
             self.guard.track_min_animate();
             Win32Shell::set_min_animate(false);
-        }
-        if self.state.settings.enable_touchpad_gestures {
-            let tp_bak = self.guard.track_touchpad_slides();
-            Win32Shell::set_native_touchpad_slides_disabled(true, tp_bak);
         }
 
         crate::diag::log_desktop_checkpoint("STARTUP_BASELINE");

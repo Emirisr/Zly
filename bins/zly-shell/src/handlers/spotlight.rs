@@ -507,12 +507,7 @@ impl ZlyApp {
                             self.state.settings.block_windows_snap_bar =
                                 !self.state.settings.block_windows_snap_bar;
                             save_settings(&self.state.settings);
-                            if self.state.settings.block_windows_snap_bar {
-                                self.guard.track_win_arranging();
-                                Win32Shell::set_win_arranging(false);
-                            } else {
-                                Win32Shell::set_win_arranging(true);
-                            }
+                            self.sync_os_shell_policy_live();
                             self.state.dirty = true;
                         }
                         HitAction::ToggleRecycleBinSetting => {

@@ -318,7 +318,7 @@ impl Default for UserSettings {
             enable_topbar_snap_zone: true,
             enable_snap_assist: true,
             enable_touchpad_gestures: true,
-            style_external_windows: true,
+            style_external_windows: false,
             enable_desktop_context_menu: true,
             enable_genie_animation: true,
             enable_zly_notifications: true,

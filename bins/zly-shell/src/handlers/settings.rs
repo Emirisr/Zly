@@ -1248,12 +1248,7 @@ impl ZlyApp {
                             self.state.settings.block_windows_snap_bar =
                                 !self.state.settings.block_windows_snap_bar;
                             save_settings(&self.state.settings);
-                            if self.state.settings.block_windows_snap_bar {
-                                self.guard.track_win_arranging();
-                                Win32Shell::set_win_arranging(false);
-                            } else {
-                                self.guard.restore_win_arranging_now();
-                            }
+                            self.sync_os_shell_policy_live();
                             self.mark_all_dirty();
                         }
                         SettingsWinAction::SetMissionControlStyle(mode) => {
@@ -1296,13 +1291,8 @@ impl ZlyApp {
                                 !self.state.settings.enable_touchpad_gestures;
                             self.touchpad_watcher
                                 .set_enabled(self.state.settings.enable_touchpad_gestures);
-                            if self.state.settings.enable_touchpad_gestures {
-                                let tp_bak = self.guard.track_touchpad_slides();
-                                Win32Shell::set_native_touchpad_slides_disabled(true, tp_bak);
-                            } else {
-                                self.guard.restore_touchpad_slides_now();
-                            }
                             save_settings(&self.state.settings);
+                            self.sync_os_shell_policy_live();
                             self.mark_all_dirty();
                         }
                         SettingsWinAction::OpenMissionControl => {

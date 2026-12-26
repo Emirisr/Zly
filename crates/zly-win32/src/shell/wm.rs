@@ -840,10 +840,11 @@ impl Win32Shell {
         unsafe { GetForegroundWindow().0 as isize }
     }
 
-    /// Applies zero-injection DWM rounded corners + themed top title bar (`DWMWA_CAPTION_COLOR`)
-    /// + crisp title text (`DWMWA_TEXT_COLOR`) + hairline border (`DWMWA_BORDER_COLOR`)
-    /// ONLY to genuine standard captioned user app windows (NEVER XAML context menus or toasts!).
-    pub fn apply_dwm_style_to_hwnd(hwnd_raw: isize, caption_rgb: [u8; 3], border_rgb: [u8; 3]) {
+    /// Applies optional hairline DWM border (`DWMWA_BORDER_COLOR`) to standard captioned apps
+    /// while strictly leaving Windows 11's native caption/tab bar (`DWMWA_CAPTION_COLOR`,
+    /// `DWMWA_TEXT_COLOR`) and corner preference untouched so Mica/tabbed apps (File Explorer,
+    /// Chrome, Terminal, WinUI 3) never suffer black caption-band slicing.
+    pub fn apply_dwm_style_to_hwnd(hwnd_raw: isize, _caption_rgb: [u8; 3], border_rgb: [u8; 3]) {
         if hwnd_raw == 0 {
             return;
         }
@@ -851,21 +852,11 @@ impl Win32Shell {
         if !Self::is_styleable_app_window(hwnd) {
             return;
         }
-        let corner = DWMWCP_ROUND;
+        let default_color: u32 = 0xFFFF_FFFF; // DWMWA_COLOR_DEFAULT
         // COLORREF = 0x00BBGGRR
-        let caption_color: u32 = ((caption_rgb[2] as u32) << 16)
-            | ((caption_rgb[1] as u32) << 8)
-            | (caption_rgb[0] as u32);
         let border_color: u32 =
             ((border_rgb[2] as u32) << 16) | ((border_rgb[1] as u32) << 8) | (border_rgb[0] as u32);
-        let text_color: u32 = 0x00F5_F4F4; // #F4F4F5 in 0x00BBGGRR
         unsafe {
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                &corner as *const _ as *const _,
-                std::mem::size_of_val(&corner) as u32,
-            );
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_BORDER_COLOR,
@@ -875,20 +866,20 @@ impl Win32Shell {
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_CAPTION_COLOR,
-                &caption_color as *const _ as *const _,
-                std::mem::size_of_val(&caption_color) as u32,
+                &default_color as *const _ as *const _,
+                std::mem::size_of_val(&default_color) as u32,
             );
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_TEXT_COLOR,
-                &text_color as *const _ as *const _,
-                std::mem::size_of_val(&text_color) as u32,
+                &default_color as *const _ as *const _,
+                std::mem::size_of_val(&default_color) as u32,
             );
         }
     }
 
-    /// Safely applies macOS-like rounded corners + themed title bar & hairline border
-    /// to external top-level app windows using official DWM attributes (ZERO DLL injection!).
+    /// Safely applies optional hairline DWM border to external top-level app windows
+    /// without mutating native Windows 11 caption/titlebar rendering (ZERO DLL injection!).
     pub fn apply_macos_dwm_style_to_apps(
         exclude_hwnds: &[isize],
         caption_rgb: [u8; 3],
@@ -903,13 +894,22 @@ impl Win32Shell {
         }
     }
 
-    /// Restores default Windows 11 DWM border & caption colors on external app windows.
+    /// Restores 100% pure native Windows 11 DWM border, caption, text, and corner attributes
+    /// on all external app windows (`DWMWA_COLOR_DEFAULT` + `DWMWCP_DEFAULT`).
     pub fn reset_macos_dwm_style_on_apps(exclude_hwnds: &[isize]) {
+        use windows::Win32::Graphics::Dwm::DWMWCP_DEFAULT;
         let default_color: u32 = 0xFFFF_FFFF; // DWMWA_COLOR_DEFAULT
+        let default_corner = DWMWCP_DEFAULT;
         let apps = Self::list_running_apps(exclude_hwnds);
         for app in apps {
             let hwnd = HWND(app.hwnd as *mut _);
             unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    &default_corner as *const _ as *const _,
+                    std::mem::size_of_val(&default_corner) as u32,
+                );
                 let _ = DwmSetWindowAttribute(
                     hwnd,
                     DWMWA_BORDER_COLOR,
