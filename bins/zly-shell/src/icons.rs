@@ -7,7 +7,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use zly_win32::{NativeBitmap, Win32Platform};
+use zly_win32::{NativeBitmap, Win32Platform, Win32Shell};
 
 use crate::storage::detect_web_url;
 
@@ -157,7 +157,7 @@ fn handle_icon_request(req: IconRequest, res_tx: &Sender<IconResult>) {
         return;
     }
 
-    // 3. Bare command / PATH executable (e.g. `wt.exe`, `calc.exe`, `chrome.exe`, `code`)
+    // 3. Bare command / PATH executable / WindowsApps Store alias (e.g. `wt.exe`, `calc.exe`, `chrome.exe`, `code`)
     let mut target_path = req.path.clone();
     if !req.is_preview
         && !req.key.to_ascii_lowercase().starts_with("shell:")
@@ -167,6 +167,23 @@ fn handle_icon_request(req: IconRequest, res_tx: &Sender<IconResult>) {
         && let Some(resolved) = resolve_bare_command_path(&req.key)
     {
         target_path = resolved;
+    }
+
+    // 3b. Windows Store App Execution Aliases (`...\Microsoft\WindowsApps\*.exe`) are 0-byte
+    //     reparse stubs with NO embedded Win32 icon — resolve their real `shell:AppsFolder\<AUMID>`!
+    if !req.is_preview
+        && target_path
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains(r"\microsoft\windowsapps\")
+    {
+        let stem = target_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if let Some(aumid_key) = resolve_windowsapps_aumid(&stem) {
+            target_path = PathBuf::from(aumid_key);
+        }
     }
 
     // 4. Standard Win32 Shell icon / thumbnail extraction (`IShellItemImageFactory`)
@@ -191,7 +208,13 @@ fn is_direct_image_ext(path: &Path) -> bool {
 }
 
 fn load_image_as_square_bitmap(path: &Path, target_px: u32) -> Option<NativeBitmap> {
-    let img = image::open(path).ok()?;
+    // Always guess format from magic bytes (never fail on `.tmp` or extensionless cached files!).
+    let img = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()?;
     let rgba_src = img.to_rgba8();
     let (w, h) = rgba_src.dimensions();
     if w == 0 || h == 0 {
@@ -219,12 +242,33 @@ fn load_image_as_square_bitmap(path: &Path, target_px: u32) -> Option<NativeBitm
     let mut g_sum = 0u64;
     let mut b_sum = 0u64;
     let mut cnt = 0u64;
+    let mut transparent_cnt = 0u64;
     for px in canvas.chunks_exact(4) {
         if px[3] > 32 {
             r_sum += px[0] as u64;
             g_sum += px[1] as u64;
             b_sum += px[2] as u64;
             cnt += 1;
+        } else {
+            transparent_cnt += 1;
+        }
+    }
+    // If a transparent favicon/logo is pure black (e.g. GitHub / Vercel / Apple / Notion),
+    // gently invert dark monochrome marks to crisp off-white `#ECECF0` so they stay legible on OLED dark!
+    if cnt > 0 && transparent_cnt > (target_px as u64 * target_px as u64) / 8 {
+        let avg_r = (r_sum / cnt) as f32;
+        let avg_g = (g_sum / cnt) as f32;
+        let avg_b = (b_sum / cnt) as f32;
+        let avg_luma = 0.2126 * avg_r + 0.7152 * avg_g + 0.0722 * avg_b;
+        let chroma = avg_r.max(avg_g).max(avg_b) - avg_r.min(avg_g).min(avg_b);
+        if avg_luma < 42.0 && chroma < 24.0 {
+            for px in canvas.chunks_exact_mut(4) {
+                if px[3] > 0 {
+                    px[0] = (238u16.saturating_sub(px[0] as u16)) as u8;
+                    px[1] = (238u16.saturating_sub(px[1] as u16)) as u8;
+                    px[2] = (242u16.saturating_sub(px[2] as u16)) as u8;
+                }
+            }
         }
     }
     let dominant_rgb = if cnt > 0 {
@@ -260,7 +304,7 @@ fn favicon_cache_path(host: &str) -> Option<PathBuf> {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
         .collect();
-    Some(PathBuf::from(local).join("Zly").join("favicons").join(format!("{safe}.png")))
+    Some(PathBuf::from(local).join("Zly").join("favicons").join(format!("{safe}_v2.png")))
 }
 
 fn fetch_and_cache_favicon(host: &str) -> Option<NativeBitmap> {
@@ -359,4 +403,23 @@ fn resolve_bare_command_path(cmd: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn resolve_windowsapps_aumid(alias_stem: &str) -> Option<String> {
+    let lower = alias_stem.to_ascii_lowercase();
+    let query = match lower.as_str() {
+        "wt" => "Windows Terminal",
+        "notepad" => "Notepad",
+        "calc" => "Calculator",
+        "mspaint" => "Paint",
+        "snippingtool" => "Snipping Tool",
+        other => other,
+    };
+    Win32Shell::resolve_app_icon_key(query).or_else(|| {
+        if lower == "wt" {
+            Some("shell:AppsFolder\\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".to_owned())
+        } else {
+            None
+        }
+    })
 }
