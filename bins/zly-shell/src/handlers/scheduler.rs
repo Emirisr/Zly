@@ -84,6 +84,9 @@ use crate::ZlyApp;
 
 impl ZlyApp {
     pub(crate) fn handle_user_event(&mut self, event_loop: &ActiveEventLoop, event: ZlyUserEvent) {
+        if self.is_quitting || event_loop.exiting() {
+            return;
+        }
         match event {
             ZlyUserEvent::ChordAction(act) => match act {
                 HotkeyActionId::ToggleSpotlight => self.toggle_spotlight(),
@@ -268,6 +271,12 @@ impl ZlyApp {
     }
 
     pub(crate) fn handle_about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Hard shutdown barrier: winit 0.30 dispatches one final `about_to_wait` after
+        // `event_loop.exit()` — NEVER let the 65ms taskbar-hide guard, toast suppressor,
+        // or DWM styler re-hide the just-restored Windows Taskbar!
+        if self.is_quitting || event_loop.exiting() {
+            return;
+        }
         // 0.0 Non-blocking quiescence-verified Desktop Icon Restore pass:
         //     Polls Explorer every 85ms (up to 1200ms) until 3 consecutive 0-drift checks confirm
         //     Explorer has truly finished reflowing desktop icons (never relies on a blind sleep!).

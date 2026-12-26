@@ -222,6 +222,7 @@ pub(crate) struct ZlyApp {
     pub(crate) last_taskbar_guard: Instant,
     pub(crate) last_dock_frame: Instant,
     pub(crate) game_yield_active: bool,
+    pub(crate) is_quitting: bool,
     pub(crate) start_with_spotlight_open: bool,
     pub(crate) start_with_settings_open: bool,
 }
@@ -240,6 +241,9 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.is_quitting || event_loop.exiting() {
+            return;
+        }
         if self.notif.as_ref().is_some_and(|w| w.window.id() == id) {
             self.handle_notif_event(event);
             return;
@@ -518,6 +522,7 @@ fn main() {
         last_taskbar_guard: Instant::now(),
         last_dock_frame: Instant::now(),
         game_yield_active: false,
+        is_quitting: false,
         start_with_spotlight_open,
         start_with_settings_open,
     };

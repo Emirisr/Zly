@@ -911,6 +911,10 @@ impl ZlyApp {
     }
 
     pub(crate) fn quit_shell(&mut self, event_loop: &ActiveEventLoop) {
+        if self.is_quitting {
+            return;
+        }
+        self.is_quitting = true;
         crate::diag::log_desktop_checkpoint("QUIT_BEFORE_CLEANUP");
         // 2A: Always restore the TRUE pre-Zly `startup_desktop_icons` baseline (NOT the
         // work-area-shifted positions while Zly's TopBar/Bottom AppBar were active!).
