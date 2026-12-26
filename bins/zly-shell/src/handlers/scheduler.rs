@@ -261,6 +261,15 @@ impl ZlyApp {
                             self.mark_all_dirty();
                         }
                     }
+                    FilePickerTarget::AddSpotlightPlace => {
+                        self.state.add_place_folder(path);
+                        if let Some(spot) = &self.spotlight
+                            && spot.visible
+                        {
+                            spot.window.focus_window();
+                            spot.window.request_redraw();
+                        }
+                    }
                 }
             }
         }

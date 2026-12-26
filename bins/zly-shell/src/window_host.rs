@@ -55,6 +55,7 @@ pub(crate) enum FilePickerTarget {
     AddAppSlotFolder,
     ReplaceAppSlotTarget(usize),
     PickAppSlotCustomLogo(usize),
+    AddSpotlightPlace,
 }
 
 #[derive(Debug, Clone)]
