@@ -678,7 +678,7 @@ pub fn try_run_screenshot_audit(
         tb.active_app = "Antigravity IDE".to_owned();
         tb.status = Win32Shell::system_status();
         tb.volume_muted = true;
-        tb.snap_notch_cutout = so.active_top_notch_span(mon_w_log);
+        tb.snap_drop_active = true;
         let mut icon_loader = AsyncIconLoader::spawn();
         render_offscreen_png_with(w, h, out_png, |renderer, device, queue| {
             upload_wallpaper_backdrop(renderer, device, queue);

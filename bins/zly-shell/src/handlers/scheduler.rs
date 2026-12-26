@@ -315,7 +315,8 @@ impl ZlyApp {
                             if let Some(so) = &mut self.snap_overlay {
                                 so.set_shown_no_activate(false);
                             }
-                            if self.topbar_state.snap_notch_cutout.take().is_some() {
+                            if self.topbar_state.snap_drop_active {
+                                self.topbar_state.snap_drop_active = false;
                                 self.topbar_dirty = true;
                                 if let Some(tb) = &self.topbar {
                                     tb.window.request_redraw();
@@ -1133,7 +1134,8 @@ impl ZlyApp {
                 if let Some(so) = &mut self.snap_overlay {
                     so.set_shown_no_activate(false);
                 }
-                if self.topbar_state.snap_notch_cutout.take().is_some() {
+                if self.topbar_state.snap_drop_active {
+                    self.topbar_state.snap_drop_active = false;
                     self.topbar_dirty = true;
                     if let Some(tb) = &self.topbar {
                         tb.window.request_redraw();
@@ -1162,14 +1164,10 @@ impl ZlyApp {
                     .update_cursor(lx, ly, mon_w_log, metrics, sf);
                 let stepped = self.snap_overlay_state.tick(dock_dt);
                 let want_vis = self.snap_overlay_state.should_be_visible();
-                let next_cutout = self.snap_overlay_state.active_top_notch_span(mon_w_log);
-                let cutout_changed = match (self.topbar_state.snap_notch_cutout, next_cutout) {
-                    (None, None) => false,
-                    (Some(a), Some(b)) => (a[0] - b[0]).abs() > 0.25 || (a[1] - b[1]).abs() > 0.25,
-                    _ => true,
-                };
-                if cutout_changed {
-                    self.topbar_state.snap_notch_cutout = next_cutout;
+                // Toggle TopBar hairline ONCE on open / ONCE on close (ZERO per-frame TopBar
+                // redraws during drag -> eliminates double-VSync Fifo stall!).
+                if self.topbar_state.snap_drop_active != want_vis {
+                    self.topbar_state.snap_drop_active = want_vis;
                     self.topbar_dirty = true;
                     if let Some(tb) = &self.topbar
                         && tb.visible
@@ -1177,13 +1175,26 @@ impl ZlyApp {
                         tb.window.request_redraw();
                     }
                 }
-                if let Some(so) = &mut self.snap_overlay {
+                if let (Some(core), Some(so)) = (&mut self.gpu_core, &mut self.snap_overlay) {
                     if want_vis != so.visible {
                         so.set_shown_no_activate(want_vis);
                     }
+                    // Present SnapOverlay DIRECTLY locked 1:1 to DX12 Fifo VSync (just like 144Hz
+                    // Quartz Genie!) so Windows' modal drag loop NEVER starves `WM_PAINT`!
                     if want_vis && (changed || stepped || self.snap_overlay_dirty) {
-                        self.snap_overlay_dirty = true;
-                        so.window.request_redraw();
+                        let mon_h_log = so.size_phys[1] as f32 / sf;
+                        let t = self.state.start_time.elapsed().as_secs_f32();
+                        self.snap_overlay_state.build_scene(
+                            mon_w_log,
+                            mon_h_log,
+                            sf,
+                            &self.state.settings,
+                            core.dcomp_supported,
+                            t,
+                            &mut so.scene,
+                        );
+                        so.render_and_present(core);
+                        self.snap_overlay_dirty = false;
                     }
                 }
                 snap_overlay_animating = true;

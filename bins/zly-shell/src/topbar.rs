@@ -132,9 +132,9 @@ pub struct TopBarState {
     pub inline_page_count: usize,
     pager_anim_start: f32,
     pager_slide_dir: f32,
-    /// Horizontal `[x0_log, x1_log]` opening where the concave Liquid Snap Droplet flows out
-    /// of the Top Bar — suppresses Top Bar's bottom 1px hairline strictly across this mouth!
-    pub snap_notch_cutout: Option<[f32; 2]>,
+    /// When `true`, suppresses Top Bar's bottom 1px hairline while the Liquid Snap Droplet is open
+    /// so TopBar never needs per-frame redraws during 144Hz horizontal drag tracking!
+    pub snap_drop_active: bool,
 }
 
 impl TopBarState {
@@ -177,7 +177,7 @@ impl TopBarState {
             inline_page_count: 1,
             pager_anim_start: -10.0,
             pager_slide_dir: 1.0,
-            snap_notch_cutout: None,
+            snap_drop_active: false,
         }
     }
 
@@ -287,41 +287,12 @@ impl TopBarState {
             0.0,
             if glass_mix > 0.005 { 1.0 } else { 0.0 },
         ));
-        let hairline_col = if glass_mix > 0.12 {
-            srgb_rgba(0xFF, 0xFF, 0xFF, 0.10)
-        } else {
-            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 0.90)
-        };
-        if let Some([cx0, cx1]) = self.snap_notch_cutout {
-            let lx1 = (cx0 * s).clamp(0.0, w);
-            let rx0 = (cx1 * s).clamp(lx1, w);
-            if lx1 > 0.5 {
-                scene.quads.push(UiQuad::squircle(
-                    0.0,
-                    h - 1.0 * s,
-                    lx1,
-                    1.0 * s,
-                    0.0,
-                    hairline_col,
-                    [0.0; 4],
-                    0.0,
-                    0.0,
-                ));
-            }
-            if w - rx0 > 0.5 {
-                scene.quads.push(UiQuad::squircle(
-                    rx0,
-                    h - 1.0 * s,
-                    w - rx0,
-                    1.0 * s,
-                    0.0,
-                    hairline_col,
-                    [0.0; 4],
-                    0.0,
-                    0.0,
-                ));
-            }
-        } else {
+        if !self.snap_drop_active {
+            let hairline_col = if glass_mix > 0.12 {
+                srgb_rgba(0xFF, 0xFF, 0xFF, 0.10)
+            } else {
+                srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 0.90)
+            };
             scene.quads.push(UiQuad::squircle(
                 0.0,
                 h - 1.0 * s,

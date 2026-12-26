@@ -113,19 +113,31 @@ impl SnapOverlayState {
         self.expanded = want_open;
         self.reveal.set_target(if want_open { 1.0 } else { 0.0 });
 
-        // Keep horizontal center steady ONLY while the pointer is directly picking a layout card
-        // inside the open capsule; the instant the user drags horizontally along the TopBar or
-        // past the capsule edges, the liquid drop smoothly follows cursor X without dropping Y!
+        // Continuous liquid X-follow (ZERO freeze-jump-freeze!):
+        // - Dragging along the TopBar band (`y <= TOPBAR_H + 24`): smoothly tracks cursor X 1:1.
+        // - Dipping down into the 5 layout cards: stays rock-steady while choosing any card inside
+        //   the capsule, and gently push-glides pixel-by-pixel the instant you push past the left
+        //   or right margin — ZERO sudden 248px jumps!
         let cur_cx = clamp_morph_center(self.morph_x.value, mon_w_log);
         let cur_bx = cur_cx - BAR_W_LOG * 0.5;
-        let picking_inside_cards = self.expanded
-            && cursor_y_log >= TOPBAR_H_LOGICAL + 20.0
-            && cursor_y_log <= TOPBAR_H_LOGICAL + BAR_H_LOG + 10.0
-            && cursor_x_log >= cur_bx + 6.0
-            && cursor_x_log <= cur_bx + BAR_W_LOG - 6.0;
-        if !picking_inside_cards {
-            let target_cx = clamp_morph_center(cursor_x_log, mon_w_log);
-            self.morph_x.set_target(target_cx);
+        let in_card_rows = self.expanded
+            && cursor_y_log > TOPBAR_H_LOGICAL + 24.0
+            && cursor_y_log <= TOPBAR_H_LOGICAL + BAR_H_LOG + 12.0;
+        if !in_card_rows {
+            self.morph_x
+                .set_target(clamp_morph_center(cursor_x_log, mon_w_log));
+        } else {
+            let left_edge = cur_bx + 18.0;
+            let right_edge = cur_bx + BAR_W_LOG - 18.0;
+            if cursor_x_log < left_edge {
+                let pushed = cur_cx - (left_edge - cursor_x_log);
+                self.morph_x
+                    .set_target(clamp_morph_center(pushed, mon_w_log));
+            } else if cursor_x_log > right_edge {
+                let pushed = cur_cx + (cursor_x_log - right_edge);
+                self.morph_x
+                    .set_target(clamp_morph_center(pushed, mon_w_log));
+            }
         }
 
         // Compute zone hit rects at current morph_x and test cursor
@@ -192,24 +204,6 @@ impl SnapOverlayState {
 
     pub fn should_be_visible(&self) -> bool {
         self.active_drag_hwnd != 0 && (self.expanded || self.reveal.value > 0.01 || self.ghost_alpha.value > 0.01)
-    }
-
-    /// Returns the horizontal `[x0_log, x1_log]` opening along `y = TOPBAR_H_LOGICAL` where the
-    /// seamless concave liquid droplet merges with the Top Bar (so TopBar skips its 1px bottom
-    /// hairline across this exact span with ZERO horizontal seam!).
-    pub fn active_top_notch_span(&self, mon_w_log: f32) -> Option<[f32; 2]> {
-        if !self.should_be_visible() {
-            return None;
-        }
-        let rev = self.reveal.value.clamp(0.0, 1.0);
-        if rev <= 0.01 {
-            return None;
-        }
-        let cx = clamp_morph_center(self.morph_x.value, mon_w_log);
-        let cur_w = BAR_W_LOG * (0.56 + 0.44 * rev);
-        let r_neck = (22.0 * rev).min(cur_w * 0.25);
-        let bx = cx - cur_w * 0.5;
-        Some([bx - r_neck, bx + cur_w + r_neck])
     }
 
     pub fn finish_drag(&mut self) -> (isize, Option<WindowSnapMode>) {
@@ -395,16 +389,11 @@ impl SnapOverlayState {
         }
 
         // 2. TopBar-Attached Seamless Concave-Shoulder Liquid Droplet (`kind = 47`)
-        //    Uses the EXACT TopBar surface color, glass formula, and 1px hairline border so
-        //    the droplet melts smoothly out of the TopBar with ZERO color delta and ZERO seam!
+        //    ZERO white/gray outer frame (`border = [0.0; 4]`) and 100% identical TopBar surface
+        //    color & glass translucency so TopBar and droplet are one continuous molten surface!
         if rev <= 0.01 {
             return;
         }
-        let drop_bdr = if glass_mix > 0.12 {
-            srgb_rgba(0xFF, 0xFF, 0xFF, 0.10 * rev)
-        } else {
-            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 0.90 * rev)
-        };
         let glass_flag = if glass_mix > 0.005 { 1.0 } else { 0.0 };
 
         scene.quads.push(UiQuad::topbar_liquid_notch(
@@ -415,7 +404,7 @@ impl SnapOverlayState {
             r_bot * s,
             r_neck * s,
             srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0 * rev),
-            drop_bdr,
+            [0.0; 4],
             glass_flag,
         ));
 
@@ -458,7 +447,7 @@ impl SnapOverlayState {
             .right(),
         );
 
-        // 5 Miniature Screen Layout Group Containers
+        // 5 Miniature Screen Layout Group Containers (borderless calm pads — zero box-in-box clutter!)
         let pad_x = 14.0f32;
         let top_y = by + 26.0;
         let card_w = 86.0f32;
@@ -472,9 +461,9 @@ impl SnapOverlayState {
                 card_w * s,
                 card_h * s,
                 8.0 * s,
-                srgb_rgba(pal.card[0], pal.card[1], pal.card[2], 0.92 * content_a),
-                srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 0.85 * content_a),
-                1.0 * s,
+                srgb_rgba(pal.card[0], pal.card[1], pal.card[2], 0.55 * content_a),
+                [0.0; 4],
+                0.0,
                 0.0,
             ));
         }
@@ -485,12 +474,12 @@ impl SnapOverlayState {
             let fill = if is_hov {
                 srgb_rgba(0xF4, 0xF4, 0xF5, 0.24 * content_a)
             } else {
-                srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], 0.95 * content_a)
+                srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], 0.72 * content_a)
             };
             let bdr = if is_hov {
-                srgb_rgba(0xF4, 0xF4, 0xF5, 0.85 * content_a)
+                srgb_rgba(0xF4, 0xF4, 0xF5, 0.78 * content_a)
             } else {
-                srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], 0.65 * content_a)
+                srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 0.45 * content_a)
             };
             scene.quads.push(UiQuad::squircle(
                 z.x * s,
