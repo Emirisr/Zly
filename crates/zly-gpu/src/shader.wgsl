@@ -173,15 +173,41 @@ fn sd_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
     return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
 }
 
+fn sd_topbar_liquid_notch(
+    px: f32,
+    py: f32,
+    hw: f32,
+    h_tot: f32,
+    r_bot: f32,
+    r_neck: f32,
+) -> f32 {
+    if (py <= r_neck) {
+        var d_side = 0.0;
+        if (px <= hw + r_neck) {
+            d_side = r_neck - length(vec2<f32>(px - (hw + r_neck), py - r_neck));
+        } else {
+            d_side = length(vec2<f32>(px - (hw + r_neck), py));
+        }
+        return max(d_side, py - h_tot);
+    }
+    let bx = px - (hw - r_bot);
+    let by = py - (h_tot - r_bot);
+    if (bx > 0.0 && by > 0.0) {
+        return length(vec2<f32>(bx, by)) - r_bot;
+    }
+    return max(px - hw, py - h_tot);
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    if (in.screen_pos.x < in.clip_rect.x || in.screen_pos.y < in.clip_rect.y
-        || in.screen_pos.x > in.clip_rect.z || in.screen_pos.y > in.clip_rect.w) {
+    let kind = i32(in.params.z + 0.5);
+    if (kind != 48
+        && (in.screen_pos.x < in.clip_rect.x || in.screen_pos.y < in.clip_rect.y
+            || in.screen_pos.x > in.clip_rect.z || in.screen_pos.y > in.clip_rect.w)) {
         discard;
     }
 
     let win_alpha = clamp(globals.win_anim.y, 0.0, 1.0);
-    let kind = i32(in.params.z + 0.5);
     let r = in.params.x;
     let border_w = in.params.y;
     let glass_strength = in.params.w;
@@ -219,35 +245,20 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     // --- Kind 47: TopBar-Attached Seamless Concave-Shoulder Liquid Droplet ---
-    // Exact C1 tangent-continuous analytical SDF matching TopBar's surface & 1px hairline:
-    // left/right concave shoulder fillets melt horizontally (0 deg) straight into the TopBar
-    // bottom edge and vertically into the rounded bottom capsule with ZERO dividing seam!
+    // Discards `py < 0.0` (eliminates `vs_main`'s 2px AA padding from overlapping TopBar and
+    // creating a 2px double-stacked dark seam line!) and matches TopBar's exact glass formula.
     if (kind == 47) {
-        let px = abs(in.local_pos.x);
         let h_tot = max(in.half_size.y * 2.0, 1.0);
         let py = in.local_pos.y + in.half_size.y;
+        if (py < 0.0) {
+            discard;
+        }
+        let px = abs(in.local_pos.x);
         let r_neck = clamp(in.params.y, 0.0, min(in.half_size.x * 0.42, h_tot * 0.48));
         let hw = max(in.half_size.x - r_neck, 1.0);
         let r_bot = clamp(in.params.x, 0.0, min(hw, max(h_tot - r_neck, 0.0)));
 
-        var d = 0.0;
-        if (py <= r_neck) {
-            var d_side = 0.0;
-            if (px <= hw + r_neck) {
-                d_side = r_neck - length(vec2<f32>(px - (hw + r_neck), py - r_neck));
-            } else {
-                d_side = length(vec2<f32>(px - (hw + r_neck), py));
-            }
-            d = max(d_side, py - h_tot);
-        } else {
-            let bx = px - (hw - r_bot);
-            let by = py - (h_tot - r_bot);
-            if (bx > 0.0 && by > 0.0) {
-                d = length(vec2<f32>(bx, by)) - r_bot;
-            } else {
-                d = max(px - hw, py - h_tot);
-            }
-        }
+        let d = sd_topbar_liquid_notch(px, py, hw, h_tot, r_bot, r_neck);
 
         let aa = max(fwidth(d) * 0.55, 0.55);
         let shape_alpha = 1.0 - smoothstep(-aa, aa, d);
@@ -266,14 +277,50 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             col = col * (1.0 + 0.14 * eff_mix);
         }
 
-        let bw = 1.0 * globals.scale;
-        if (in.border_color.a > 0.005) {
-            let inner = smoothstep(-bw - aa, -bw, d);
+        let final_a = clamp(alpha * shape_alpha, 0.0, 1.0) * win_alpha;
+        return vec4<f32>(lin_to_srgb(col), final_a);
+    }
+
+    // --- Kind 48: Snap Ghost Preview with Exact Complementary Curved Notch Cutout ---
+    // Renders an unbroken full-zone Ghost Preview frame and cuts out ONLY the exact curved SDF
+    // silhouette of `kind == 47` (`smoothstep(-aa, aa, d_notch)`), so there is ZERO rectangular
+    // bite around the concave shoulders AND ZERO ghost bleed behind the translucent droplet!
+    if (kind == 48) {
+        let d = sd_squircle_n(in.local_pos, in.half_size, r, 4.2);
+        let aa = max(fwidth(d) * 0.55, 0.55);
+        var shape_alpha = 1.0 - smoothstep(-aa, aa, d);
+        if (shape_alpha <= 0.001) {
+            discard;
+        }
+
+        // Exact complementary cutout along the curved TopBar liquid droplet boundary
+        if (in.clip_rect.z > 0.5) {
+            let n_cx = in.fill_color_b.x;
+            let n_top = in.fill_color_b.y;
+            let n_hw = in.fill_color_b.z;
+            let n_h = in.fill_color_b.w;
+            let n_rbot = in.clip_rect.x;
+            let n_rneck = in.clip_rect.y;
+            let py_n = in.screen_pos.y - n_top;
+            if (py_n >= 0.0) {
+                let px_n = abs(in.screen_pos.x - n_cx);
+                let d_n = sd_topbar_liquid_notch(px_n, py_n, n_hw, n_h, n_rbot, n_rneck);
+                let n_aa = max(fwidth(d_n) * 0.55, 0.55);
+                shape_alpha *= smoothstep(-n_aa, n_aa, d_n);
+                if (shape_alpha <= 0.001) {
+                    discard;
+                }
+            }
+        }
+
+        var col = in.fill_color.rgb;
+        var alpha = in.fill_color.a;
+        if (border_w > 0.01) {
+            let inner = smoothstep(-border_w - aa, -border_w, d);
             let border_mask = inner * shape_alpha;
             col = mix(col, in.border_color.rgb, border_mask * in.border_color.a);
             alpha = max(alpha, in.border_color.a * border_mask);
         }
-
         let final_a = clamp(alpha * shape_alpha, 0.0, 1.0) * win_alpha;
         return vec4<f32>(lin_to_srgb(col), final_a);
     }

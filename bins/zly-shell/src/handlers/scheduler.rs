@@ -1164,15 +1164,33 @@ impl ZlyApp {
                     .update_cursor(lx, ly, mon_w_log, metrics, sf);
                 let stepped = self.snap_overlay_state.tick(dock_dt);
                 let want_vis = self.snap_overlay_state.should_be_visible();
-                // Toggle TopBar hairline ONCE on open / ONCE on close (ZERO per-frame TopBar
-                // redraws during drag -> eliminates double-VSync Fifo stall!).
+                // Sync exact physical TopBar height so droplet top edge starts on the EXACT pixel
+                // right below TopBar at every DPI scaling (0px gap, 0px overlap)!
+                if let Some(tb) = &self.topbar {
+                    self.snap_overlay_state.topbar_h_log = tb.size_phys[1] as f32 / sf;
+                }
+                // Toggle TopBar hairline SYNCHRONOUSLY ONCE on open / ONCE on close (never starved
+                // by `WM_PAINT` during modal drag, and ZERO TopBar redraws during horizontal glide!).
                 if self.topbar_state.snap_drop_active != want_vis {
                     self.topbar_state.snap_drop_active = want_vis;
-                    self.topbar_dirty = true;
-                    if let Some(tb) = &self.topbar
+                    if let (Some(core), Some(tb)) = (&mut self.gpu_core, &mut self.topbar)
                         && tb.visible
                     {
-                        tb.window.request_redraw();
+                        let tb_sf = tb.window.scale_factor() as f32;
+                        let tb_norm = Self::win_rect_norm_for(tb.pos_phys, tb.size_phys, metrics);
+                        let t = self.state.start_time.elapsed().as_secs_f32();
+                        self.topbar_state.build_scene(
+                            &core.renderer,
+                            &mut self.state.icon_loader,
+                            tb_sf,
+                            &self.state.settings,
+                            tb_norm,
+                            core.dcomp_supported,
+                            t,
+                            &mut tb.scene,
+                        );
+                        tb.render_and_present(core);
+                        self.topbar_dirty = false;
                     }
                 }
                 if let (Some(core), Some(so)) = (&mut self.gpu_core, &mut self.snap_overlay) {

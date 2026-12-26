@@ -52,6 +52,9 @@ pub struct SnapOverlayState {
     pub ghost_y: Spring,
     pub ghost_w: Spring,
     pub ghost_h: Spring,
+    /// Exact logical height of the live Top Bar (`tb.size_phys[1] / sf`, defaults to `TOPBAR_H_LOGICAL`)
+    /// so the droplet top edge starts on the EXACT physical pixel right below Top Bar at every DPI!
+    pub topbar_h_log: f32,
     ghost_seeded: bool,
     zone_hits: Vec<SnapZoneHit>,
 }
@@ -69,6 +72,7 @@ impl SnapOverlayState {
             ghost_y: Spring::new(0.0, SpringParams::SNAPPY),
             ghost_w: Spring::new(400.0, SpringParams::SNAPPY),
             ghost_h: Spring::new(300.0, SpringParams::SNAPPY),
+            topbar_h_log: TOPBAR_H_LOGICAL,
             ghost_seeded: false,
             zone_hits: Vec::with_capacity(16),
         }
@@ -143,7 +147,7 @@ impl SnapOverlayState {
         // Compute zone hit rects at current morph_x and test cursor
         let cx = clamp_morph_center(self.morph_x.value, mon_w_log);
         let bx = cx - BAR_W_LOG * 0.5;
-        let by = TOPBAR_H_LOGICAL;
+        let by = self.topbar_h_log;
         self.rebuild_zone_hits(bx, by);
 
         self.hovered_zone = if self.expanded && self.reveal.value > 0.25 {
@@ -305,24 +309,36 @@ impl SnapOverlayState {
             scene.quads.push(UiQuad::backdrop_preview(mon_w_log * s, mon_h_log * s));
         }
 
-        // Pre-compute liquid droplet bounds so Ghost Preview clips cleanly OUTSIDE the droplet
-        // (leaving pure transparent `(0,0,0,0)` behind the droplet so DirectComposition composites
-        // our translucent TopBar-matched liquid notch identically to the TopBar!).
+        // Pre-compute liquid droplet bounds (`by` uses exact live TopBar bottom `topbar_h_log`
+        // so TopBar and Droplet meet at the exact physical pixel boundary across every DPI!).
         let cx = clamp_morph_center(self.morph_x.value, mon_w_log);
         let cur_w = BAR_W_LOG * (0.56 + 0.44 * rev);
         let cur_h = BAR_H_LOG * rev;
         let bx = cx - cur_w * 0.5;
-        let by = TOPBAR_H_LOGICAL;
+        let by = self.topbar_h_log;
         let r_neck = (22.0 * rev).min(cur_w * 0.25);
         let r_bot = 20.0 * rev;
 
-        // 1. Live Ghost Preview Frame (smoothly springs between layout zones, clipped outside droplet!)
+        // 1. Live Ghost Preview Frame (`kind = 48`: unbroken full zone with exact complementary
+        //    curved SDF cutout around the liquid droplet — ZERO rectangular bite, ZERO bleed!)
         if ga > 0.01 && self.ghost_w.value > 16.0 && self.ghost_h.value > 16.0 {
             let gx = self.ghost_x.value;
             let gy = self.ghost_y.value;
             let gw = self.ghost_w.value;
             let gh = self.ghost_h.value;
-            let ghost_quad = UiQuad::squircle(
+            let notch_cut = if rev > 0.01 {
+                Some([
+                    cx * s,
+                    by * s,
+                    (cur_w * 0.5) * s,
+                    cur_h * s,
+                    r_bot * s,
+                    r_neck * s,
+                ])
+            } else {
+                None
+            };
+            scene.quads.push(UiQuad::snap_ghost_with_notch_cutout(
                 gx * s,
                 gy * s,
                 gw * s,
@@ -331,29 +347,8 @@ impl SnapOverlayState {
                 srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], 0.26 * ga),
                 srgb_rgba(0xF4, 0xF4, 0xF5, 0.44 * ga),
                 1.25 * s,
-                0.0,
-            );
-            if rev > 0.01 {
-                let mon_w_px = mon_w_log * s;
-                let mon_h_px = mon_h_log * s;
-                let nx0 = (bx - r_neck * 0.65).max(0.0) * s;
-                let nx1 = (bx + cur_w + r_neck * 0.65).min(mon_w_log) * s;
-                let ny1 = (by + cur_h) * s;
-                // Left of droplet
-                if nx0 > 0.5 {
-                    scene.quads.push(ghost_quad.with_clip([0.0, 0.0, nx0, mon_h_px]));
-                }
-                // Right of droplet
-                if nx1 < mon_w_px - 0.5 {
-                    scene.quads.push(ghost_quad.with_clip([nx1, 0.0, mon_w_px, mon_h_px]));
-                }
-                // Directly below droplet
-                if ny1 < mon_h_px - 0.5 && nx1 > nx0 {
-                    scene.quads.push(ghost_quad.with_clip([nx0, ny1, nx1, mon_h_px]));
-                }
-            } else {
-                scene.quads.push(ghost_quad);
-            }
+                notch_cut,
+            ));
             if let Some(zone) = self.hovered_zone {
                 let lbl = zone.label();
                 let pw = (lbl.len() as f32 * 7.2 + 24.0).clamp(84.0, 160.0);

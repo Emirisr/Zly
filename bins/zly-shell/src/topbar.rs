@@ -275,18 +275,23 @@ impl TopBarState {
             scene.quads.push(UiQuad::backdrop_preview(w, h));
         }
 
-        // Pure calm flat Top Bar surface (strictly single-tone matte/smoked — zero gradients!)
-        scene.quads.push(UiQuad::squircle(
-            0.0,
-            0.0,
-            w,
-            h,
-            0.0,
-            srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
-            [0.0; 4],
-            0.0,
-            if glass_mix > 0.005 { 1.0 } else { 0.0 },
-        ));
+        // Pure calm flat Top Bar surface (strictly single-tone matte/smoked — zero gradients!).
+        // Extend height by +2px and clip strictly at `[0, 0, w, h]` so row `y = h - 1` keeps
+        // `shape_alpha = 1.000` (ZERO bottom AA fade gap) while NEVER spilling into `y >= h`!
+        scene.quads.push(
+            UiQuad::squircle(
+                0.0,
+                0.0,
+                w,
+                h + 2.0 * s,
+                0.0,
+                srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
+                [0.0; 4],
+                0.0,
+                if glass_mix > 0.005 { 1.0 } else { 0.0 },
+            )
+            .with_clip([0.0, 0.0, w, h]),
+        );
         if !self.snap_drop_active {
             let hairline_col = if glass_mix > 0.12 {
                 srgb_rgba(0xFF, 0xFF, 0xFF, 0.10)
