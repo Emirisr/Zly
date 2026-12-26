@@ -28,10 +28,10 @@ pub use recovery::SafeRecoveryGuard;
 pub use recorder::ScreenRecorder;
 pub use shell::{
     AsyncWpnWatcher, CapturedNotification, DesktopHitTarget, DesktopRightClickHook,
-    DwmThumbnailHost, ExplorerRestartReport, GlobalMinimizeHook, LiveThumbPlacement,
-    MonitorMetrics, OsShellPolicyBackup, RunningAppInfo, SystemStatus, TouchpadGesture,
-    TouchpadGestureWatcher, Win32Shell, WindowDragEvent, WindowDragHook, WindowSnapMode,
-    WpnNotificationWatcher,
+    DesktopTransitionCurtain, DwmThumbnailHost, ExplorerRestartReport, GlobalMinimizeHook,
+    LiveThumbPlacement, MonitorMetrics, OsShellPolicyBackup, RunningAppInfo, SystemStatus,
+    TouchpadGesture, TouchpadGestureWatcher, Win32Shell, WindowDragEvent, WindowDragHook,
+    WindowSnapMode, WpnNotificationWatcher,
 };
 pub use telemetry::{
     ClipboardEntry, ClipboardHistory, DiskSpaceInfo, FpsMonitor, FpsTelemetry, GpuTelemetry,

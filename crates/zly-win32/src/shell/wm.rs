@@ -103,7 +103,23 @@ impl Win32Shell {
     /// Returns `true` when an external user app window is currently maximized (or fills the screen
     /// width down toward the Dock) — drives Zly's optional `Adaptive App Harmony` Dock shelf!
     pub fn is_external_window_maximized(exclude_hwnds: &[isize]) -> bool {
+        !Self::bottom_app_harmony_spans(exclude_hwnds).is_empty()
+    }
+
+    /// Computes normalized `[x0, x1]` (`0.0..=1.0`) horizontal spans along the bottom edge of the
+    /// primary monitor work area whenever visible user windows achieve full coverage — either a
+    /// single maximized window (`[[0.0, 1.0]]`) OR snapped side-by-side / multi-column windows
+    /// covering >= 88% of the monitor width (`[[0.0, 0.5], [0.5, 1.0]]`, 65/35, thirds, etc.).
+    /// Enables pixel-aligned multi-zone Split-Color Adaptive App Harmony behind Zly's Dock!
+    pub fn bottom_app_harmony_spans(exclude_hwnds: &[isize]) -> Vec<[f32; 2]> {
         let metrics = Self::primary_monitor_metrics();
+        let mon_w = metrics.mon_w.max(1) as f32;
+        let wy = metrics.work_y;
+        let ww = metrics.work_w as i32;
+        let wh = metrics.work_h as i32;
+        if ww <= 0 || wh <= 0 {
+            return Vec::new();
+        }
         let is_shell_or_desktop = |hwnd: HWND| -> bool {
             let cls = window_class_name(hwnd);
             matches!(
@@ -119,9 +135,7 @@ impl Win32Shell {
             )
         };
         let fg = unsafe { GetForegroundWindow() };
-        // If the user explicitly clicked on empty Desktop (`Progman` / `WorkerW`),
-        // immediately return `false` unless a real maximized app is actually visible on top!
-        let mut check_list = Vec::with_capacity(8);
+        let mut check_list = Vec::with_capacity(12);
         if !fg.is_invalid()
             && !exclude_hwnds.contains(&(fg.0 as isize))
             && !is_shell_or_desktop(fg)
@@ -136,6 +150,8 @@ impl Win32Shell {
                 }
             }
         }
+
+        let mut bottom_rects: Vec<[f32; 2]> = Vec::with_capacity(6);
         for hwnd in check_list {
             if !unsafe { IsWindowVisible(hwnd).as_bool() } {
                 continue;
@@ -154,20 +170,27 @@ impl Win32Shell {
                 continue;
             }
             if unsafe { IsZoomed(hwnd).as_bool() } {
-                return true;
+                return vec![[0.0, 1.0]];
             }
-            let mut r = RECT::default();
-            if unsafe { GetWindowRect(hwnd, &mut r).is_ok() } {
-                let w = r.right - r.left;
-                let h = r.bottom - r.top;
-                if w >= (metrics.mon_w as i32 * 92) / 100
-                    && h >= (metrics.mon_h as i32 * 82) / 100
-                {
-                    return true;
+            if let Some([ax, ay, aw, ah]) = Self::window_extended_frame_bounds(hwnd.0 as isize) {
+                if aw >= (ww * 92) / 100 && ah >= (wh * 82) / 100 {
+                    return vec![[0.0, 1.0]];
+                }
+                // Check if this snapped/tiled window touches the lower work-area band cleanly
+                let touches_bottom = (ay + ah) >= wy + (wh * 84) / 100;
+                let tall_enough = ah >= (wh * 40) / 100;
+                let wide_enough = aw >= (ww * 18) / 100;
+                if touches_bottom && tall_enough && wide_enough {
+                    let x0 = ((ax - metrics.mon_x) as f32 / mon_w).clamp(0.0, 1.0);
+                    let x1 = ((ax + aw - metrics.mon_x) as f32 / mon_w).clamp(0.0, 1.0);
+                    if x1 - x0 >= 0.16 {
+                        bottom_rects.push([x0, x1]);
+                    }
                 }
             }
         }
-        false
+
+        compute_harmony_coverage_spans(&bottom_rects)
     }
 
     /// Returns true ONLY when an actual exclusive Direct3D fullscreen game is active
@@ -1005,6 +1028,88 @@ pub(super) fn query_window_aumid(hwnd: HWND) -> Option<String> {
             }
         }
         None
+    }
+}
+
+/// Computes non-overlapping, left-to-right horizontal spans `[x0, x1]` (`0.0..=1.0`) from
+/// front-to-back Z-ordered bottom-touching windows whenever their union covers >= 88% of width.
+pub(crate) fn compute_harmony_coverage_spans(z_ordered: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    let mut visible: Vec<[f32; 2]> = Vec::with_capacity(6);
+    for &[a0, a1] in z_ordered {
+        let mut rem = vec![[a0.clamp(0.0, 1.0), a1.clamp(0.0, 1.0)]];
+        for &[c0, c1] in &visible {
+            let mut next = Vec::with_capacity(rem.len() + 1);
+            for [r0, r1] in rem {
+                if r1 <= c0 || r0 >= c1 {
+                    next.push([r0, r1]);
+                } else {
+                    if r0 < c0 {
+                        next.push([r0, c0]);
+                    }
+                    if r1 > c1 {
+                        next.push([c1, r1]);
+                    }
+                }
+            }
+            rem = next;
+        }
+        for seg in rem {
+            if seg[1] - seg[0] >= 0.08 {
+                visible.push(seg);
+            }
+        }
+    }
+    if visible.is_empty() {
+        return Vec::new();
+    }
+    visible.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let total_cov: f32 = visible.iter().map(|s| s[1] - s[0]).sum();
+    if total_cov < 0.88 {
+        return Vec::new();
+    }
+    // Snap tiny edge/seam gaps (< 3%) so split-screen Dock harmony meets razor-flush with zero slit!
+    if let Some(first) = visible.first_mut()
+        && first[0] < 0.03
+    {
+        first[0] = 0.0;
+    }
+    if let Some(last) = visible.last_mut()
+        && last[1] > 0.97
+    {
+        last[1] = 1.0;
+    }
+    for i in 0..visible.len().saturating_sub(1) {
+        let gap = visible[i + 1][0] - visible[i][1];
+        if gap > 0.0 && gap < 0.03 {
+            let mid = (visible[i][1] + visible[i + 1][0]) * 0.5;
+            visible[i][1] = mid;
+            visible[i + 1][0] = mid;
+        }
+    }
+    visible.truncate(4);
+    visible
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harmony_spans_detects_split_and_thirds_layouts() {
+        assert_eq!(
+            compute_harmony_coverage_spans(&[[0.0, 0.5], [0.5, 1.0]]),
+            vec![[0.0, 0.5], [0.5, 1.0]]
+        );
+        assert_eq!(
+            compute_harmony_coverage_spans(&[[0.0, 0.65], [0.65, 1.0]]),
+            vec![[0.0, 0.65], [0.65, 1.0]]
+        );
+        assert_eq!(
+            compute_harmony_coverage_spans(&[[0.0, 0.333], [0.333, 0.667], [0.667, 1.0]]),
+            vec![[0.0, 0.333], [0.333, 0.667], [0.667, 1.0]]
+        );
+        // Single floating window covering 50% must NOT trigger App Harmony
+        assert!(compute_harmony_coverage_spans(&[[0.25, 0.75]]).is_empty());
     }
 }
 

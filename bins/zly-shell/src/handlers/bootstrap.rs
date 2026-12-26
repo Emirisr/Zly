@@ -87,27 +87,6 @@ impl ZlyApp {
             return;
         }
 
-        // Apply Windows 11 Snap Bar & Precision Touchpad takeover policy BEFORE reading work area,
-        // snapshotting desktop icons, hiding Shell_TrayWnd, or registering AppBars so any
-        // controlled explorer.exe refresh completes cleanly first with ZERO lost AppBars!
-        let disable_snap = self.state.settings.block_windows_snap_bar;
-        let disable_tp = self.state.settings.enable_touchpad_gestures;
-        if disable_snap || disable_tp {
-            if let Some(rep) = self
-                .guard
-                .apply_os_shell_policy_and_refresh(disable_snap, disable_tp)
-                && crate::diag::is_enabled()
-            {
-                crate::diag::log(
-                    "EXPLORER_SYNC_STARTUP",
-                    &format!(
-                        "restarted={} saved_folders={} reopened={} elapsed_ms={}",
-                        rep.restarted, rep.saved_folders, rep.reopened_folders, rep.elapsed_ms
-                    ),
-                );
-            }
-        }
-
         let metrics = Win32Shell::primary_monitor_metrics();
         self.guard.save_original_work_area(
             metrics.work_x,
@@ -117,6 +96,29 @@ impl ZlyApp {
         );
         self.state.mon_pos_phys = [metrics.mon_x, metrics.mon_y];
         self.state.mon_size_phys = [metrics.mon_w, metrics.mon_h];
+
+        // 3A: If Snap Bar or Precision Touchpad HKCU policy needs a `twinui.dll` reload, raise
+        // an ultra-fast (~10ms) Freeze-Frame Curtain BEFORE exiting Explorer AND run the
+        // controlled `explorer.exe` restart in PARALLEL while our DX12 GPU core + 20 windows
+        // initialize on the main thread!
+        let disable_snap = self.state.settings.block_windows_snap_bar;
+        let disable_tp = self.state.settings.enable_touchpad_gestures;
+        let need_explorer_refresh = (disable_snap || disable_tp)
+            && self
+                .guard
+                .prepare_os_shell_policy_change(disable_snap, disable_tp);
+        let startup_curtain = if need_explorer_refresh {
+            zly_win32::DesktopTransitionCurtain::capture_and_show()
+        } else {
+            None
+        };
+        let explorer_refresh_thread = if need_explorer_refresh {
+            Some(std::thread::spawn(
+                Win32Shell::restart_explorer_preserving_folders,
+            ))
+        } else {
+            None
+        };
 
         // 1. Create Primary Spotlight Window (skip_taskbar + no_redirection_bitmap = native OS overlay!)
         let spot_attrs = Window::default_attributes()
@@ -792,11 +794,14 @@ impl ZlyApp {
             self.dock_state.set_app_harmony_color(rgb);
             self.dock_state.app_harmony_rgb = [rgb[0] as f32, rgb[1] as f32, rgb[2] as f32];
         }
-        if self.state.settings.dock_app_harmony
-            && Win32Shell::is_external_window_maximized(&zly_hwnds)
-        {
-            self.dock_state.set_app_harmony_active(true);
-            self.dock_state.app_harmony_mix = 1.0;
+        if self.state.settings.dock_app_harmony {
+            let init_spans = Win32Shell::bottom_app_harmony_spans(&zly_hwnds);
+            let any_max = !init_spans.is_empty();
+            self.state.backdrop_worker.update_harmony_spans(init_spans);
+            if any_max {
+                self.dock_state.set_app_harmony_active(true);
+                self.dock_state.app_harmony_mix = 1.0;
+            }
         }
 
         // Render Frame 1 offscreen on active windows, THEN uncloak & show -> ZERO startup white flash!
@@ -848,6 +853,21 @@ impl ZlyApp {
         if self.state.settings.enable_genie_animation {
             self.guard.track_min_animate();
             Win32Shell::set_min_animate(false);
+        }
+
+        // Join the parallel Explorer refresh thread BEFORE touching desktop icons, hiding the
+        // fresh Shell_TrayWnd, or registering AppBars (by now GPU init overlapped ~200–300ms!).
+        if let Some(handle) = explorer_refresh_thread
+            && let Ok(rep) = handle.join()
+            && crate::diag::is_enabled()
+        {
+            crate::diag::log(
+                "EXPLORER_SYNC_STARTUP",
+                &format!(
+                    "restarted={} saved_folders={} reopened={} elapsed_ms={}",
+                    rep.restarted, rep.saved_folders, rep.reopened_folders, rep.elapsed_ms
+                ),
+            );
         }
 
         crate::diag::log_desktop_checkpoint("STARTUP_BASELINE");
@@ -990,6 +1010,10 @@ impl ZlyApp {
             self.show_settings_window();
         }
         self.sync_backdrop_exclude_rects();
+        // Smoothly crossfade out the freeze-frame transition curtain now that TopBar & Dock are live!
+        if let Some(curtain) = startup_curtain {
+            curtain.fade_out_and_close(130);
+        }
     }
 
 }

@@ -19,8 +19,8 @@ const TEXT_SECONDARY: [u8; 4] = [0x84, 0x84, 0x8E, 0xFF];
 
 const BAR_W_LOG: f32 = 496.0;
 const BAR_H_LOG: f32 = 88.0;
-const TRIGGER_ENTER_Y_LOG: f32 = 124.0;
-const TRIGGER_EXIT_Y_LOG: f32 = 176.0;
+const TRIGGER_ENTER_Y_LOG: f32 = 132.0;
+const TRIGGER_EXIT_Y_LOG: f32 = 216.0;
 
 #[derive(Debug, Clone, Copy)]
 struct SnapZoneHit {
@@ -113,12 +113,17 @@ impl SnapOverlayState {
         self.expanded = want_open;
         self.reveal.set_target(if want_open { 1.0 } else { 0.0 });
 
-        // Lock horizontal center gently once cursor is directly inside the open layout cards
-        // so selecting left/right sub-zones feels rock-solid instead of chasing the pointer away!
-        let in_bar_band = self.expanded
-            && cursor_y_log >= TOPBAR_H_LOGICAL - 2.0
-            && cursor_y_log <= TOPBAR_H_LOGICAL + BAR_H_LOG + 18.0;
-        if !in_bar_band {
+        // Keep horizontal center steady ONLY while the pointer is directly picking a layout card
+        // inside the open capsule; the instant the user drags horizontally along the TopBar or
+        // past the capsule edges, the liquid drop smoothly follows cursor X without dropping Y!
+        let cur_cx = clamp_morph_center(self.morph_x.value, mon_w_log);
+        let cur_bx = cur_cx - BAR_W_LOG * 0.5;
+        let picking_inside_cards = self.expanded
+            && cursor_y_log >= TOPBAR_H_LOGICAL + 20.0
+            && cursor_y_log <= TOPBAR_H_LOGICAL + BAR_H_LOG + 10.0
+            && cursor_x_log >= cur_bx + 6.0
+            && cursor_x_log <= cur_bx + BAR_W_LOG - 6.0;
+        if !picking_inside_cards {
             let target_cx = clamp_morph_center(cursor_x_log, mon_w_log);
             self.morph_x.set_target(target_cx);
         }
@@ -126,7 +131,7 @@ impl SnapOverlayState {
         // Compute zone hit rects at current morph_x and test cursor
         let cx = clamp_morph_center(self.morph_x.value, mon_w_log);
         let bx = cx - BAR_W_LOG * 0.5;
-        let by = TOPBAR_H_LOGICAL - 1.0;
+        let by = TOPBAR_H_LOGICAL;
         self.rebuild_zone_hits(bx, by);
 
         self.hovered_zone = if self.expanded && self.reveal.value > 0.25 {
@@ -139,8 +144,7 @@ impl SnapOverlayState {
         };
 
         if let Some(zone) = self.hovered_zone {
-            let gap_px = (10.0 * scale).round() as i32;
-            let [rx, ry, rw, rh] = Win32Shell::snap_zone_rect(zone, metrics, gap_px);
+            let [rx, ry, rw, rh] = Win32Shell::snap_zone_rect(zone, metrics, 0);
             let lx = (rx - metrics.mon_x) as f32 / scale;
             let ly = (ry - metrics.mon_y) as f32 / scale;
             let lw = rw as f32 / scale;
@@ -267,7 +271,8 @@ impl SnapOverlayState {
         scene.caret = None;
 
         let s = scale;
-        let pal = settings.popover_palette();
+        // Strictly match the Top Bar's exact active theme & glass material (1B seamless liquid drop!)
+        let pal = settings.palette();
         let glass_mix = settings.topbar_glass_mix();
         let rev = self.reveal.value.clamp(0.0, 1.0);
         let ga = self.ghost_alpha.value.clamp(0.0, 1.0);
@@ -339,44 +344,63 @@ impl SnapOverlayState {
             }
         }
 
-        // 2. TopBar-Attached Liquid Morph Snap Capsule (flows smoothly downward from y = TOPBAR_H)
+        // 2. TopBar-Attached Seamless Liquid Drop Snap Capsule (1B: emerges directly out of TopBar
+        //    surface with ZERO protruding side ears and ZERO top dividing seam!)
         if rev <= 0.01 {
             return;
         }
         let cx = clamp_morph_center(self.morph_x.value, mon_w_log);
-        let cur_w = BAR_W_LOG * (0.48 + 0.52 * rev);
+        let cur_w = BAR_W_LOG * (0.56 + 0.44 * rev);
         let cur_h = BAR_H_LOG * rev;
         let bx = cx - cur_w * 0.5;
-        let by = TOPBAR_H_LOGICAL - 1.0;
+        let by = TOPBAR_H_LOGICAL;
+        let drop_r = 18.0f32;
+        let top_clip_y = (TOPBAR_H_LOGICAL - 1.0) * s;
+        let drop_clip = [0.0, top_clip_y, mon_w_log * s, mon_h_log * s];
+        let drop_bdr = if glass_mix > 0.12 {
+            srgb_rgba(0xFF, 0xFF, 0xFF, 0.14 * rev)
+        } else {
+            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 0.94 * rev)
+        };
 
-        // Subtle fluid bridge lip connecting TopBar seamlessly into the expanding Snap capsule
-        let bridge_w = (cur_w + 24.0 * rev).min(mon_w_log - 16.0);
-        let bridge_x = cx - bridge_w * 0.5;
-        scene.quads.push(UiQuad::squircle(
-            bridge_x * s,
-            (by - 2.0) * s,
-            bridge_w * s,
-            (10.0 * rev) * s,
-            4.0 * s,
-            srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 0.98 * rev),
-            [0.0; 4],
-            0.0,
-            0.0,
-        ));
-
-        // Main calm flat Snap Bar capsule (solid matte backing so Ghost Preview borders behind it
-        // NEVER bleed through the layout cards!)
-        scene.quads.push(UiQuad::squircle(
-            bx * s,
-            by * s,
-            cur_w * s,
-            cur_h * s,
-            16.0 * s,
-            srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 0.98 * rev),
-            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 0.96 * rev),
-            1.0 * s,
-            0.0,
-        ));
+        // Main capsule starts `drop_r` pixels above `TOPBAR_H_LOGICAL` and is clipped cleanly at
+        // `y = TOPBAR_H_LOGICAL - 1` so ONLY the left, right, and rounded bottom edges appear —
+        // melting straight out of the TopBar surface like a unified water droplet!
+        // Uses solid `pal.surface` (`glass = 0.0`, `alpha = 1.0 * rev`) so the Ghost Preview frame
+        // behind it NEVER bleeds a white line through the layout cards and its tone stays 100%
+        // unified with the TopBar surface even over bright wallpaper swirls.
+        scene.quads.push(
+            UiQuad::squircle(
+                bx * s,
+                (by - drop_r) * s,
+                cur_w * s,
+                (cur_h + drop_r) * s,
+                drop_r * s,
+                srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0 * rev),
+                drop_bdr,
+                1.0 * s,
+                0.0,
+            )
+            .with_clip(drop_clip),
+        );
+        // Erase the TopBar's 1px bottom hairline strictly INSIDE the droplet width so TopBar and
+        // Snap Layouts fuse into one continuous surface with zero horizontal seam!
+        if cur_w > 6.0 {
+            scene.quads.push(
+                UiQuad::squircle(
+                    (bx + 1.0) * s,
+                    (by - 1.5) * s,
+                    (cur_w - 2.0) * s,
+                    3.0 * s,
+                    0.0,
+                    srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0 * rev),
+                    [0.0; 4],
+                    0.0,
+                    0.0,
+                )
+                .with_clip(drop_clip),
+            );
+        }
 
         if rev < 0.55 {
             return;

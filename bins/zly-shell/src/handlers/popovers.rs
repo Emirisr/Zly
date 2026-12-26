@@ -1122,11 +1122,6 @@ impl ZlyApp {
                             Win32Shell::tile_windows_bsp(&hwnds, (10.0 * sf).round() as i32);
                         }
                         SwitcherAction::SnapSelected(mode) => {
-                            let sf = self
-                                .switcher
-                                .as_ref()
-                                .map(|s| s.window.scale_factor() as f32)
-                                .unwrap_or(1.5);
                             let target = self
                                 .switcher_state
                                 .selected_hwnd()
@@ -1134,10 +1129,11 @@ impl ZlyApp {
                                     .then_some(self.last_external_fg_hwnd));
                             self.close_switcher();
                             if let Some(hwnd) = target {
-                                Win32Shell::snap_window(hwnd, mode, (10.0 * sf).round() as i32);
+                                Win32Shell::snap_window(hwnd, mode, 0);
                                 if let Some(companion) = mode.companion_zone() {
                                     self.open_snap_assist(companion, hwnd);
                                 }
+                                self.recheck_dock_harmony_now(None);
                             }
                         }
                         SwitcherAction::MinimizeAll => {
@@ -1302,13 +1298,9 @@ impl ZlyApp {
                     match act {
                         SnapAssistAction::PickWindow(hwnd) => {
                             let zone = self.snap_assist_state.target_zone;
-                            let sf = self
-                                .snap_assist
-                                .as_ref()
-                                .map(|w| w.window.scale_factor() as f32)
-                                .unwrap_or(1.5);
                             self.close_snap_assist();
-                            Win32Shell::snap_window(hwnd, zone, (10.0 * sf).round() as i32);
+                            Win32Shell::snap_window(hwnd, zone, 0);
+                            self.recheck_dock_harmony_now(None);
                         }
                         SnapAssistAction::Dismiss => {
                             self.close_snap_assist();

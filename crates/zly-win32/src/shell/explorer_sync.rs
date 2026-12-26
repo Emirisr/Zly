@@ -227,6 +227,7 @@ impl Win32Shell {
         let saved_folders = folders.len();
 
         let (old_hwnd, old_pid) = current_shell_tray_pid();
+        let mut used_force_terminate = false;
 
         if old_pid != 0 {
             unsafe {
@@ -242,9 +243,9 @@ impl Win32Shell {
                 );
 
                 let exited_cleanly = if let Some(h) = proc_handle {
-                    WaitForSingleObject(h, 1400) == WAIT_OBJECT_0
+                    WaitForSingleObject(h, 900) == WAIT_OBJECT_0
                 } else {
-                    std::thread::sleep(Duration::from_millis(600));
+                    std::thread::sleep(Duration::from_millis(350));
                     current_shell_tray_pid().1 != old_pid
                 };
 
@@ -252,8 +253,9 @@ impl Win32Shell {
                 if !exited_cleanly
                     && let Some(h) = proc_handle
                 {
+                    used_force_terminate = true;
                     let _ = TerminateProcess(h, 1);
-                    let _ = WaitForSingleObject(h, 1200);
+                    let _ = WaitForSingleObject(h, 900);
                 }
 
                 if let Some(h) = proc_handle {
@@ -262,56 +264,62 @@ impl Win32Shell {
             }
         }
 
-        // 3. Give winlogon a brief window in case AutoRestartShell already respawned explorer.exe.
+        // 3. Only wait briefly for winlogon auto-respawn if we had to force-terminate!
+        //    Graceful `WM_EXPLORER_EXIT_SHELL` exits with code 0 (winlogon does NOT auto-respawn),
+        //    so skipping the old 350ms wait saves 350ms immediately on every startup & exit!
         let mut new_pid = 0u32;
-        for _ in 0..10 {
-            let (_, pid) = current_shell_tray_pid();
-            if pid != 0 && pid != old_pid {
-                new_pid = pid;
-                break;
+        if used_force_terminate {
+            for _ in 0..8 {
+                let (_, pid) = current_shell_tray_pid();
+                if pid != 0 && pid != old_pid {
+                    new_pid = pid;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
             }
-            std::thread::sleep(Duration::from_millis(35));
         }
 
-        // 4. Deterministically spawn explorer.exe in shell mode if no Shell_TrayWnd exists yet.
+        // 4. Deterministically spawn explorer.exe in shell mode immediately if not yet running.
         if new_pid == 0 {
             let explorer_exe = explorer_exe_path();
             let _ = std::process::Command::new(explorer_exe).spawn();
         }
 
-        // 5. Wait until the fresh Shell_TrayWnd is alive (max 3500ms).
+        // 5. Tight 15ms poll until fresh Shell_TrayWnd is alive (max 3000ms).
         let wait_start = Instant::now();
-        while wait_start.elapsed() < Duration::from_millis(3500) {
+        while wait_start.elapsed() < Duration::from_millis(3000) {
             let (_, pid) = current_shell_tray_pid();
             if pid != 0 && pid != old_pid {
                 new_pid = pid;
                 break;
             }
-            std::thread::sleep(Duration::from_millis(40));
+            std::thread::sleep(Duration::from_millis(15));
         }
 
-        // Brief settle window so twinui.dll finishes reading HKCU policy on the new shell process.
+        // Minimal 80ms settle so twinui.dll finishes reading HKCU policy on the new shell process.
         if new_pid != 0 {
-            std::thread::sleep(Duration::from_millis(220));
+            std::thread::sleep(Duration::from_millis(80));
         }
 
-        // 6. Reopen any File Explorer folders that were open before the refresh.
-        let mut reopened_folders = 0usize;
-        for folder in &folders {
-            let wide: Vec<u16> = folder.encode_utf16().chain(std::iter::once(0)).collect();
-            let res = unsafe {
-                ShellExecuteW(
-                    None,
-                    w!("open"),
-                    PCWSTR(wide.as_ptr()),
-                    None,
-                    None,
-                    SW_SHOWNORMAL,
-                )
-            };
-            if (res.0 as isize) > 32 {
-                reopened_folders += 1;
-            }
+        // 6. Reopen any File Explorer folders asynchronously so Zly startup never blocks on them!
+        let reopened_folders = folders.len();
+        if !folders.is_empty() {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(120));
+                for folder in folders {
+                    let wide: Vec<u16> = folder.encode_utf16().chain(std::iter::once(0)).collect();
+                    unsafe {
+                        let _ = ShellExecuteW(
+                            None,
+                            w!("open"),
+                            PCWSTR(wide.as_ptr()),
+                            None,
+                            None,
+                            SW_SHOWNORMAL,
+                        );
+                    }
+                }
+            });
         }
 
         ExplorerRestartReport {

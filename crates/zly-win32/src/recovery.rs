@@ -232,6 +232,28 @@ impl SafeRecoveryGuard {
         }
     }
 
+    /// Snapshots original policy once, writes HKCU diff if needed, and returns `true` ONLY when
+    /// at least one registry value actually changed (meaning `explorer.exe` must be refreshed).
+    pub fn prepare_os_shell_policy_change(
+        &self,
+        disable_snap_bar: bool,
+        disable_touchpad_slides: bool,
+    ) -> bool {
+        let orig = self.track_os_shell_policy();
+        let changed =
+            Win32Shell::apply_os_shell_policy(disable_snap_bar, disable_touchpad_slides, orig);
+        if changed {
+            self.inner.os_policy_modified.store(true, Ordering::Release);
+        }
+        changed
+    }
+
+    /// Returns `true` if Zly modified Windows Snap Bar / Touchpad registry keys during this session.
+    pub fn has_modified_os_shell_policy(&self) -> bool {
+        self.inner.os_policy_saved.load(Ordering::Acquire)
+            && self.inner.os_policy_modified.load(Ordering::Acquire)
+    }
+
     /// Applies Zly's active Snap Bar & Precision Touchpad policy to HKCU Registry and performs
     /// a controlled `explorer.exe` restart ONLY if at least one registry value actually changed.
     pub fn apply_os_shell_policy_and_refresh(
@@ -239,11 +261,7 @@ impl SafeRecoveryGuard {
         disable_snap_bar: bool,
         disable_touchpad_slides: bool,
     ) -> Option<ExplorerRestartReport> {
-        let orig = self.track_os_shell_policy();
-        let changed =
-            Win32Shell::apply_os_shell_policy(disable_snap_bar, disable_touchpad_slides, orig);
-        if changed {
-            self.inner.os_policy_modified.store(true, Ordering::Release);
+        if self.prepare_os_shell_policy_change(disable_snap_bar, disable_touchpad_slides) {
             Some(Win32Shell::restart_explorer_preserving_folders())
         } else {
             None

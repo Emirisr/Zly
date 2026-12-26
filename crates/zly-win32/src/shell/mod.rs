@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 mod app_icons;
+mod curtain;
 mod desktop;
 mod explorer_sync;
 mod hooks;
@@ -12,6 +13,7 @@ mod touchpad;
 mod wm;
 mod wpn;
 
+pub use curtain::DesktopTransitionCurtain;
 pub use explorer_sync::{ExplorerRestartReport, OsShellPolicyBackup};
 pub use hooks::{DesktopRightClickHook, GlobalMinimizeHook, WindowDragEvent, WindowDragHook};
 pub use live_thumb::{DwmThumbnailHost, LiveThumbPlacement};

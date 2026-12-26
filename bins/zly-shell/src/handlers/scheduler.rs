@@ -155,17 +155,17 @@ impl ZlyApp {
                 }
                 HotkeyActionId::SnapWindowLeft => {
                     if self.last_external_fg_hwnd != 0 {
-                        Win32Shell::snap_window(self.last_external_fg_hwnd, WindowSnapMode::LeftHalf, 8);
+                        Win32Shell::snap_window(self.last_external_fg_hwnd, WindowSnapMode::LeftHalf, 0);
                     }
                 }
                 HotkeyActionId::SnapWindowRight => {
                     if self.last_external_fg_hwnd != 0 {
-                        Win32Shell::snap_window(self.last_external_fg_hwnd, WindowSnapMode::RightHalf, 8);
+                        Win32Shell::snap_window(self.last_external_fg_hwnd, WindowSnapMode::RightHalf, 0);
                     }
                 }
                 HotkeyActionId::SnapWindowMax => {
                     if self.last_external_fg_hwnd != 0 {
-                        Win32Shell::snap_window(self.last_external_fg_hwnd, WindowSnapMode::Maximize, 8);
+                        Win32Shell::snap_window(self.last_external_fg_hwnd, WindowSnapMode::Maximize, 0);
                     }
                 }
                 HotkeyActionId::LaunchAppSlot(idx) => self.launch_app_slot(idx as usize),
@@ -316,16 +316,11 @@ impl ZlyApp {
                                 so.set_shown_no_activate(false);
                             }
                             if let Some(zone) = chosen_zone {
-                                let sf = self
-                                    .snap_overlay
-                                    .as_ref()
-                                    .map(|w| w.window.scale_factor() as f32)
-                                    .unwrap_or(1.5);
-                                let gap_px = (10.0 * sf).round() as i32;
-                                Win32Shell::snap_window(drag_hwnd, zone, gap_px);
+                                Win32Shell::snap_window(drag_hwnd, zone, 0);
                                 if let Some(companion) = zone.companion_zone() {
                                     self.open_snap_assist(companion, drag_hwnd);
                                 }
+                                self.recheck_dock_harmony_now(None);
                             }
                         }
                     }
@@ -383,7 +378,9 @@ impl ZlyApp {
         {
             hwnds.push(extra);
         }
-        let any_max = Win32Shell::is_external_window_maximized(&hwnds);
+        let spans = Win32Shell::bottom_app_harmony_spans(&hwnds);
+        let any_max = !spans.is_empty();
+        self.state.backdrop_worker.update_harmony_spans(spans);
         let toggled = self.dock_state.set_app_harmony_active(any_max);
         if toggled {
             if crate::diag::is_enabled() {
@@ -950,8 +947,13 @@ impl ZlyApp {
                     let prev_len = self.dock_state.items.len();
                     self.dock_state
                         .sync_running_apps(&running, &self.state.settings);
-                    let any_max = self.state.settings.dock_app_harmony
-                        && Win32Shell::is_external_window_maximized(&hwnds);
+                    let spans = if self.state.settings.dock_app_harmony {
+                        Win32Shell::bottom_app_harmony_spans(&hwnds)
+                    } else {
+                        Vec::new()
+                    };
+                    let any_max = !spans.is_empty();
+                    self.state.backdrop_worker.update_harmony_spans(spans);
                     let harmony_toggled = self.dock_state.set_app_harmony_active(any_max);
                     if self.dock_state.items.len() != prev_len || harmony_toggled {
                         self.dock_hit_region = None;
@@ -1010,6 +1012,8 @@ impl ZlyApp {
                 && let Some(frame) = self.state.backdrop_worker.take_latest()
             {
                 self.dock_state.set_app_harmony_color(frame.bottom_app_rgb);
+                self.dock_state
+                    .set_app_harmony_segments(frame.bottom_span_colors);
                 core.renderer.upload_backdrop_and_blur(
                     &core.device,
                     &core.queue,
@@ -1124,16 +1128,11 @@ impl ZlyApp {
                     so.set_shown_no_activate(false);
                 }
                 if let Some(zone) = chosen_zone {
-                    let sf = self
-                        .snap_overlay
-                        .as_ref()
-                        .map(|w| w.window.scale_factor() as f32)
-                        .unwrap_or(1.5);
-                    let gap_px = (10.0 * sf).round() as i32;
-                    Win32Shell::snap_window(drag_hwnd, zone, gap_px);
+                    Win32Shell::snap_window(drag_hwnd, zone, 0);
                     if let Some(companion) = zone.companion_zone() {
                         self.open_snap_assist(companion, drag_hwnd);
                     }
+                    self.recheck_dock_harmony_now(None);
                 }
             } else if let Some((cx, cy)) = Win32Platform::cursor_screen_pos() {
                 let metrics = Win32Shell::primary_monitor_metrics();

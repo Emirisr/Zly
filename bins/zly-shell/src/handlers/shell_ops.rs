@@ -1111,8 +1111,7 @@ impl ZlyApp {
             _ => return,
         };
         let sf = (sa.window.scale_factor() as f32).max(1.0);
-        let gap_px = (10.0 * sf).round() as i32;
-        let [zx, zy, zw, zh] = Win32Shell::snap_zone_rect(companion_zone, metrics, gap_px);
+        let [zx, zy, zw, zh] = Win32Shell::snap_zone_rect(companion_zone, metrics, 0);
         let max_w_log = (zw as f32 / sf - 24.0).clamp(320.0, 660.0);
         let max_h_log = (zh as f32 / sf - 24.0).clamp(240.0, 560.0);
         let want_w = align_up_4((max_w_log * sf).round() as u32);
@@ -1162,6 +1161,13 @@ impl ZlyApp {
             return;
         }
         self.is_quitting = true;
+        // 3A: Capture & raise freeze-frame curtain BEFORE hiding Zly or restarting Explorer so
+        // shutdown transitions back into Windows 11 with ZERO taskbar blink or black flash!
+        let quit_curtain = if self.guard.has_modified_os_shell_policy() {
+            zly_win32::DesktopTransitionCurtain::capture_and_show()
+        } else {
+            None
+        };
         crate::diag::log_desktop_checkpoint("QUIT_BEFORE_CLEANUP");
         // 2A: Always restore the TRUE pre-Zly `startup_desktop_icons` baseline (NOT the
         // work-area-shifted positions while Zly's TopBar/Bottom AppBar were active!).
@@ -1278,6 +1284,9 @@ impl ZlyApp {
                 ),
             );
         }
+        if let Some(curtain) = quit_curtain {
+            curtain.fade_out_and_close(130);
+        }
         event_loop.exit();
     }
 
@@ -1286,12 +1295,14 @@ impl ZlyApp {
     pub(crate) fn sync_os_shell_policy_live(&mut self) {
         let disable_snap = self.state.settings.block_windows_snap_bar;
         let disable_tp = self.state.settings.enable_touchpad_gestures;
-        let Some(rep) = self
+        if !self
             .guard
-            .apply_os_shell_policy_and_refresh(disable_snap, disable_tp)
-        else {
+            .prepare_os_shell_policy_change(disable_snap, disable_tp)
+        {
             return;
-        };
+        }
+        let curtain = zly_win32::DesktopTransitionCurtain::capture_and_show();
+        let rep = Win32Shell::restart_explorer_preserving_folders();
         if crate::diag::is_enabled() {
             crate::diag::log(
                 "EXPLORER_SYNC_TOGGLE",
@@ -1301,41 +1312,43 @@ impl ZlyApp {
                 ),
             );
         }
-        if !rep.restarted {
-            return;
+        if rep.restarted {
+            // Re-assert Zly shell takeover against the freshly spawned Shell_TrayWnd!
+            if self.state.settings.hide_native_taskbar {
+                Win32Shell::set_taskbar_autohide(true);
+                Win32Shell::set_native_taskbar_visible(false);
+            }
+            let metrics = Win32Shell::primary_monitor_metrics();
+            if self.state.settings.show_topbar
+                && let Some(tb) = &mut self.topbar
+            {
+                Win32Shell::register_top_appbar(
+                    tb.hwnd_raw,
+                    metrics.mon_x,
+                    metrics.mon_y,
+                    metrics.mon_w,
+                    tb.size_phys[1],
+                );
+                tb.window
+                    .set_outer_position(PhysicalPosition::new(metrics.mon_x, metrics.mon_y));
+                tb.pos_phys = [metrics.mon_x, metrics.mon_y];
+            }
+            if self.state.settings.show_dock
+                && self.bottom_appbar_reserve > 0
+                && let Some(dk) = &mut self.dock
+            {
+                Win32Shell::register_bottom_appbar(
+                    dk.hwnd_raw,
+                    metrics.mon_x,
+                    metrics.mon_y,
+                    metrics.mon_w,
+                    metrics.mon_h,
+                    self.bottom_appbar_reserve,
+                );
+            }
         }
-        // Re-assert Zly shell takeover against the freshly spawned Shell_TrayWnd!
-        if self.state.settings.hide_native_taskbar {
-            Win32Shell::set_taskbar_autohide(true);
-            Win32Shell::set_native_taskbar_visible(false);
-        }
-        let metrics = Win32Shell::primary_monitor_metrics();
-        if self.state.settings.show_topbar
-            && let Some(tb) = &mut self.topbar
-        {
-            Win32Shell::register_top_appbar(
-                tb.hwnd_raw,
-                metrics.mon_x,
-                metrics.mon_y,
-                metrics.mon_w,
-                tb.size_phys[1],
-            );
-            tb.window
-                .set_outer_position(PhysicalPosition::new(metrics.mon_x, metrics.mon_y));
-            tb.pos_phys = [metrics.mon_x, metrics.mon_y];
-        }
-        if self.state.settings.show_dock
-            && self.bottom_appbar_reserve > 0
-            && let Some(dk) = &mut self.dock
-        {
-            Win32Shell::register_bottom_appbar(
-                dk.hwnd_raw,
-                metrics.mon_x,
-                metrics.mon_y,
-                metrics.mon_w,
-                metrics.mon_h,
-                self.bottom_appbar_reserve,
-            );
+        if let Some(c) = curtain {
+            c.fade_out_and_close(130);
         }
     }
 
