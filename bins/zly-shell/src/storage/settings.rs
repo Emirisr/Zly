@@ -73,6 +73,8 @@ pub struct UserSettings {
     pub reserve_dock_work_area: bool,
     /// Lowercase labels/paths of pinned Dock apps hidden/removed by the user.
     pub hidden_pinned_apps: Vec<String>,
+    /// Custom user-defined ordering of pinned Dock items (`stable_id` keys persisted across restarts).
+    pub dock_pinned_order: Vec<String>,
     /// Dedicated calm Top Menu Bar glass translucency (`0..=100`, default `24`).
     pub topbar_glass_percent: u8,
     pub show_topbar_battery: bool,
@@ -211,6 +213,7 @@ impl Default for UserSettings {
             // invisible full-width horizontal wall! Full-Width modes automatically reserve exact bar height!
             reserve_dock_work_area: false,
             hidden_pinned_apps: Vec::new(),
+            dock_pinned_order: Vec::new(),
             topbar_glass_percent: 24,
             show_topbar_battery: true,
             show_topbar_date: true,

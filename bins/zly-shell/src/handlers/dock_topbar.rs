@@ -496,8 +496,13 @@ impl ZlyApp {
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some(dk) = &self.dock {
                     let sf = dk.window.scale_factor() as f32;
-                    self.dock_state.cursor_log = [position.x as f32 / sf, position.y as f32 / sf];
+                    let lx = position.x as f32 / sf;
+                    let ly = position.y as f32 / sf;
+                    self.dock_state.cursor_log = [lx, ly];
                     self.dock_state.hovered = true;
+                    if self.dock_state.is_pressing_or_dragging() {
+                        self.dock_state.update_drag(lx, &self.state.settings);
+                    }
                     self.dock_dirty = true;
                     dk.window.request_redraw();
                 }
@@ -543,8 +548,8 @@ impl ZlyApp {
                 if let Some(idx) = self.dock_state.hit_test(lx, ly)
                     && idx < self.dock_state.items.len()
                 {
-                    // 2B Phase 1: Instant tactile press-down squish presented directly!
-                    self.dock_state.begin_press(idx);
+                    // 2B Phase 1: Instant tactile press-down squish + arm drag-to-reorder origin!
+                    self.dock_state.begin_press(idx, lx, ly);
                     self.dock_dirty = true;
                     self.present_dock_now();
                     self.last_dock_frame = Instant::now();
@@ -555,6 +560,18 @@ impl ZlyApp {
                 button: MouseButton::Left,
                 ..
             } => {
+                // If user dragged to reorder Dock icons, finalize & persist without launching!
+                let (was_drag, order_changed) =
+                    self.dock_state.finish_drag(&mut self.state.settings);
+                if was_drag {
+                    if order_changed {
+                        save_settings(&self.state.settings);
+                    }
+                    self.dock_dirty = true;
+                    self.present_dock_now();
+                    self.last_dock_frame = Instant::now();
+                    return;
+                }
                 let Some(pressed_idx) = self.dock_state.release_press() else {
                     return;
                 };

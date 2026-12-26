@@ -43,13 +43,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{
     ABE_BOTTOM, ABE_TOP, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABM_SETSTATE,
     ABS_AUTOHIDE, APPBARDATA, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT,
-    IFolderView, IShellBrowser, IShellWindows, QUNS_RUNNING_D3D_FULL_SCREEN,
+    IFolderView, IShellBrowser, IShellItemArray, IShellWindows, QUNS_RUNNING_D3D_FULL_SCREEN,
     SEE_MASK_INVOKEIDLIST, SHAppBarMessage, SHCNE_ASSOCCHANGED, SHCNE_CREATE, SHCNE_MKDIR,
     SHCNF_FLUSH, SHCNF_IDLIST, SHCNF_PATHW, SHChangeNotify, SHEmptyRecycleBinW, SHELLEXECUTEINFOW,
     SHFILEOPSTRUCTW, SHFileOperationW, SHGetNameFromIDList, SHQueryUserNotificationState,
     SID_STopLevelBrowser, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
-    SVGIO_ALLVIEW, SVSI_DESELECTOTHERS, SVSI_ENSUREVISIBLE, SVSI_POSITIONITEM, SVSI_SELECT,
-    SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellExecuteExW, ShellExecuteW, ShellWindows,
+    SVGIO_ALLVIEW, SVGIO_SELECTION, SVSI_DESELECTOTHERS, SVSI_ENSUREVISIBLE, SVSI_POSITIONITEM,
+    SVSI_SELECT, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellExecuteExW, ShellExecuteW, ShellWindows,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -118,6 +118,10 @@ impl Win32Shell {
             let cell_w = spacing.x.clamp(64, 240);
             let cell_h = spacing.y.clamp(64, 260);
 
+            // Query official multi-selection (`SVGIO_SELECTION`) so lasso / Ctrl+Click multi-select
+            // on the Windows Desktop works seamlessly for batch Trash / Open / Copy Path!
+            let selected_paths = collect_selected_desktop_paths(&fv);
+
             let Ok(count) = fv.ItemCount(SVGIO_ALLVIEW) else {
                 return DesktopHitTarget::EmptyDesktop;
             };
@@ -130,10 +134,10 @@ impl Win32Shell {
                     continue;
                 }
                 let hit = if let Ok(pos) = fv.GetItemPosition(pidl) {
-                    client_pt.x >= pos.x - 8
-                        && client_pt.x <= pos.x + cell_w - 4
-                        && client_pt.y >= pos.y - 6
-                        && client_pt.y <= pos.y + cell_h - 4
+                    client_pt.x >= pos.x - 10
+                        && client_pt.x <= pos.x + cell_w + 4
+                        && client_pt.y >= pos.y - 8
+                        && client_pt.y <= pos.y + cell_h + 4
                 } else {
                     false
                 };
@@ -184,6 +188,16 @@ impl Win32Shell {
                     }
 
                     if !fs_path.is_empty() {
+                        let fs_lower = fs_path.to_ascii_lowercase();
+                        if selected_paths.len() >= 2
+                            && selected_paths
+                                .iter()
+                                .any(|sp| sp.to_string_lossy().to_ascii_lowercase() == fs_lower)
+                        {
+                            return DesktopHitTarget::MultipleItems {
+                                paths: selected_paths,
+                            };
+                        }
                         let p = PathBuf::from(&fs_path);
                         let is_dir = p.is_dir();
                         return DesktopHitTarget::FileOrFolder {
@@ -528,11 +542,19 @@ impl Win32Shell {
         Self::refresh_desktop();
     }
 
-    /// Safely moves a file or folder to the Windows Recycle Bin (`FO_DELETE | FOF_ALLOWUNDO`).
+    /// Safely moves a single file or folder to the Windows Recycle Bin (`FO_DELETE | FOF_ALLOWUNDO`).
     pub fn delete_path_to_recycle_bin(path: &Path) -> bool {
-        let mut wide: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().collect();
-        wide.push(0);
-        wide.push(0); // Double-null terminated for SHFILEOPSTRUCTW!
+        Self::delete_paths_to_recycle_bin(&[path.to_path_buf()])
+    }
+
+    /// Atomically moves one or more files/folders to the Windows Recycle Bin in a SINGLE
+    /// `SHFileOperationW(FO_DELETE | FOF_ALLOWUNDO)` call so `Ctrl+Z` undoes the entire batch
+    /// and Explorer only refreshes once!
+    pub fn delete_paths_to_recycle_bin(paths: &[PathBuf]) -> bool {
+        let wide = encode_double_null_paths(paths);
+        if wide.len() <= 2 {
+            return false;
+        }
         let mut op = SHFILEOPSTRUCTW {
             hwnd: HWND::default(),
             wFunc: FO_DELETE,
@@ -725,6 +747,57 @@ fn desktop_icon_backup_path() -> Option<PathBuf> {
     std::env::var("LOCALAPPDATA")
         .ok()
         .map(|local| PathBuf::from(local).join("Zly").join("desktop_icons_backup.txt"))
+}
+
+/// Encodes a slice of filesystem paths as a Win32 double-null-terminated UTF-16 list (`pFrom`).
+pub(super) fn encode_double_null_paths(paths: &[PathBuf]) -> Vec<u16> {
+    let mut wide = Vec::new();
+    for p in paths {
+        let s = p.as_os_str().to_string_lossy();
+        if s.is_empty() {
+            continue;
+        }
+        wide.extend(s.encode_utf16());
+        wide.push(0);
+    }
+    wide.push(0);
+    wide
+}
+
+/// Reads all currently selected real filesystem items on the Windows Desktop via official
+/// `IFolderView::Items::<IShellItemArray>(SVGIO_SELECTION)`. Never mutates OS state.
+unsafe fn collect_selected_desktop_paths(fv: &IFolderView) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(sel_count) = (unsafe { fv.ItemCount(SVGIO_SELECTION) }) else {
+        return out;
+    };
+    if sel_count < 2 {
+        return out;
+    }
+    let Ok(arr): Result<IShellItemArray, _> = (unsafe { fv.Items(SVGIO_SELECTION) }) else {
+        return out;
+    };
+    let Ok(n) = (unsafe { arr.GetCount() }) else {
+        return out;
+    };
+    out.reserve(n as usize);
+    for i in 0..n {
+        let Ok(item) = (unsafe { arr.GetItemAt(i) }) else {
+            continue;
+        };
+        if let Ok(pw) = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) } {
+            let s = unsafe { pw.to_string().ok() };
+            unsafe {
+                CoTaskMemFree(Some(pw.0 as *const _));
+            }
+            if let Some(path_str) = s
+                && !path_str.is_empty()
+            {
+                out.push(PathBuf::from(path_str));
+            }
+        }
+    }
+    out
 }
 
 pub(super) fn desktop_pidl_key(

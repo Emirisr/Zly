@@ -85,7 +85,7 @@ pub struct DockItem {
 }
 
 impl DockItem {
-    fn stable_id(&self) -> String {
+    pub(crate) fn stable_id(&self) -> String {
         match &self.kind {
             DockItemKind::Spotlight => "__spotlight__".to_owned(),
             DockItemKind::Settings => "__settings__".to_owned(),
@@ -94,6 +94,19 @@ impl DockItem {
                 format!("run:{}", exe_path.to_ascii_lowercase())
             }
         }
+    }
+}
+
+/// Logical Dock reorder group:
+/// - Group 0: Pinned items (`Spotlight` + `PinnedApp`) — freely reorderable & persisted in `settings.txt`
+/// - Group 1: Active unpinned `RunningApp` items — freely reorderable live in `running_order`
+/// - Group 2: `Settings` (if enabled after separator)
+#[inline]
+fn dock_reorder_group(kind: &DockItemKind) -> u8 {
+    match kind {
+        DockItemKind::Spotlight | DockItemKind::PinnedApp { .. } => 0,
+        DockItemKind::RunningApp { .. } => 1,
+        DockItemKind::Settings => 2,
     }
 }
 
@@ -307,6 +320,16 @@ pub struct DockState {
     pub bounce_durations: Vec<f32>,
     /// Currently pressed Dock icon index (`MouseInput::Pressed` -> `Released` tactile squish).
     pub pressed_idx: Option<usize>,
+    /// Logical cursor `(lx, ly)` when left mouse button was pressed (for 6px drag-to-reorder threshold).
+    pub press_start_log: [f32; 2],
+    /// Active dragged Dock icon index during live drag-to-reorder (`None` when not dragging).
+    pub dragging_idx: Option<usize>,
+    /// Horizontal offset between cursor `lx` and dragged icon center `cx` when drag activated.
+    pub drag_grab_offset_x: f32,
+    /// True if the current drag swapped at least one icon slot (triggers single disk save on drop).
+    pub drag_order_changed: bool,
+    /// Per-icon smooth horizontal slide offset (logical px) decaying exponentially to `0.0` on slot swaps.
+    pub visual_offset_x: Vec<f32>,
     /// Smooth tactile press depth (`0.0` = rest, `1.0` = fully pressed down).
     pub press_depths: Vec<f32>,
     /// Legacy click pop decay vector (kept synced for compatibility).
@@ -339,6 +362,11 @@ impl DockState {
             bounce_timers: Vec::with_capacity(24),
             bounce_durations: Vec::with_capacity(24),
             pressed_idx: None,
+            press_start_log: [0.0, 0.0],
+            dragging_idx: None,
+            drag_grab_offset_x: 0.0,
+            drag_order_changed: false,
+            visual_offset_x: Vec::with_capacity(24),
             press_depths: Vec::with_capacity(24),
             press_pops: Vec::with_capacity(24),
             hit_rects: Vec::with_capacity(24),
@@ -397,16 +425,191 @@ impl DockState {
         ([l, t, r.max(l + 1), b.max(t + 1)], 0)
     }
 
+    #[inline]
+    pub fn is_dragging(&self) -> bool {
+        self.dragging_idx.is_some()
+    }
+
+    #[inline]
+    pub fn is_pressing_or_dragging(&self) -> bool {
+        self.pressed_idx.is_some() || self.dragging_idx.is_some()
+    }
+
     /// Immediate tactile press-down feedback (`2B` Phase 1 on `MouseInput::Pressed`).
-    /// Seeds `press_depths[idx] = 0.58` so the very first rendered frame shows crisp squish!
-    pub fn begin_press(&mut self, idx: usize) {
+    /// Also records press origin `(lx, ly)` so horizontal motion > 6px activates smooth drag-to-reorder.
+    pub fn begin_press(&mut self, idx: usize, lx: f32, ly: f32) {
         if self.press_depths.len() != self.items.len() {
             self.press_depths.resize(self.items.len(), 0.0);
         }
         if idx < self.items.len() {
             self.pressed_idx = Some(idx);
+            self.press_start_log = [lx, ly];
+            self.dragging_idx = None;
+            self.drag_order_changed = false;
             self.press_depths[idx] = self.press_depths[idx].max(0.58);
         }
+    }
+
+    /// Computes each Dock item's rest (unmagnified) horizontal center X in logical coordinates.
+    fn rest_slot_centers_x(&self, settings: &UserSettings) -> (Vec<f32>, f32) {
+        let count = self.items.len();
+        let base = (settings.dock_icon_size as f32).clamp(28.0, 64.0);
+        let icon_gap = dock_icon_spacing_log(settings);
+        let sep_count = self.items.iter().filter(|i| i.is_separator_before).count();
+        let rest_total_w = if count == 0 {
+            0.0
+        } else {
+            count as f32 * (base + icon_gap) - icon_gap + sep_count as f32 * 18.0
+        };
+        let mut x = (self.width_log - rest_total_w) * 0.5;
+        let mut centers = Vec::with_capacity(count);
+        for item in &self.items {
+            if item.is_separator_before {
+                x += 18.0;
+            }
+            centers.push(x + base * 0.5);
+            x += base + icon_gap;
+        }
+        (centers, base + icon_gap)
+    }
+
+    /// Advances live drag-to-reorder on cursor movement. Returns `true` when drag is active.
+    pub fn update_drag(&mut self, lx: f32, settings: &UserSettings) -> bool {
+        if self.visual_offset_x.len() != self.items.len() {
+            self.visual_offset_x.resize(self.items.len(), 0.0);
+        }
+        if self.dragging_idx.is_none() {
+            let Some(pidx) = self.pressed_idx else {
+                return false;
+            };
+            if pidx >= self.items.len() || dock_reorder_group(&self.items[pidx].kind) > 1 {
+                return false;
+            }
+            if (lx - self.press_start_log[0]).abs() <= 6.0 {
+                return false;
+            }
+            let cx = self.icon_center_x(pidx);
+            self.dragging_idx = Some(pidx);
+            self.drag_grab_offset_x = self.press_start_log[0] - cx;
+            if pidx < self.press_depths.len() {
+                self.press_depths[pidx] = 0.0;
+            }
+        }
+
+        let Some(mut idx) = self.dragging_idx else {
+            return false;
+        };
+        if idx >= self.items.len() {
+            self.dragging_idx = None;
+            return false;
+        }
+        self.cursor_log[0] = lx;
+        let group = dock_reorder_group(&self.items[idx].kind);
+        let (centers, slot_step) = self.rest_slot_centers_x(settings);
+        let drag_cx = lx - self.drag_grab_offset_x;
+
+        // Swap smoothly across one or more slots while staying strictly inside the item's logical group.
+        loop {
+            if idx > 0
+                && dock_reorder_group(&self.items[idx - 1].kind) == group
+                && drag_cx < centers[idx - 1]
+            {
+                self.swap_dock_slots(idx, idx - 1, -slot_step);
+                idx -= 1;
+                self.dragging_idx = Some(idx);
+                self.pressed_idx = Some(idx);
+                self.drag_order_changed = true;
+                continue;
+            }
+            if idx + 1 < self.items.len()
+                && dock_reorder_group(&self.items[idx + 1].kind) == group
+                && drag_cx > centers[idx + 1]
+            {
+                self.swap_dock_slots(idx, idx + 1, slot_step);
+                idx += 1;
+                self.dragging_idx = Some(idx);
+                self.pressed_idx = Some(idx);
+                self.drag_order_changed = true;
+                continue;
+            }
+            break;
+        }
+        true
+    }
+
+    fn swap_dock_slots(&mut self, from_idx: usize, to_idx: usize, displaced_offset_delta: f32) {
+        let sep_from = self.items[from_idx].is_separator_before;
+        let sep_to = self.items[to_idx].is_separator_before;
+        self.items.swap(from_idx, to_idx);
+        // Keep separator anchors locked to slot positions so separators never drift mid-group!
+        self.items[from_idx].is_separator_before = sep_from;
+        self.items[to_idx].is_separator_before = sep_to;
+
+        if from_idx < self.scales.len() && to_idx < self.scales.len() {
+            self.scales.swap(from_idx, to_idx);
+        }
+        if from_idx < self.bounce_timers.len() && to_idx < self.bounce_timers.len() {
+            self.bounce_timers.swap(from_idx, to_idx);
+        }
+        if from_idx < self.bounce_durations.len() && to_idx < self.bounce_durations.len() {
+            self.bounce_durations.swap(from_idx, to_idx);
+        }
+        if from_idx < self.press_depths.len() && to_idx < self.press_depths.len() {
+            self.press_depths.swap(from_idx, to_idx);
+        }
+        if from_idx < self.press_pops.len() && to_idx < self.press_pops.len() {
+            self.press_pops.swap(from_idx, to_idx);
+        }
+        if from_idx < self.visual_offset_x.len() && to_idx < self.visual_offset_x.len() {
+            self.visual_offset_x.swap(from_idx, to_idx);
+            // Compensate the displaced neighbor (now living at `from_idx`) so it glides smoothly!
+            self.visual_offset_x[from_idx] += displaced_offset_delta;
+        }
+    }
+
+    /// Finalizes an active drag-to-reorder on mouse release.
+    /// Returns `(was_drag, order_changed)`. If `was_drag` is `true`, caller MUST NOT launch the app!
+    pub fn finish_drag(&mut self, settings: &mut UserSettings) -> (bool, bool) {
+        let Some(didx) = self.dragging_idx.take() else {
+            return (false, false);
+        };
+        self.pressed_idx = None;
+        if didx < self.items.len() {
+            let (centers, _) = self.rest_slot_centers_x(settings);
+            if didx < centers.len() && didx < self.visual_offset_x.len() {
+                let drag_cx = self.cursor_log[0] - self.drag_grab_offset_x;
+                self.visual_offset_x[didx] = (drag_cx - centers[didx]).clamp(-160.0, 160.0);
+            }
+        }
+        let changed = std::mem::take(&mut self.drag_order_changed);
+        if changed {
+            // Persist Group 0 (Pinned + Spotlight) custom order into `settings.dock_pinned_order`
+            let mut next_pinned: Vec<String> = self
+                .items
+                .iter()
+                .filter(|it| dock_reorder_group(&it.kind) == 0)
+                .map(|it| it.stable_id())
+                .collect();
+            for old_id in &settings.dock_pinned_order {
+                if !next_pinned.contains(old_id) {
+                    next_pinned.push(old_id.clone());
+                }
+            }
+            settings.dock_pinned_order = next_pinned;
+
+            // Update live Group 1 (`running_order`) order in-place
+            self.running_order = self
+                .items
+                .iter()
+                .filter_map(|it| match &it.kind {
+                    DockItemKind::RunningApp { exe_path, .. } => {
+                        Some(exe_path.to_ascii_lowercase())
+                    }
+                    _ => None,
+                })
+                .collect();
+        }
+        (true, changed)
     }
 
     /// Releases the currently pressed Dock icon (`2B` Phase 2 on `MouseInput::Released`).
@@ -519,23 +722,23 @@ impl DockState {
     }
 
     /// Synchronizes running Windows apps while preserving STABLE icon slot order and respecting
-    /// removable Spotlight / Settings / Pinned items in `settings`!
+    /// custom drag-reordered positions (`settings.dock_pinned_order`) & hidden items!
     pub fn sync_running_apps(&mut self, running: &[RunningAppInfo], settings: &UserSettings) {
-        let mut prev_state: HashMap<String, (f32, f32, f32, f32)> =
+        let mut prev_state: HashMap<String, (f32, f32, f32, f32, f32)> =
             HashMap::with_capacity(self.items.len());
         for (i, it) in self.items.iter().enumerate() {
             let sc = self.scales.get(i).copied().unwrap_or(0.0);
             let bt = self.bounce_timers.get(i).copied().unwrap_or(0.0);
             let bd = self.bounce_durations.get(i).copied().unwrap_or(0.56);
             let pd = self.press_depths.get(i).copied().unwrap_or(0.0);
-            prev_state.insert(it.stable_id(), (sc, bt, bd, pd));
+            let vx = self.visual_offset_x.get(i).copied().unwrap_or(0.0);
+            prev_state.insert(it.stable_id(), (sc, bt, bd, pd, vx));
         }
 
-        let mut next: Vec<DockItem> =
-            Vec::with_capacity(self.pinned_templates.len() + running.len() + 2);
+        let mut pinned_group: Vec<DockItem> = Vec::with_capacity(self.pinned_templates.len() + 1);
 
         if settings.show_dock_spotlight {
-            next.push(DockItem {
+            pinned_group.push(DockItem {
                 label: "Spotlight".to_owned(),
                 kind: DockItemKind::Spotlight,
                 running_hwnd: None,
@@ -568,7 +771,7 @@ impl DockState {
                     break;
                 }
             }
-            next.push(DockItem {
+            pinned_group.push(DockItem {
                 label: label.clone(),
                 kind: DockItemKind::PinnedApp {
                     exe_path: launch_path.clone(),
@@ -580,6 +783,31 @@ impl DockState {
                 is_separator_before: false,
             });
         }
+
+        // Apply custom user drag-reorder sequence (`settings.dock_pinned_order`) stably!
+        if !settings.dock_pinned_order.is_empty() {
+            let order_map: HashMap<&str, usize> = settings
+                .dock_pinned_order
+                .iter()
+                .enumerate()
+                .map(|(idx, id)| (id.as_str(), idx))
+                .collect();
+            let mut indexed: Vec<(usize, usize, DockItem)> = pinned_group
+                .into_iter()
+                .enumerate()
+                .map(|(orig_idx, item)| {
+                    let key = item.stable_id();
+                    let rank = order_map.get(key.as_str()).copied().unwrap_or(usize::MAX);
+                    (rank, orig_idx, item)
+                })
+                .collect();
+            indexed.sort_by_key(|(rank, orig_idx, _)| (*rank, *orig_idx));
+            pinned_group = indexed.into_iter().map(|(_, _, it)| it).collect();
+        }
+
+        let mut next: Vec<DockItem> =
+            Vec::with_capacity(pinned_group.len() + running.len() + 2);
+        next.extend(pinned_group);
 
         // Collect unmatched running apps and preserve their existing slot order (never shuffle on focus!)
         let mut live_unpinned: HashMap<String, &RunningAppInfo> = HashMap::new();
@@ -636,24 +864,30 @@ impl DockState {
         let mut new_bounces = Vec::with_capacity(next.len());
         let mut new_durs = Vec::with_capacity(next.len());
         let mut new_press = Vec::with_capacity(next.len());
+        let mut new_offsets = Vec::with_capacity(next.len());
         for it in &next {
-            let (sc, bt, bd, pd) = prev_state
+            let (sc, bt, bd, pd, vx) = prev_state
                 .get(&it.stable_id())
                 .copied()
-                .unwrap_or((0.0, 0.0, 0.56, 0.0));
+                .unwrap_or((0.0, 0.0, 0.56, 0.0, 0.0));
             new_scales.push(sc);
             new_bounces.push(bt);
             new_durs.push(bd);
             new_press.push(pd);
+            new_offsets.push(vx);
         }
 
         self.scales = new_scales;
         self.bounce_timers = new_bounces;
         self.bounce_durations = new_durs;
         self.press_depths = new_press;
+        self.visual_offset_x = new_offsets;
         self.press_pops.resize(next.len(), 0.0);
         if self.pressed_idx.is_some_and(|idx| idx >= next.len()) {
             self.pressed_idx = None;
+        }
+        if self.dragging_idx.is_some_and(|idx| idx >= next.len()) {
+            self.dragging_idx = None;
         }
         self.items = next;
     }
@@ -667,6 +901,10 @@ impl DockState {
             self.bounce_durations.resize(self.items.len(), 0.56);
             self.press_depths.resize(self.items.len(), 0.0);
             self.press_pops.resize(self.items.len(), 0.0);
+            self.visual_offset_x.resize(self.items.len(), 0.0);
+        }
+        if self.visual_offset_x.len() != self.items.len() {
+            self.visual_offset_x.resize(self.items.len(), 0.0);
         }
         let count = self.items.len();
         if count == 0 {
@@ -677,6 +915,7 @@ impl DockState {
         let smooth_alpha = 1.0 - (-28.0 * dt).exp();
         let cursor_alpha = 1.0 - (-48.0 * dt).exp();
         let press_alpha = 1.0 - (-45.0 * dt).exp();
+        let slide_alpha = 1.0 - (-24.0 * dt).exp();
         // 1A: Asymmetric Adaptive Harmony — smooth fade-in (~200ms), snappy animated fade-out (~150ms)!
         let target_hmix = if settings.dock_app_harmony && self.app_harmony_active {
             1.0
@@ -740,7 +979,10 @@ impl DockState {
             count as f32 * (base + icon_gap) - icon_gap + sep_count as f32 * 18.0;
         let start_x = (self.width_log - rest_total_w) * 0.5;
 
-        let mag_active = (self.hovered || preview_active)
+        // Pause hover magnification wave during drag-to-reorder so slots stay uniform and slide smoothly!
+        let is_dragging = self.dragging_idx.is_some();
+        let mag_active = !is_dragging
+            && (self.hovered || preview_active)
             && settings.dock_mag_enabled
             && settings.dock_magnification > 0
             && (preview_active
@@ -751,7 +993,7 @@ impl DockState {
         let spread_norm = (settings.dock_mag_spread as f32 / 100.0).clamp(0.10, 1.0);
         let radius = base * (1.15 + spread_norm * 1.95);
         let mut x = start_x;
-        let mut animating = preview_active || harmony_animating;
+        let mut animating = preview_active || harmony_animating || is_dragging;
 
         for i in 0..count {
             if self.items[i].is_separator_before {
@@ -797,6 +1039,15 @@ impl DockState {
             if i < self.press_pops.len() && self.press_pops[i] > 0.0 {
                 self.press_pops[i] = (self.press_pops[i] - dt * 7.5).max(0.0);
                 animating = true;
+            }
+            if i < self.visual_offset_x.len() {
+                let vx = self.visual_offset_x[i];
+                if vx.abs() > 0.12 {
+                    self.visual_offset_x[i] = vx * (1.0 - slide_alpha);
+                    animating = true;
+                } else {
+                    self.visual_offset_x[i] = 0.0;
+                }
             }
             x += base + icon_gap;
         }
@@ -1023,10 +1274,11 @@ impl DockState {
             }
         }
 
-        // 2. Render icons, separators & macOS running dots
+        // 2. Render icons, separators & macOS running dots (defer active dragged icon to draw on top!)
         let mut cur_x = pill_x + (pill_w - total_icons_w) * 0.5;
         let base_bottom_y = pill_y + pill_h - ((pill_h - base) * 0.5).max(6.0);
         let mut hovered_tip: Option<(usize, f32, f32)> = None;
+        let mut deferred_drag: Option<(usize, f32, f32, f32)> = None;
 
         for (i, item) in self.items.iter().enumerate() {
             if item.is_separator_before {
@@ -1051,7 +1303,8 @@ impl DockState {
             let sz = sz_slot * press_mul;
             let bounce_y = self.compute_bounce_y(i);
             let lift = (settings.dock_mag_lift as f32) * mag * mag_factor + bounce_y;
-            let ix = cur_x + (sz_slot - sz) * 0.5;
+            let slide_x = self.visual_offset_x.get(i).copied().unwrap_or(0.0);
+            let ix = cur_x + (sz_slot - sz) * 0.5 + slide_x;
             let iy = base_bottom_y - sz - lift;
 
             // Tight per-icon hit rect strictly wrapping the visible icon (ZERO invisible top bleed!)
@@ -1062,10 +1315,23 @@ impl DockState {
                 h: (pill_y + pill_h - iy) + 2.0,
                 item_idx: i,
             };
-            if self.hovered && hit.contains(self.cursor_log[0], self.cursor_log[1]) {
+            if self.hovered
+                && self.dragging_idx.is_none()
+                && hit.contains(self.cursor_log[0], self.cursor_log[1])
+            {
                 hovered_tip = Some((i, ix + sz * 0.5, iy));
             }
             self.hit_rects.push(hit);
+
+            if self.dragging_idx == Some(i) {
+                let drag_sz = (base * 1.08).min(base + 6.0);
+                let drag_x = (self.cursor_log[0] - self.drag_grab_offset_x - drag_sz * 0.5)
+                    .clamp(pill_x + 4.0, (pill_x + pill_w - drag_sz - 4.0).max(pill_x + 4.0));
+                let drag_y = (base_bottom_y - drag_sz - 6.0).max(4.0);
+                deferred_drag = Some((i, drag_x, drag_y, drag_sz));
+                cur_x += sz_slot + icon_gap;
+                continue;
+            }
 
             // Subtle grounded ambient shadow under each icon on the glass tray
             let sh_w = sz * 0.72;
@@ -1190,6 +1456,104 @@ impl DockState {
             }
 
             cur_x += sz_slot + icon_gap;
+        }
+
+        // 2b. Render actively dragged Dock icon ON TOP of all neighbors for clean z-order!
+        if let Some((didx, ix, iy, sz)) = deferred_drag
+            && let Some(item) = self.items.get(didx)
+        {
+            let sh_w = sz * 0.76;
+            let sh_x = ix + (sz - sh_w) * 0.5;
+            let sh_y = pill_y + pill_h - 11.5;
+            scene.quads.push(UiQuad::squircle(
+                sh_x * s,
+                sh_y * s,
+                sh_w * s,
+                4.5 * s,
+                2.2 * s,
+                srgb_rgba(0x00, 0x00, 0x00, 0.28),
+                [0.0; 4],
+                0.0,
+                0.0,
+            ));
+            let tile_rad = sz * 0.23;
+            if let Some(ref key) = item.icon_key {
+                if let Some(slot) = renderer.get_icon(key) {
+                    let uv = slot.uv_rect;
+                    if settings.squircle_icons {
+                        let tile_a = if dock_mix > 0.2 { 0.68 } else { 0.96 };
+                        scene.quads.push(UiQuad::squircle(
+                            ix * s,
+                            iy * s,
+                            sz * s,
+                            sz * s,
+                            tile_rad * s,
+                            srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], tile_a),
+                            srgb_rgba(0xFF, 0xFF, 0xFF, 0.22),
+                            1.0 * s,
+                            0.0,
+                        ));
+                        let pad = sz * 0.14;
+                        scene.icon_sprites.push(UiSprite {
+                            rect: [
+                                (ix + pad) * s,
+                                (iy + pad) * s,
+                                (sz - pad * 2.0) * s,
+                                (sz - pad * 2.0) * s,
+                            ],
+                            uv_rect: uv,
+                            clip_rect: FULL_CLIP,
+                            params: [tile_rad * 0.65 * s, 1.0, 0.0, 0.0],
+                        });
+                    } else {
+                        scene.icon_sprites.push(UiSprite {
+                            rect: [ix * s, iy * s, sz * s, sz * s],
+                            uv_rect: uv,
+                            clip_rect: FULL_CLIP,
+                            params: [0.0, 1.0, 0.0, 0.0],
+                        });
+                    }
+                } else {
+                    scene.quads.push(UiQuad::squircle(
+                        ix * s,
+                        iy * s,
+                        sz * s,
+                        sz * s,
+                        tile_rad * s,
+                        srgb_rgba(0x28, 0x28, 0x30, 0.78),
+                        srgb_rgba(0xFF, 0xFF, 0xFF, 0.22),
+                        1.0 * s,
+                        0.0,
+                    ));
+                    scene.quads.push(UiQuad::glyph(
+                        (ix + sz * 0.28) * s,
+                        (iy + sz * 0.28) * s,
+                        sz * 0.44 * s,
+                        item.glyph_kind,
+                        srgb_rgba(0xD4, 0xD4, 0xDC, 0.98),
+                    ));
+                }
+            } else {
+                let tile_alpha = if dock_mix > 0.15 { 0.78 } else { 0.98 };
+                scene.quads.push(UiQuad::squircle(
+                    ix * s,
+                    iy * s,
+                    sz * s,
+                    sz * s,
+                    tile_rad * s,
+                    srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], tile_alpha),
+                    srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.45),
+                    1.0 * s,
+                    0.0,
+                ));
+                scene.quads.push(UiQuad::glyph(
+                    (ix + sz * 0.24) * s,
+                    (iy + sz * 0.24) * s,
+                    sz * 0.52 * s,
+                    item.glyph_kind,
+                    srgb_rgba(0xF4, 0xF4, 0xF5, 1.0),
+                ));
+            }
         }
 
         // 3. Floating macOS Dock Label Pill (respects `settings.show_dock_tooltips` toggle!)
@@ -1357,4 +1721,105 @@ fn discover_default_pinned_apps() -> Vec<(String, String)> {
         out.push(("Terminal".to_owned(), ps.to_owned()));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_dock() -> (DockState, UserSettings) {
+        let mut settings = UserSettings::default();
+        settings.show_dock_spotlight = true;
+        settings.show_dock_settings = false;
+        let mut dk = DockState::new(1280.0, 140.0);
+        dk.pinned_templates = vec![
+            ("Alpha".into(), r"C:\Apps\alpha.exe".into()),
+            ("Beta".into(), r"C:\Apps\beta.exe".into()),
+        ];
+        dk.sync_running_apps(
+            &[
+                RunningAppInfo {
+                    hwnd: 101,
+                    title: "RunOne".into(),
+                    exe_path: r"C:\Run\one.exe".into(),
+                    icon_key: r"C:\Run\one.exe".into(),
+                    app_name: "RunOne".into(),
+                    is_minimized: false,
+                    is_focused: false,
+                },
+                RunningAppInfo {
+                    hwnd: 102,
+                    title: "RunTwo".into(),
+                    exe_path: r"C:\Run\two.exe".into(),
+                    icon_key: r"C:\Run\two.exe".into(),
+                    app_name: "RunTwo".into(),
+                    is_minimized: false,
+                    is_focused: true,
+                },
+            ],
+            &settings,
+        );
+        (dk, settings)
+    }
+
+    #[test]
+    fn small_press_jitter_does_not_trigger_drag() {
+        let (mut dk, mut settings) = test_dock();
+        let (centers, _) = dk.rest_slot_centers_x(&settings);
+        dk.begin_press(0, centers[0], 100.0);
+        assert!(!dk.update_drag(centers[0] + 4.0, &settings));
+        assert_eq!(dk.finish_drag(&mut settings), (false, false));
+        assert_eq!(dk.items[0].label, "Spotlight");
+    }
+
+    #[test]
+    fn drag_reorders_pinned_icons_persists_and_survives_sync() {
+        let (mut dk, mut settings) = test_dock();
+        let (centers, _) = dk.rest_slot_centers_x(&settings);
+        // Drag Alpha (index 1) right past Beta (index 2)
+        dk.begin_press(1, centers[1], 100.0);
+        assert!(dk.update_drag(centers[2] + 10.0, &settings));
+        assert_eq!(dk.items[1].label, "Beta");
+        assert_eq!(dk.items[2].label, "Alpha");
+        // Displaced neighbor received smooth slide compensation
+        assert!(dk.visual_offset_x[1].abs() > 10.0);
+
+        let (was_drag, changed) = dk.finish_drag(&mut settings);
+        assert!(was_drag && changed);
+        assert_eq!(
+            settings.dock_pinned_order,
+            vec![
+                "__spotlight__".to_owned(),
+                r"pin:c:\apps\beta.exe".to_owned(),
+                r"pin:c:\apps\alpha.exe".to_owned(),
+            ]
+        );
+
+        // Subsequent 450ms OS sync MUST preserve custom order!
+        dk.sync_running_apps(&[], &settings);
+        assert_eq!(dk.items[0].label, "Spotlight");
+        assert_eq!(dk.items[1].label, "Beta");
+        assert_eq!(dk.items[2].label, "Alpha");
+    }
+
+    #[test]
+    fn running_apps_reorder_without_moving_separator_or_crossing_groups() {
+        let (mut dk, mut settings) = test_dock();
+        let (centers, _) = dk.rest_slot_centers_x(&settings);
+        // Index 3 = RunOne (separator before), Index 4 = RunTwo
+        assert!(dk.items[3].is_separator_before);
+        assert!(!dk.items[4].is_separator_before);
+
+        // Drag RunTwo left across RunOne AND try to drag into pinned group
+        dk.begin_press(4, centers[4], 100.0);
+        assert!(dk.update_drag(centers[0], &settings));
+        // Must stop at index 3 (cannot cross into pinned group) and keep separator on slot 3!
+        assert_eq!(dk.items[3].label, "RunTwo");
+        assert_eq!(dk.items[4].label, "RunOne");
+        assert!(dk.items[3].is_separator_before);
+        assert!(!dk.items[4].is_separator_before);
+
+        let (was_drag, changed) = dk.finish_drag(&mut settings);
+        assert!(was_drag && changed);
+    }
 }

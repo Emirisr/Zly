@@ -252,10 +252,35 @@ impl ZlyApp {
                 let _ = Win32Platform::copy_text_to_clipboard(&path.to_string_lossy());
             }
             DesktopMenuAction::DeleteItemToTrash(path) => {
-                Win32Shell::delete_path_to_recycle_bin(&path);
+                std::thread::spawn(move || {
+                    Win32Platform::init_com_thread();
+                    Win32Shell::delete_path_to_recycle_bin(&path);
+                });
             }
             DesktopMenuAction::ItemProperties(path) => {
                 Win32Shell::show_file_properties(&path);
+            }
+            DesktopMenuAction::OpenItems(paths) => {
+                std::thread::spawn(move || {
+                    Win32Platform::init_com_thread();
+                    for p in paths {
+                        let _ = Win32Platform.open_path(&p);
+                    }
+                });
+            }
+            DesktopMenuAction::CopyItemPaths(paths) => {
+                let joined = paths
+                    .iter()
+                    .map(|p| p.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("\r\n");
+                let _ = Win32Platform::copy_text_to_clipboard(&joined);
+            }
+            DesktopMenuAction::DeleteItemsToTrash(paths) => {
+                std::thread::spawn(move || {
+                    Win32Platform::init_com_thread();
+                    Win32Shell::delete_paths_to_recycle_bin(&paths);
+                });
             }
         }
     }

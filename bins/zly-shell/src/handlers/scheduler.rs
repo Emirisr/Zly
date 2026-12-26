@@ -360,11 +360,25 @@ impl ZlyApp {
             let left_down = Win32Platform::is_left_mouse_down();
             let on_dock = self.dock_state.is_cursor_over_visible_dock(lx, ly);
 
+            let is_dock_dragging = self.dock_state.is_dragging();
             if !left_down {
                 self.external_drag_lock = false;
-                // Only clear `pressed_idx` if the user dragged OFF the Dock and released outside
-                // (never while `on_dock`, where `WindowEvent::MouseInput::Released` is in flight!).
-                if !on_dock && self.dock_state.pressed_idx.take().is_some() {
+                if is_dock_dragging {
+                    // User released mouse button outside Dock window while reordering -> finalize cleanly!
+                    let (_, order_changed) = self.dock_state.finish_drag(&mut self.state.settings);
+                    if order_changed {
+                        save_settings(&self.state.settings);
+                    }
+                    self.dock_dirty = true;
+                } else if !on_dock && self.dock_state.pressed_idx.take().is_some() {
+                    // Only clear `pressed_idx` if the user dragged OFF the Dock and released outside
+                    // (never while `on_dock`, where `WindowEvent::MouseInput::Released` is in flight!).
+                    self.dock_dirty = true;
+                }
+            } else if self.dock_state.is_pressing_or_dragging() {
+                // Keep horizontal drag-to-reorder alive even if cursor drifts vertically outside pill!
+                self.external_drag_lock = false;
+                if self.dock_state.update_drag(lx, &self.state.settings) {
                     self.dock_dirty = true;
                 }
             } else if !on_dock && !self.dock_state.hovered {
@@ -373,7 +387,7 @@ impl ZlyApp {
                 self.external_drag_lock = true;
             }
 
-            if on_dock && !self.external_drag_lock {
+            if (on_dock || self.dock_state.is_dragging()) && !self.external_drag_lock {
                 let moved = (lx - self.dock_state.cursor_log[0]).abs() > 0.25
                     || (ly - self.dock_state.cursor_log[1]).abs() > 0.25;
                 self.dock_state.cursor_log = [lx, ly];
@@ -390,10 +404,12 @@ impl ZlyApp {
             // CRITICAL: NEVER set `[0, 0, 0, 0]` during `external_drag_lock` because `SetWindowRgn`
             // also clips visuals — keeping `idle_hit_region_phys` keeps the Dock 100% visible while
             // every single pixel above/beside the pill remains 100% click-through & drag-through!
-            let scales_active = self.dock_state.scales.iter().any(|&v| v > 0.002)
+            let scales_active = self.dock_state.is_dragging()
+                || self.dock_state.scales.iter().any(|&v| v > 0.002)
                 || self.dock_state.bounce_timers.iter().any(|&v| v > 0.001)
                 || self.dock_state.press_depths.iter().any(|&v| v > 0.003)
                 || self.dock_state.press_pops.iter().any(|&v| v > 0.001)
+                || self.dock_state.visual_offset_x.iter().any(|&v| v.abs() > 0.12)
                 || self.dock_state.preview_timer > 0.001;
             let desired_rgn: Option<([i32; 4], i32)> = if !self.external_drag_lock
                 && (self.dock_state.hovered || scales_active)
@@ -673,7 +689,7 @@ impl ZlyApp {
                         self.last_window_rects.insert(app.hwnd, r);
                     }
                 }
-                if self.state.settings.show_dock {
+                if self.state.settings.show_dock && !self.dock_state.is_dragging() {
                     let prev_len = self.dock_state.items.len();
                     self.dock_state
                         .sync_running_apps(&running, &self.state.settings);

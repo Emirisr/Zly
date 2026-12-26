@@ -43,6 +43,9 @@ pub enum DesktopHitTarget {
         path: PathBuf,
         is_dir: bool,
     },
+    MultipleItems {
+        paths: Vec<PathBuf>,
+    },
 }
 
 /// Live Windows 11 Toast Notification captured from WPN and routed to Zly's Liquid Glass UI.
@@ -124,5 +127,18 @@ mod tests {
         crate::Win32Platform::init_com_thread();
         let empty = Win32Shell::inspect_desktop_item_at(1400, 600);
         assert_eq!(empty, DesktopHitTarget::EmptyDesktop);
+    }
+
+    #[test]
+    fn double_null_path_encoding_handles_batch_deletes() {
+        let empty = desktop::encode_double_null_paths(&[]);
+        assert_eq!(empty, vec![0u16]);
+
+        let batch = desktop::encode_double_null_paths(&[
+            PathBuf::from(r"C:\a.txt"),
+            PathBuf::from(r"C:\b.txt"),
+        ]);
+        let decoded = String::from_utf16_lossy(&batch);
+        assert_eq!(decoded, "C:\\a.txt\0C:\\b.txt\0\0");
     }
 }
