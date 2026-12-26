@@ -212,6 +212,45 @@ impl PopoverStyleMode {
     }
 }
 
+/// Top Bar overflow presentation when enabled modules exceed horizontal space:
+/// - `TrayGrid` (O2): Windows-tray compact 4-col icon grid popover + hover label footer
+/// - `DropdownList` (O1): Vertical icon + label/live-value dropdown popover
+/// - `InlinePager` (O3): In-bar page switcher with smooth horizontal slide & crossfade
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopBarOverflowStyle {
+    TrayGrid = 0,
+    DropdownList = 1,
+    InlinePager = 2,
+}
+
+impl TopBarOverflowStyle {
+    pub const ALL: [TopBarOverflowStyle; 3] = [
+        Self::TrayGrid,
+        Self::DropdownList,
+        Self::InlinePager,
+    ];
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::DropdownList,
+            2 => Self::InlinePager,
+            _ => Self::TrayGrid,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TrayGrid => "Tray Grid",
+            Self::DropdownList => "List Menu",
+            Self::InlinePager => "Inline Pager",
+        }
+    }
+}
+
 /// Complete coherent color hierarchy derived from ONE single universal Zly theme.
 /// EVERY surface — Top Bar, Dock, Dock Menu, Settings, Spotlight, Control Center,
 /// Network/BT Popover, Audio Mixer Popover, System Health Popover, Notifications,

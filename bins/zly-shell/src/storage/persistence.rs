@@ -11,6 +11,7 @@ use super::settings::{
 };
 use super::theme::{
     DockStyle, GlassMode, PopoverStyleMode, RimOpticsPreset, RimOpticsScope, SurfaceTheme,
+    TopBarOverflowStyle,
 };
 
 fn config_dir() -> PathBuf {
@@ -138,6 +139,11 @@ pub fn load_settings() -> UserSettings {
                 "topbar_glass_percent" => {
                     s.topbar_glass_percent = v.trim().parse::<u8>().unwrap_or(24).min(100)
                 }
+                "topbar_overflow_style" => {
+                    s.topbar_overflow_style =
+                        TopBarOverflowStyle::from_u8(v.trim().parse::<u8>().unwrap_or(0));
+                }
+                "topbar_shortcuts_icon_only" => s.topbar_shortcuts_icon_only = b,
                 "show_topbar_battery" => s.show_topbar_battery = b,
                 "show_topbar_date" => s.show_topbar_date = b,
                 "show_topbar_health" => s.show_topbar_health = b,
@@ -442,7 +448,7 @@ pub fn save_settings(s: &UserSettings) {
         .map(|th| th.as_u8().to_string())
         .unwrap_or_else(|| "match".to_owned());
     body.push_str(&format!(
-        "show_health_footer={}\nshow_fps_footer={}\nshow_net_footer={}\nshow_cc_footer={}\ndock_icon_spacing={}\nsuppress_windows_native_toasts={}\nnotif_show_banners={}\nnotif_show_app_icon={}\nnotif_glass_percent={}\nnotif_compact_mode={}\nnotif_duration_secs={}\nnotif_max_banners={}\nsync_popover_with_topbar={}\npopover_style={}\nrim_optics_preset={}\nrim_optics_scope={}\nrim_refract_pct={}\nrim_bevel_pct={}\nrim_specular_pct={}\nrim_depth_pct={}\ngpu_preference={}\ndock_pinned_order={}\npopover_theme={}\n",
+        "show_health_footer={}\nshow_fps_footer={}\nshow_net_footer={}\nshow_cc_footer={}\ndock_icon_spacing={}\nsuppress_windows_native_toasts={}\nnotif_show_banners={}\nnotif_show_app_icon={}\nnotif_glass_percent={}\nnotif_compact_mode={}\nnotif_duration_secs={}\nnotif_max_banners={}\nsync_popover_with_topbar={}\npopover_style={}\nrim_optics_preset={}\nrim_optics_scope={}\nrim_refract_pct={}\nrim_bevel_pct={}\nrim_specular_pct={}\nrim_depth_pct={}\ngpu_preference={}\ndock_pinned_order={}\npopover_theme={}\ntopbar_overflow_style={}\ntopbar_shortcuts_icon_only={}\n",
         b(s.show_health_footer),
         b(s.show_fps_footer),
         b(s.show_net_footer),
@@ -466,6 +472,8 @@ pub fn save_settings(s: &UserSettings) {
         s.gpu_preference.as_u8(),
         dock_order_joined,
         pop_theme_val,
+        s.topbar_overflow_style.as_u8(),
+        b(s.topbar_shortcuts_icon_only),
     ));
     let _ = fs::write(dir.join("settings.txt"), body);
 }
@@ -485,11 +493,17 @@ pub fn load_app_slots() -> Vec<CustomAppSlot> {
                 .get(3)
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty());
+            let icon_only = match parts.get(4).map(|s| s.trim()) {
+                Some("1") => Some(true),
+                Some("0") => Some(false),
+                _ => None,
+            };
             slots.push(CustomAppSlot {
                 show_in_topbar: parts[0].trim() == "1",
                 label: parts[1].trim().to_owned(),
                 command: parts[2].trim().to_owned(),
                 custom_icon,
+                icon_only,
             });
         }
     }
@@ -512,12 +526,18 @@ pub fn save_app_slots(slots: &[CustomAppSlot]) {
             .as_deref()
             .unwrap_or("")
             .replace('|', "");
+        let ico_only = match sl.icon_only {
+            Some(true) => "1",
+            Some(false) => "0",
+            None => "",
+        };
         out.push_str(&format!(
-            "{}|{}|{}|{}\n",
+            "{}|{}|{}|{}|{}\n",
             if sl.show_in_topbar { 1 } else { 0 },
             lbl,
             cmd,
             ico,
+            ico_only,
         ));
     }
     let _ = fs::write(dir.join("app_slots.txt"), out);

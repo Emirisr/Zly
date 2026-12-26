@@ -106,6 +106,7 @@ impl ZlyApp {
             &self.power_menu,
             &self.fps_pop,
             &self.clip_pop,
+            &self.overflow_pop,
         ] {
             if let Some(w) = opt {
                 out.push(w.hwnd_raw);
@@ -131,6 +132,7 @@ impl ZlyApp {
         self.power_menu_dirty = true;
         self.fps_pop_dirty = true;
         self.clip_pop_dirty = true;
+        self.overflow_pop_dirty = true;
         for opt in [
             &self.spotlight,
             &self.topbar,
@@ -147,6 +149,7 @@ impl ZlyApp {
             &self.power_menu,
             &self.fps_pop,
             &self.clip_pop,
+            &self.overflow_pop,
         ] {
             if let Some(w) = opt
                 && w.visible
@@ -193,6 +196,13 @@ impl ZlyApp {
         }
         if let Some(w) = &mut self.clip_pop {
             w.set_shown(false);
+        }
+        if let Some(w) = &mut self.overflow_pop {
+            w.set_shown(false);
+        }
+        if self.topbar_state.overflow_open {
+            self.topbar_state.overflow_open = false;
+            self.topbar_dirty = true;
         }
         if self.notif_state.drawer_open {
             self.notif_state.close_drawer();
@@ -586,6 +596,45 @@ impl ZlyApp {
         self.sync_backdrop_exclude_rects();
     }
 
+    pub(crate) fn toggle_overflow_popover(&mut self, anchor_x_log: f32) {
+        let was_open = self.overflow_pop.as_ref().is_some_and(|w| w.visible);
+        self.close_all_top_popovers();
+        if !was_open && !self.topbar_state.overflow_items.is_empty() {
+            self.overflow_pop_state.items = self.topbar_state.overflow_items.clone();
+            let (want_w, want_h) = self
+                .overflow_pop_state
+                .preferred_size_log(self.state.settings.topbar_overflow_style);
+            Self::sync_popover_bounds(&self.gpu_core, &mut self.overflow_pop, want_w, want_h, None);
+            let metrics = Win32Shell::primary_monitor_metrics();
+            if let Some(ov) = &mut self.overflow_pop {
+                let sf = (ov.window.scale_factor() as f32).max(1.0);
+                let tb_h = (TOPBAR_H_LOGICAL * sf).round() as i32;
+                let ow = ov.size_phys[0] as i32;
+                let edge_pad = (8.0 * sf).round() as i32;
+                // Center popover cleanly under the `⌄` chevron button!
+                let anchor_center_px =
+                    metrics.mon_x + ((anchor_x_log + 13.0) * sf).round() as i32;
+                let max_x = (metrics.mon_x + metrics.mon_w as i32 - ow - edge_pad)
+                    .max(metrics.mon_x + edge_pad);
+                let px = (anchor_center_px - ow / 2).clamp(metrics.mon_x + edge_pad, max_x);
+                let py = metrics.mon_y + tb_h + (6.0 * sf).round() as i32;
+                ov.window.set_outer_position(PhysicalPosition::new(px, py));
+                ov.pos_phys = [px, py];
+                self.overflow_pop_scale.snap_to(0.94);
+                self.overflow_pop_scale.set_target(1.0);
+                self.overflow_pop_opacity.snap_to(0.0);
+                self.overflow_pop_opacity.set_target(1.0);
+                self.overflow_pop_dirty = true;
+                self.topbar_state.overflow_open = true;
+                self.topbar_dirty = true;
+                ov.set_shown(true);
+                ov.window.focus_window();
+                ov.window.request_redraw();
+            }
+        }
+        self.sync_backdrop_exclude_rects();
+    }
+
     /// Publishes all visible Zly window rectangles to `LiveBackdropWorker` so it cleanly
     /// inpaints them from surrounding live screen + wallpaper (ZERO mirror feedback AND
     /// ZERO `WDA_EXCLUDEFROMCAPTURE`, keeping Zly 100% visible in screenshots & recordings!).
@@ -607,6 +656,7 @@ impl ZlyApp {
             &self.power_menu,
             &self.fps_pop,
             &self.clip_pop,
+            &self.overflow_pop,
         ] {
             if let Some(w) = opt
                 && w.visible
@@ -978,6 +1028,13 @@ impl ZlyApp {
         }
         if let Some(w) = &mut self.clip_pop {
             w.set_shown(false);
+        }
+        if let Some(w) = &mut self.overflow_pop {
+            w.set_shown(false);
+        }
+        if self.topbar_state.overflow_open {
+            self.topbar_state.overflow_open = false;
+            self.topbar_dirty = true;
         }
         Win32Extras::set_caffeine(false);
         let hwnds = self.all_zly_hwnds();

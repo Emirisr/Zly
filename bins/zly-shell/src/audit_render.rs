@@ -439,6 +439,91 @@ pub fn try_run_screenshot_audit(
         return true;
     }
 
+    // 8b. TopBar Overflow Popover (Tray Grid O2 & List Menu O1)
+    if let Some(out_png) = &opts.screenshot_overflow {
+        let mut settings = settings.clone();
+        if let Some(st) = opts.overflow_style_override {
+            settings.topbar_overflow_style = st;
+        }
+        let scale = 2.0f32;
+        let mut ov = crate::overflow_popover::TopBarOverflowState::new();
+        ov.items = vec![
+            crate::topbar::TopBarOverflowItem {
+                label: "GitHub".into(),
+                value_hint: String::new(),
+                glyph: 42,
+                icon_key: Some("https://github.com".into()),
+                active: false,
+                action: crate::topbar::TopBarAction::LaunchAppSlot(0),
+            },
+            crate::topbar::TopBarOverflowItem {
+                label: "Screenshot".into(),
+                value_hint: String::new(),
+                glyph: 33,
+                icon_key: None,
+                active: false,
+                action: crate::topbar::TopBarAction::TakeScreenshot,
+            },
+            crate::topbar::TopBarOverflowItem {
+                label: "Clipboard History".into(),
+                value_hint: String::new(),
+                glyph: 37,
+                icon_key: None,
+                active: false,
+                action: crate::topbar::TopBarAction::ToggleClipboardPopover,
+            },
+            crate::topbar::TopBarOverflowItem {
+                label: "Focus Timer".into(),
+                value_hint: "24:15".into(),
+                glyph: 39,
+                icon_key: None,
+                active: true,
+                action: crate::topbar::TopBarAction::ToggleFocusTimer,
+            },
+            crate::topbar::TopBarOverflowItem {
+                label: "FPS Telemetry".into(),
+                value_hint: "165 FPS".into(),
+                glyph: 36,
+                icon_key: None,
+                active: false,
+                action: crate::topbar::TopBarAction::ToggleFpsPopover,
+            },
+            crate::topbar::TopBarOverflowItem {
+                label: "Hardware Monitor".into(),
+                value_hint: "CPU 18% · RAM 52%".into(),
+                glyph: 25,
+                icon_key: None,
+                active: false,
+                action: crate::topbar::TopBarAction::ToggleHealthPopover,
+            },
+        ];
+        ov.hovered = true;
+        ov.cursor_log = [32.0, 32.0];
+        let (lw, lh) = ov.preferred_size_log(settings.topbar_overflow_style);
+        let w = (lw * scale) as u32;
+        let h = (lh * scale) as u32;
+        let mut icon_loader = AsyncIconLoader::spawn();
+        render_offscreen_png_with(w, h, out_png, |renderer, device, queue| {
+            upload_wallpaper_backdrop(renderer, device, queue);
+            let mut scene = UiScene::default();
+            ov.build_scene(
+                renderer,
+                &mut icon_loader,
+                scale,
+                &settings,
+                [0.40, 0.04, 0.22, 0.28],
+                false,
+                0.0,
+                1.0,
+                1.0,
+                &mut scene,
+            );
+            scene
+        })
+        .expect("render overflow popover audit PNG");
+        return true;
+    }
+
     // 9. Top Menu Bar
     if let Some(out_png) = &opts.screenshot_topbar {
         let scale = 2.0f32;

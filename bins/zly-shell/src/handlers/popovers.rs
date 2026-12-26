@@ -27,8 +27,9 @@ use zly_gpu::{FULL_CLIP, GlassRenderer, UiSprite};
 use zly_pal::FsIndexBackend;
 #[allow(unused_imports)]
 use zly_win32::{
-    CapturedNotification, HotkeyActionId, KeyChord, MonitorMetrics, Win32Extras, Win32Platform,
-    Win32Shell, WindowSnapMode, local_ipv4_address, pick_color_under_cursor, sample_system_disk,
+    CapturedNotification, GlobalChordEngine, HotkeyActionId, KeyChord, MonitorMetrics, Win32Extras,
+    Win32Platform, Win32Shell, WindowSnapMode, local_ipv4_address, pick_color_under_cursor,
+    sample_system_disk,
 };
 
 #[allow(unused_imports)]
@@ -1190,6 +1191,166 @@ impl ZlyApp {
                     );
                     sw.render_and_present(core);
                     self.switcher_dirty = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn dispatch_topbar_action(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        act: TopBarAction,
+    ) {
+        match act {
+            TopBarAction::TogglePowerMenu(ax) => self.toggle_power_menu(ax),
+            TopBarAction::OpenSettings => self.toggle_settings_window(),
+            TopBarAction::ToggleSpotlight => self.toggle_spotlight(),
+            TopBarAction::ToggleControlCenter => self.toggle_control_center(),
+            TopBarAction::ToggleNotificationCenter => self.toggle_notification_center(),
+            TopBarAction::ToggleNetworkPopover => self.toggle_network_popover(),
+            TopBarAction::ToggleAudioPopover => self.toggle_audio_popover(),
+            TopBarAction::ToggleHealthPopover => self.toggle_health_popover(),
+            TopBarAction::ToggleFpsPopover => self.toggle_fps_popover(),
+            TopBarAction::ToggleClipboardPopover => self.toggle_clipboard_popover(),
+            TopBarAction::PickScreenColor => self.begin_color_picker(true),
+            TopBarAction::ToggleFocusTimer => self.toggle_focus_timer(),
+            TopBarAction::ToggleSwitcher => self.toggle_switcher(),
+            TopBarAction::TakeScreenshot => self.take_screenshot_action(),
+            TopBarAction::ToggleScreenRecord => self.toggle_screen_recorder(),
+            TopBarAction::ToggleKeepAwake => self.toggle_keep_awake(),
+            TopBarAction::OpenTerminal => Self::open_terminal_action(),
+            TopBarAction::MediaPrev => Win32Extras::send_media_key(0),
+            TopBarAction::MediaSeekBack => GlobalChordEngine::send_media_seek(
+                false,
+                self.state.settings.media_seek_seconds,
+            ),
+            TopBarAction::MediaPlayPause => Win32Extras::send_media_key(1),
+            TopBarAction::MediaSeekForward => GlobalChordEngine::send_media_seek(
+                true,
+                self.state.settings.media_seek_seconds,
+            ),
+            TopBarAction::MediaNext => Win32Extras::send_media_key(2),
+            TopBarAction::LaunchAppSlot(idx) => self.launch_app_slot(idx),
+            TopBarAction::ToggleDock => {
+                self.state.settings.show_dock = !self.state.settings.show_dock;
+                save_settings(&self.state.settings);
+                self.sync_shell_visibility();
+            }
+            TopBarAction::ToggleOverflow(ax) => self.toggle_overflow_popover(ax),
+            TopBarAction::CycleOverflowPage => {
+                let now = self.state.start_time.elapsed().as_secs_f32();
+                self.topbar_state.cycle_inline_page(now);
+                self.topbar_dirty = true;
+                if let Some(tb) = &self.topbar
+                    && tb.visible
+                {
+                    tb.window.request_redraw();
+                }
+            }
+            TopBarAction::QuitShell => self.quit_shell(event_loop),
+        }
+    }
+
+    pub(crate) fn handle_overflow_pop_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::Focused(false) => {
+                if let Some(w) = &mut self.overflow_pop {
+                    w.set_shown(false);
+                }
+                if self.topbar_state.overflow_open {
+                    self.topbar_state.overflow_open = false;
+                    self.topbar_dirty = true;
+                }
+                self.sync_backdrop_exclude_rects();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some(ov) = &self.overflow_pop {
+                    let sf = ov.window.scale_factor() as f32;
+                    self.overflow_pop_state.cursor_log =
+                        [position.x as f32 / sf, position.y as f32 / sf];
+                    self.overflow_pop_state.hovered = true;
+                    self.overflow_pop_dirty = true;
+                    ov.window.request_redraw();
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.overflow_pop_state.hovered = false;
+                self.overflow_pop_dirty = true;
+                if let Some(ov) = &self.overflow_pop {
+                    ov.window.request_redraw();
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let [lx, ly] = self.overflow_pop_state.cursor_log;
+                if let Some(act) = self.overflow_pop_state.hit_test(lx, ly) {
+                    if let Some(w) = &mut self.overflow_pop {
+                        w.set_shown(false);
+                    }
+                    self.topbar_state.overflow_open = false;
+                    self.topbar_dirty = true;
+                    self.dispatch_topbar_action(event_loop, act);
+                    self.sync_backdrop_exclude_rects();
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        logical_key: Key::Named(NamedKey::Escape),
+                        state: ElementState::Pressed,
+                        ..
+                    },
+                ..
+            } => {
+                if let Some(w) = &mut self.overflow_pop {
+                    w.set_shown(false);
+                }
+                self.topbar_state.overflow_open = false;
+                self.topbar_dirty = true;
+                self.sync_backdrop_exclude_rects();
+            }
+            WindowEvent::Resized(new_size) => {
+                if let (Some(core), Some(ov)) = (&self.gpu_core, &mut self.overflow_pop) {
+                    if ov.handle_resize(core, new_size) {
+                        self.overflow_pop_dirty = true;
+                    }
+                }
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                let (want_w, want_h) = self
+                    .overflow_pop_state
+                    .preferred_size_log(self.state.settings.topbar_overflow_style);
+                Self::sync_popover_bounds(&self.gpu_core, &mut self.overflow_pop, want_w, want_h, None);
+                self.overflow_pop_dirty = true;
+            }
+            WindowEvent::RedrawRequested => {
+                if let (Some(core), Some(ov)) = (&mut self.gpu_core, &mut self.overflow_pop) {
+                    let sf = ov.window.scale_factor() as f32;
+                    let metrics = Win32Shell::primary_monitor_metrics();
+                    let norm = Self::win_rect_norm_for(ov.pos_phys, ov.size_phys, metrics);
+                    let t = self.state.start_time.elapsed().as_secs_f32();
+                    self.overflow_pop_state.build_scene(
+                        &core.renderer,
+                        &mut self.state.icon_loader,
+                        sf,
+                        &self.state.settings,
+                        norm,
+                        core.dcomp_supported,
+                        t,
+                        self.overflow_pop_scale.value,
+                        self.overflow_pop_opacity.value,
+                        &mut ov.scene,
+                    );
+                    ov.render_and_present(core);
+                    self.overflow_pop_dirty = false;
                 }
             }
             _ => {}

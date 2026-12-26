@@ -17,7 +17,7 @@ use zly_win32::{HotkeyActionId, HotkeyBinding, KeyChord, PingMonitor};
 use crate::icons::AsyncIconLoader;
 use crate::storage::{
     ContextMenuScope, CustomAppSlot, DockStyle, PopoverStyleMode, RimOpticsPreset, RimOpticsScope,
-    SurfaceTheme, ThemePalette, UserSettings,
+    SurfaceTheme, ThemePalette, TopBarOverflowStyle, UserSettings,
 };
 use crate::ui_kit::{HitBox, slider_frac as kit_slider_frac};
 
@@ -321,7 +321,9 @@ pub enum SettingsWinAction {
     AddAppSlotFile,
     AddAppSlotFolder,
     AddAppSlotUrl,
+    ToggleGlobalShortcutsIconOnly,
     ToggleAppSlotTopBar(usize),
+    ToggleAppSlotIconOnly(usize),
     #[allow(dead_code)]
     CycleAppSlotPreset(usize),
     BrowseAppSlotTarget(usize),
@@ -331,6 +333,7 @@ pub enum SettingsWinAction {
     DeleteAppSlot(usize),
     LaunchAppSlotNow(usize),
     // Clock, Switcher & Bar
+    SetTopBarOverflowStyle(TopBarOverflowStyle),
     ToggleTopBarSwitcher,
     ToggleTopBarBattery,
     ToggleTopBarDate,
@@ -1503,7 +1506,11 @@ impl SettingsWindowState {
                 let dev_status = "Clipboard · Color Picker · Focus Timer";
                 let app_cnt = app_slots.iter().filter(|a| a.show_in_topbar).count();
                 let app_status = format!("{app_cnt}/{} custom shortcuts on bar (unlimited)", app_slots.len());
-                let clk_status = if settings.clock_24h { "24h Clock · Date · Battery · Switcher" } else { "12h Clock · Date · Battery · Switcher" };
+                let clk_status = format!(
+                    "{} · Overflow: {}",
+                    if settings.clock_24h { "24h Clock" } else { "12h Clock" },
+                    settings.topbar_overflow_style.label()
+                );
 
                 let cards: [(ModuleSubPage, u32, &str, &str); 8] = [
                     (ModuleSubPage::Hardware, 25, "Hardware Monitor", hw_status),
@@ -1513,15 +1520,37 @@ impl SettingsWindowState {
                     (ModuleSubPage::CaptureStudio, 34, "Capture Studio", &cap_status),
                     (ModuleSubPage::DevAnalyst, 38, "Dev & Analyst Tools", dev_status),
                     (ModuleSubPage::AppShortcuts, 42, "App Shortcut Modules", &app_status),
-                    (ModuleSubPage::ClockBar, 20, "Clock, Bar & Power", clk_status),
+                    (ModuleSubPage::ClockBar, 20, "Clock, Bar & Power", &clk_status),
                 ];
 
                 for (i, (sub, glyph, title, desc)) in cards.into_iter().enumerate() {
                     let col = i % 2;
                     let row = i / 2;
                     let bx = cx + col as f32 * (half + col_gap);
-                    let by = y + row as f32 * 82.0;
-                    self.draw_module_hub_card(scene, s, pal, card_a, bdr, bx, by, half, 72.0, glyph, title, desc, sub);
+                    let by = y + row as f32 * 80.0;
+                    self.draw_module_hub_card(scene, s, pal, card_a, bdr, bx, by, half, 70.0, glyph, title, desc, sub);
+                }
+
+                let ov_y = y + 4.0 * 80.0 + 10.0;
+                self.draw_section_lbl(scene, s, cx, ov_y, "TOP BAR OVERFLOW BEHAVIOR (WHEN MODULES EXCEED BAR WIDTH)");
+                let pill_gap = 8.0;
+                let pill_w = (cw - pill_gap * 2.0) / 3.0;
+                for (i, mode) in TopBarOverflowStyle::ALL.into_iter().enumerate() {
+                    let bx = cx + i as f32 * (pill_w + pill_gap);
+                    let active = settings.topbar_overflow_style == mode;
+                    self.draw_small_pill(
+                        scene,
+                        s,
+                        pal,
+                        bdr,
+                        bx,
+                        ov_y + 18.0,
+                        pill_w,
+                        32.0,
+                        mode.label(),
+                        active,
+                        SettingsWinAction::SetTopBarOverflowStyle(mode),
+                    );
                 }
             }
             SettingsSection::ModuleDetail(sub) => {
@@ -1930,18 +1959,28 @@ impl SettingsWindowState {
                 );
             }
             ModuleSubPage::AppShortcuts => {
-                // Top action toolbar: unlimited apps, files, folders, URLs + custom logos!
+                // Top action toolbar: unlimited apps, files, folders, URLs + Global Icon-Only toggle!
                 self.draw_action_btn(
-                    scene, s, pal, card_a, bdr, cx, y, 148.0, 30.0,
+                    scene, s, pal, card_a, bdr, cx, y, 134.0, 30.0,
                     "+ Add App / File...", SettingsWinAction::AddAppSlotFile,
                 );
                 self.draw_action_btn(
-                    scene, s, pal, card_a, bdr, cx + 156.0, y, 130.0, 30.0,
+                    scene, s, pal, card_a, bdr, cx + 140.0, y, 114.0, 30.0,
                     "+ Add Folder...", SettingsWinAction::AddAppSlotFolder,
                 );
                 self.draw_action_btn(
-                    scene, s, pal, card_a, bdr, cx + 294.0, y, 152.0, 30.0,
-                    "+ Add URL / Custom", SettingsWinAction::AddAppSlotUrl,
+                    scene, s, pal, card_a, bdr, cx + 260.0, y, 102.0, 30.0,
+                    "+ Add URL", SettingsWinAction::AddAppSlotUrl,
+                );
+                let global_ico_lbl = if settings.topbar_shortcuts_icon_only {
+                    "All: Icon Only"
+                } else {
+                    "All: Icon + Name"
+                };
+                self.draw_small_pill(
+                    scene, s, pal, bdr, cx + 368.0, y, 132.0, 30.0,
+                    global_ico_lbl, settings.topbar_shortcuts_icon_only,
+                    SettingsWinAction::ToggleGlobalShortcutsIconOnly,
                 );
 
                 let visible_rows = 6usize;
@@ -1957,12 +1996,12 @@ impl SettingsWindowState {
                         app_slots.len()
                     )
                 } else {
-                    format!("{} shortcuts · Click text to edit", app_slots.len())
+                    format!("{} shortcuts", app_slots.len())
                 };
                 scene.texts.push(
                     UiTextRun::single_line(
                         status_txt,
-                        (cx + 452.0) * s, (y + 7.5) * s, (cw - 452.0) * s,
+                        (cx + 506.0) * s, (y + 7.5) * s, (cw - 506.0) * s,
                         10.6 * s, 14.0 * s, TEXT_SECONDARY,
                     )
                     .right(),
@@ -2036,7 +2075,7 @@ impl SettingsWindowState {
                     // 2. Inline-Editable Label Field (top-left)
                     let edit_lbl = self.editing_slot == Some((idx, SlotEditField::Label));
                     let lbl_hit = SettingsHit {
-                        x: cx + 62.0, y: y + 8.0, w: 190.0, h: 26.0,
+                        x: cx + 62.0, y: y + 8.0, w: 138.0, h: 26.0,
                         action: SettingsWinAction::EditAppSlotField(idx, SlotEditField::Label),
                     };
                     let lbl_hov = self.hovered && lbl_hit.contains(self.cursor_log[0], self.cursor_log[1]);
@@ -2112,28 +2151,34 @@ impl SettingsWindowState {
                     ));
                     self.hits.push(cmd_hit);
 
-                    // 4. Top-Right Row Controls: On Bar | Browse | Logo | Run | [Auto] | Delete
-                    let tb_lbl = if sl.show_in_topbar { "On Bar" } else { "Bar: Off" };
+                    // 4. Top-Right Row Controls: On Bar | Icon Only | Browse | Logo | Run | [Auto] | Delete
+                    let tb_lbl = if sl.show_in_topbar { "On Bar" } else { "Off" };
                     self.draw_small_pill(
-                        scene, s, pal, bdr, cx + 260.0, y + 8.0, 80.0, 26.0,
+                        scene, s, pal, bdr, cx + 206.0, y + 8.0, 62.0, 26.0,
                         tb_lbl, sl.show_in_topbar, SettingsWinAction::ToggleAppSlotTopBar(idx),
                     );
+                    let eff_icon_only = sl.effective_icon_only(settings.topbar_shortcuts_icon_only);
+                    let ico_mode_lbl = if eff_icon_only { "Icon Only" } else { "With Text" };
                     self.draw_small_pill(
-                        scene, s, pal, bdr, cx + 346.0, y + 8.0, 68.0, 26.0,
+                        scene, s, pal, bdr, cx + 273.0, y + 8.0, 72.0, 26.0,
+                        ico_mode_lbl, eff_icon_only, SettingsWinAction::ToggleAppSlotIconOnly(idx),
+                    );
+                    self.draw_small_pill(
+                        scene, s, pal, bdr, cx + 350.0, y + 8.0, 62.0, 26.0,
                         "Browse", false, SettingsWinAction::BrowseAppSlotTarget(idx),
                     );
                     let logo_lbl = if sl.custom_icon.is_some() { "Logo *" } else { "Logo" };
                     self.draw_small_pill(
-                        scene, s, pal, bdr, cx + 420.0, y + 8.0, 66.0, 26.0,
+                        scene, s, pal, bdr, cx + 417.0, y + 8.0, 58.0, 26.0,
                         logo_lbl, sl.custom_icon.is_some(), SettingsWinAction::PickAppSlotLogo(idx),
                     );
                     self.draw_small_pill(
-                        scene, s, pal, bdr, cx + 492.0, y + 8.0, 48.0, 26.0,
+                        scene, s, pal, bdr, cx + 480.0, y + 8.0, 46.0, 26.0,
                         "Run", false, SettingsWinAction::LaunchAppSlotNow(idx),
                     );
                     if sl.custom_icon.is_some() {
                         self.draw_small_pill(
-                            scene, s, pal, bdr, cx + 546.0, y + 8.0, 44.0, 26.0,
+                            scene, s, pal, bdr, cx + 531.0, y + 8.0, 44.0, 26.0,
                             "Auto", false, SettingsWinAction::ResetAppSlotLogo(idx),
                         );
                     }
@@ -2188,6 +2233,43 @@ impl SettingsWindowState {
                     let ty = y + (i / 2) as f32 * 56.0;
                     self.draw_toggle_card(scene, s, pal, card_a, bdr, tx, ty, half, t, sub, on, act);
                 }
+                y += 3.0 * 56.0 + 18.0;
+                self.draw_section_lbl(scene, s, cx, y, "TOP BAR OVERFLOW BEHAVIOR (WHEN MODULES EXCEED BAR WIDTH)");
+                y += 18.0;
+                let pill_gap = 8.0;
+                let pill_w = (cw - pill_gap * 2.0) / 3.0;
+                for (i, mode) in TopBarOverflowStyle::ALL.into_iter().enumerate() {
+                    let bx = cx + i as f32 * (pill_w + pill_gap);
+                    let active = settings.topbar_overflow_style == mode;
+                    self.draw_small_pill(
+                        scene,
+                        s,
+                        pal,
+                        bdr,
+                        bx,
+                        y,
+                        pill_w,
+                        34.0,
+                        mode.label(),
+                        active,
+                        SettingsWinAction::SetTopBarOverflowStyle(mode),
+                    );
+                }
+                y += 46.0;
+                self.draw_toggle_card(
+                    scene,
+                    s,
+                    pal,
+                    card_a,
+                    bdr,
+                    cx,
+                    y,
+                    cw,
+                    "Shortcut Pills: Icon Only (Global Default)",
+                    "Hide text labels on Top Bar shortcut pills (also customizable per shortcut)",
+                    settings.topbar_shortcuts_icon_only,
+                    SettingsWinAction::ToggleGlobalShortcutsIconOnly,
+                );
             }
         }
     }

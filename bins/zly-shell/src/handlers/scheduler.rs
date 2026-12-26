@@ -230,6 +230,7 @@ impl ZlyApp {
                             label: auto_label,
                             command: path_str,
                             custom_icon: None,
+                            icon_only: None,
                         });
                         save_app_slots(&self.app_slots);
                         self.topbar_state.app_slots = self.app_slots.clone();
@@ -746,7 +747,8 @@ impl ZlyApp {
                     || vol_pct != self.topbar_state.volume_pct
                     || muted != self.topbar_state.volume_muted
                 {
-                    self.topbar_state.active_app = fg_name;
+                    let now_sec = self.state.start_time.elapsed().as_secs_f32();
+                    self.topbar_state.set_active_app(fg_name, now_sec);
                     self.topbar_state.status = sys_st;
                     self.topbar_state.volume_pct = vol_pct;
                     self.topbar_state.volume_muted = muted;
@@ -1157,6 +1159,30 @@ impl ZlyApp {
                 w.window.request_redraw();
             }
         }
+        if self.overflow_pop.as_ref().is_some_and(|w| w.visible) {
+            if self.overflow_pop_scale.step(dock_dt) | self.overflow_pop_opacity.step(dock_dt) {
+                self.overflow_pop_dirty = true;
+                extra_anim = true;
+            }
+            if uploaded_icons {
+                self.overflow_pop_dirty = true;
+            }
+            if self.overflow_pop_dirty
+                && let Some(w) = &self.overflow_pop
+            {
+                w.window.request_redraw();
+            }
+        }
+        let now_sec_tb = self.state.start_time.elapsed().as_secs_f32();
+        if self.topbar.as_ref().is_some_and(|w| w.visible)
+            && self.topbar_state.is_animating(now_sec_tb)
+        {
+            self.topbar_dirty = true;
+            extra_anim = true;
+            if let Some(tb) = &self.topbar {
+                tb.window.request_redraw();
+            }
+        }
         let live_glass_running = self.state.settings.any_live_glass()
             && (spot_visible
                 || self.topbar.as_ref().is_some_and(|w| w.visible)
@@ -1172,7 +1198,8 @@ impl ZlyApp {
                 || self.health_pop.as_ref().is_some_and(|w| w.visible)
                 || self.power_menu.as_ref().is_some_and(|w| w.visible)
                 || self.fps_pop.as_ref().is_some_and(|w| w.visible)
-                || self.clip_pop.as_ref().is_some_and(|w| w.visible));
+                || self.clip_pop.as_ref().is_some_and(|w| w.visible)
+                || self.overflow_pop.as_ref().is_some_and(|w| w.visible));
         let is_dragging = self.state.dragging_window_offset.is_some()
             || self.state.dragging_settings_slider.is_some()
             || self.cc_state.dragging_slider.is_some()

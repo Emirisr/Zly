@@ -929,6 +929,7 @@ impl ZlyApp {
                                 label: "New Shortcut".to_owned(),
                                 command: String::new(),
                                 custom_icon: None,
+                                icon_only: None,
                             });
                             save_app_slots(&self.app_slots);
                             self.topbar_state.app_slots = self.app_slots.clone();
@@ -939,9 +940,31 @@ impl ZlyApp {
                             self.settings_win_state.editing_buffer.clear();
                             self.mark_all_dirty();
                         }
+                        SettingsWinAction::ToggleGlobalShortcutsIconOnly => {
+                            let next = !self.state.settings.topbar_shortcuts_icon_only;
+                            self.state.settings.topbar_shortcuts_icon_only = next;
+                            // Reset per-slot overrides so global toggle takes immediate effect on all shortcuts.
+                            for sl in &mut self.app_slots {
+                                sl.icon_only = None;
+                            }
+                            save_settings(&self.state.settings);
+                            save_app_slots(&self.app_slots);
+                            self.topbar_state.app_slots = self.app_slots.clone();
+                            self.mark_all_dirty();
+                        }
                         SettingsWinAction::ToggleAppSlotTopBar(idx) => {
                             if let Some(sl) = self.app_slots.get_mut(idx) {
                                 sl.show_in_topbar = !sl.show_in_topbar;
+                                save_app_slots(&self.app_slots);
+                                self.topbar_state.app_slots = self.app_slots.clone();
+                                self.mark_all_dirty();
+                            }
+                        }
+                        SettingsWinAction::ToggleAppSlotIconOnly(idx) => {
+                            let global_ico = self.state.settings.topbar_shortcuts_icon_only;
+                            if let Some(sl) = self.app_slots.get_mut(idx) {
+                                let cur = sl.effective_icon_only(global_ico);
+                                sl.icon_only = Some(!cur);
                                 save_app_slots(&self.app_slots);
                                 self.topbar_state.app_slots = self.app_slots.clone();
                                 self.mark_all_dirty();
@@ -1076,6 +1099,13 @@ impl ZlyApp {
                         }
                         SettingsWinAction::ToggleTopBarVolume => {
                             self.state.settings.show_topbar_volume = !self.state.settings.show_topbar_volume;
+                            save_settings(&self.state.settings);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::SetTopBarOverflowStyle(mode) => {
+                            self.state.settings.topbar_overflow_style = mode;
+                            self.topbar_state.inline_page = 0;
+                            self.close_all_top_popovers();
                             save_settings(&self.state.settings);
                             self.mark_all_dirty();
                         }

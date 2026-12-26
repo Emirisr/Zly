@@ -26,6 +26,8 @@ pub struct CliOptions {
     pub screenshot_fps: Option<PathBuf>,
     pub screenshot_clipboard: Option<PathBuf>,
     pub screenshot_power: Option<PathBuf>,
+    pub screenshot_overflow: Option<PathBuf>,
+    pub overflow_style_override: Option<crate::storage::TopBarOverflowStyle>,
     pub screenshot_genie: Option<PathBuf>,
     pub genie_progress_override: f32,
     pub harmony_preview: bool,
@@ -118,6 +120,18 @@ impl CliOptions {
                 }
                 "--screenshot-power" if i + 1 < args.len() => {
                     opts.screenshot_power = Some(PathBuf::from(&args[i + 1]));
+                    i += 2;
+                }
+                "--screenshot-overflow" if i + 1 < args.len() => {
+                    opts.screenshot_overflow = Some(PathBuf::from(&args[i + 1]));
+                    i += 2;
+                }
+                "--overflow-style" if i + 1 < args.len() => {
+                    opts.overflow_style_override = Some(match args[i + 1].as_str() {
+                        "list" | "1" => crate::storage::TopBarOverflowStyle::DropdownList,
+                        "pager" | "2" => crate::storage::TopBarOverflowStyle::InlinePager,
+                        _ => crate::storage::TopBarOverflowStyle::TrayGrid,
+                    });
                     i += 2;
                 }
                 "--screenshot-genie" if i + 1 < args.len() => {

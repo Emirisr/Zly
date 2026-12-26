@@ -25,6 +25,7 @@ mod health_popover;
 mod icons;
 mod network_popover;
 mod notifications;
+mod overflow_popover;
 mod power_menu;
 mod preview;
 mod settings_window;
@@ -66,6 +67,7 @@ use crate::fps_popover::FpsPopoverState;
 use crate::health_popover::HealthPopoverState;
 use crate::network_popover::NetworkPopoverState;
 use crate::notifications::NotificationState;
+use crate::overflow_popover::TopBarOverflowState;
 use crate::power_menu::PowerMenuState;
 use crate::settings_window::SettingsWindowState;
 use crate::spotlight::{AppState, ViewMode};
@@ -202,6 +204,11 @@ pub(crate) struct ZlyApp {
     pub(crate) clip_pop_scale: Spring,
     pub(crate) clip_pop_opacity: Spring,
     pub(crate) clip_pop_dirty: bool,
+    pub(crate) overflow_pop: Option<WindowSurface>,
+    pub(crate) overflow_pop_state: TopBarOverflowState,
+    pub(crate) overflow_pop_scale: Spring,
+    pub(crate) overflow_pop_opacity: Spring,
+    pub(crate) overflow_pop_dirty: bool,
     pub(crate) health_sampler: SystemHealthSampler,
     pub(crate) last_health_poll: Instant,
     pub(crate) last_desktop_rclick_phys: [i32; 2],
@@ -270,6 +277,10 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
         }
         if self.clip_pop.as_ref().is_some_and(|w| w.window.id() == id) {
             self.handle_clip_pop_event(event);
+            return;
+        }
+        if self.overflow_pop.as_ref().is_some_and(|w| w.window.id() == id) {
+            self.handle_overflow_pop_event(event_loop, event);
             return;
         }
         if self.power_menu.as_ref().is_some_and(|w| w.window.id() == id) {
@@ -502,6 +513,11 @@ fn main() {
         clip_pop_scale: Spring::new(1.0, SpringParams::FLUID),
         clip_pop_opacity: Spring::new(1.0, SpringParams::SNAPPY),
         clip_pop_dirty: true,
+        overflow_pop: None,
+        overflow_pop_state: TopBarOverflowState::new(),
+        overflow_pop_scale: Spring::new(1.0, SpringParams::FLUID),
+        overflow_pop_opacity: Spring::new(1.0, SpringParams::SNAPPY),
+        overflow_pop_dirty: true,
         health_sampler: SystemHealthSampler::new(),
         last_health_poll: Instant::now(),
         last_desktop_rclick_phys: [240, 240],

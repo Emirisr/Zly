@@ -633,6 +633,34 @@ impl ZlyApp {
         Win32Shell::configure_shell_overlay_window(cp_hwnd, false);
         let cp_bundle = create_window_surface(&core, WindowSlot::ClipboardPopover.index(), cp_win, cp_hwnd, [cp_x, cp_y]);
 
+        // 4o. Dedicated Dynamic TopBar Overflow Popover (slot 17 — Tray Grid O2 & List Menu O1)
+        let ov_w_phys = align_up_4((crate::overflow_popover::OVERFLOW_DEFAULT_W_LOGICAL * sf).round() as u32);
+        let ov_h_phys = align_up_4((crate::overflow_popover::OVERFLOW_DEFAULT_H_LOGICAL * sf).round() as u32);
+        let ov_win = Arc::new(
+            event_loop
+                .create_window(
+                    Window::default_attributes()
+                        .with_title("Zly Overflow")
+                        .with_inner_size(PhysicalSize::new(ov_w_phys, ov_h_phys))
+                        .with_decorations(false)
+                        .with_transparent(true)
+                        .with_visible(false)
+                        .with_resizable(false)
+                        .with_skip_taskbar(true)
+                        .with_no_redirection_bitmap(true),
+                )
+                .expect("create topbar overflow popover"),
+        );
+        let ov_hwnd = extract_hwnd(&ov_win);
+        Win32Shell::configure_shell_overlay_window(ov_hwnd, false);
+        let ov_bundle = create_window_surface(
+            &core,
+            WindowSlot::TopBarOverflow.index(),
+            ov_win,
+            ov_hwnd,
+            [metrics.mon_x + 200, metrics.mon_y + tb_h_phys as i32 + 6],
+        );
+
         // 5. Seed initial live behind-monitor backdrop ONCE into the single shared `GlassRenderer`!
         let seed_backdrop = zly_win32::LiveBackdropCapturer::new()
             .and_then(|mut cap| {
@@ -651,7 +679,7 @@ impl ZlyApp {
         // Initial running apps + system status + real Windows audio volume sync
         let zly_hwnds = [
             spot_hwnd, tb_hwnd, dock_hwnd, dm_hwnd, cc_hwnd, sw_hwnd, ctx_hwnd, wc_hwnd, go_hwnd,
-            notif_hwnd, swin_hwnd, np_hwnd, ap_hwnd, hp_hwnd, pm_hwnd, fp_hwnd, cp_hwnd,
+            notif_hwnd, swin_hwnd, np_hwnd, ap_hwnd, hp_hwnd, pm_hwnd, fp_hwnd, cp_hwnd, ov_hwnd,
         ];
         self.topbar_state.active_app = Win32Shell::foreground_app_name(&zly_hwnds);
         self.topbar_state.status = Win32Shell::system_status();
@@ -868,6 +896,7 @@ impl ZlyApp {
         self.power_menu = Some(pm_bundle);
         self.fps_pop = Some(fp_bundle);
         self.clip_pop = Some(cp_bundle);
+        self.overflow_pop = Some(ov_bundle);
         if self.start_with_settings_open {
             self.show_settings_window();
         }

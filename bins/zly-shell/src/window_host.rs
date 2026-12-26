@@ -38,6 +38,7 @@ pub(crate) enum WindowSlot {
     PowerMenu = 14,
     FpsPopover = 15,
     ClipboardPopover = 16,
+    TopBarOverflow = 17,
 }
 
 impl WindowSlot {

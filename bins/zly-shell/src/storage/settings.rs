@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use super::persistence::save_settings;
 use super::theme::{
     DockStyle, GlassMode, GpuPreference, PopoverStyleMode, RimOpticsPreset, RimOpticsScope,
-    SurfaceTheme, ThemePalette,
+    SurfaceTheme, ThemePalette, TopBarOverflowStyle,
 };
 
 #[derive(Debug, Clone)]
@@ -82,6 +82,10 @@ pub struct UserSettings {
     pub dock_pinned_order: Vec<String>,
     /// Dedicated calm Top Menu Bar glass translucency (`0..=100`, default `24`).
     pub topbar_glass_percent: u8,
+    /// Presentation style when Top Bar modules overflow horizontal space (`TrayGrid` | `DropdownList` | `InlinePager`).
+    pub topbar_overflow_style: TopBarOverflowStyle,
+    /// Global default for custom Top Bar shortcut pills: `true` = compact icon-only, `false` = icon + label.
+    pub topbar_shortcuts_icon_only: bool,
     pub show_topbar_battery: bool,
     pub show_topbar_date: bool,
     /// Modular Top Bar widgets (ALL individually customizable in Zly Settings!):
@@ -222,6 +226,8 @@ impl Default for UserSettings {
             hidden_pinned_apps: Vec::new(),
             dock_pinned_order: Vec::new(),
             topbar_glass_percent: 24,
+            topbar_overflow_style: TopBarOverflowStyle::TrayGrid,
+            topbar_shortcuts_icon_only: false,
             show_topbar_battery: true,
             show_topbar_date: true,
             show_topbar_health: true,
@@ -548,9 +554,18 @@ pub struct CustomAppSlot {
     /// Optional user-selected custom logo image/icon path (PNG/JPG/WEBP/BMP/ICO/EXE).
     /// When `None`, Zly automatically extracts the native file/exe/folder icon or website favicon!
     pub custom_icon: Option<String>,
+    /// Optional per-shortcut override for Top Bar icon-only display:
+    /// `None` inherits `settings.topbar_shortcuts_icon_only`, `Some(true)` = icon only, `Some(false)` = icon + label.
+    pub icon_only: Option<bool>,
 }
 
 impl CustomAppSlot {
+    /// Returns whether this shortcut should render as a compact icon-only button on the Top Bar.
+    #[inline]
+    pub fn effective_icon_only(&self, global_icon_only: bool) -> bool {
+        self.icon_only.unwrap_or(global_icon_only)
+    }
+
     /// Returns the active icon lookup key for `GlassRenderer` / `AsyncIconLoader`:
     /// user's manual custom logo override takes priority over auto-resolved `command` icon/favicon!
     pub fn effective_icon_key(&self) -> Option<String> {
@@ -617,12 +632,12 @@ pub const APP_SLOT_PRESETS: [(&str, &str); 10] = [
 
 pub fn default_app_slots() -> Vec<CustomAppSlot> {
     vec![
-        CustomAppSlot { show_in_topbar: false, label: "Terminal".into(), command: "wt.exe".into(), custom_icon: None },
-        CustomAppSlot { show_in_topbar: false, label: "CMD".into(), command: "cmd.exe".into(), custom_icon: None },
-        CustomAppSlot { show_in_topbar: false, label: "Explorer".into(), command: "explorer.exe".into(), custom_icon: None },
-        CustomAppSlot { show_in_topbar: false, label: "Task Mgr".into(), command: "taskmgr.exe".into(), custom_icon: None },
-        CustomAppSlot { show_in_topbar: false, label: "Calc".into(), command: "calc.exe".into(), custom_icon: None },
-        CustomAppSlot { show_in_topbar: false, label: "Notepad".into(), command: "notepad.exe".into(), custom_icon: None },
+        CustomAppSlot { show_in_topbar: false, label: "Terminal".into(), command: "wt.exe".into(), custom_icon: None, icon_only: None },
+        CustomAppSlot { show_in_topbar: false, label: "CMD".into(), command: "cmd.exe".into(), custom_icon: None, icon_only: None },
+        CustomAppSlot { show_in_topbar: false, label: "Explorer".into(), command: "explorer.exe".into(), custom_icon: None, icon_only: None },
+        CustomAppSlot { show_in_topbar: false, label: "Task Mgr".into(), command: "taskmgr.exe".into(), custom_icon: None, icon_only: None },
+        CustomAppSlot { show_in_topbar: false, label: "Calc".into(), command: "calc.exe".into(), custom_icon: None, icon_only: None },
+        CustomAppSlot { show_in_topbar: false, label: "Notepad".into(), command: "notepad.exe".into(), custom_icon: None, icon_only: None },
     ]
 }
 
@@ -776,8 +791,15 @@ mod tests {
             label: "GitHub".into(),
             command: "github.com".into(),
             custom_icon: None,
+            icon_only: None,
         };
         assert_eq!(sl.effective_icon_key().as_deref(), Some("github.com"));
+        assert!(!sl.effective_icon_only(false));
+        assert!(sl.effective_icon_only(true));
+        sl.icon_only = Some(true);
+        assert!(sl.effective_icon_only(false));
+        sl.icon_only = Some(false);
+        assert!(!sl.effective_icon_only(true));
         sl.custom_icon = Some(r"C:\icons\gh.png".into());
         assert_eq!(sl.effective_icon_key().as_deref(), Some(r"C:\icons\gh.png"));
     }

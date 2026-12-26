@@ -14,5 +14,5 @@ pub use settings::{
 };
 pub use theme::{
     DockStyle, GlassMode, GpuPreference, PopoverStyleMode, RimOpticsPreset, RimOpticsScope,
-    SurfaceTheme, ThemePalette,
+    SurfaceTheme, ThemePalette, TopBarOverflowStyle,
 };
