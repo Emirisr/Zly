@@ -297,6 +297,8 @@ impl ZlyApp {
                     let norm = Self::win_rect_norm_for(tb.pos_phys, tb.size_phys, metrics);
                     let t = self.state.start_time.elapsed().as_secs_f32();
                     self.topbar_state.build_scene(
+                        &core.renderer,
+                        &mut self.state.icon_loader,
                         sf,
                         &self.state.settings,
                         norm,

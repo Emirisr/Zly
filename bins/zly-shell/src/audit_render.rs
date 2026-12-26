@@ -167,10 +167,13 @@ pub fn try_run_screenshot_audit(
         }
         let audit_hotkeys = load_hotkeys();
         let audit_slots = load_app_slots();
+        let mut icon_loader = AsyncIconLoader::spawn();
         render_offscreen_png_with(w, h, out_png, |renderer, device, queue| {
             upload_wallpaper_backdrop(renderer, device, queue);
             let mut scene = UiScene::default();
             sw.build_scene(
+                renderer,
+                &mut icon_loader,
                 scale,
                 &settings,
                 &audit_hotkeys,
@@ -466,10 +469,13 @@ pub fn try_run_screenshot_audit(
         };
         tb.hovered = true;
         tb.cursor_log = [log_w - 220.0, 14.0];
+        let mut icon_loader = AsyncIconLoader::spawn();
         render_offscreen_png_with(w, h, out_png, |renderer, device, queue| {
             upload_wallpaper_backdrop(renderer, device, queue);
             let mut scene = UiScene::default();
             tb.build_scene(
+                renderer,
+                &mut icon_loader,
                 scale,
                 &settings,
                 [0.0, 0.0, 1.0, 0.04],

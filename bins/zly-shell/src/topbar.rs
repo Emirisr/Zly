@@ -7,9 +7,10 @@
 //!   Control Center (Appearance & Shell), Notification Center & Safe Quit!
 //! - 100% Unified Global Theme Color (`pal.surface` + `pal.border` + `pal.accent`).
 
-use zly_gpu::{UiQuad, UiScene, UiTextRun, srgb_rgba};
+use zly_gpu::{FULL_CLIP, GlassRenderer, UiQuad, UiScene, UiSprite, UiTextRun, srgb_rgba};
 use zly_win32::{FpsTelemetry, GpuTelemetry, PingTelemetry, SystemHealthMetrics, SystemStatus};
 
+use crate::icons::AsyncIconLoader;
 use crate::storage::{CustomAppSlot, UserSettings};
 use crate::ui_kit::HitBox;
 
@@ -110,8 +111,11 @@ impl TopBarState {
             .map(|r| r.action)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn build_scene(
         &mut self,
+        renderer: &GlassRenderer,
+        icon_loader: &mut AsyncIconLoader,
         scale: f32,
         settings: &UserSettings,
         win_rect_norm: [f32; 4],
@@ -728,12 +732,29 @@ impl TopBarState {
                 if shov { hov_bdr } else { srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 0.45) },
                 1.0 * s, 0.0,
             ));
-            scene.quads.push(UiQuad::glyph(
-                (sr.x + 6.0) * s, (sr.y + 6.5) * s, 13.0 * s, 42,
-                srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.95),
-            ));
+            if let Some(icon_key) = slot.effective_icon_key() {
+                if let Some(atlas_slot) = renderer.get_icon(&icon_key) {
+                    scene.icon_sprites.push(UiSprite {
+                        rect: [(sr.x + 5.5) * s, (sr.y + 5.5) * s, 15.0 * s, 15.0 * s],
+                        uv_rect: atlas_slot.uv_rect,
+                        clip_rect: FULL_CLIP,
+                        params: [3.0 * s, 1.0, 0.0, 0.0],
+                    });
+                } else {
+                    icon_loader.request_icon(&icon_key);
+                    scene.quads.push(UiQuad::glyph(
+                        (sr.x + 6.0) * s, (sr.y + 6.5) * s, 13.0 * s, 42,
+                        srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.95),
+                    ));
+                }
+            } else {
+                scene.quads.push(UiQuad::glyph(
+                    (sr.x + 6.0) * s, (sr.y + 6.5) * s, 13.0 * s, 42,
+                    srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.95),
+                ));
+            }
             scene.texts.push(UiTextRun::single_line(
-                slot.label.clone(), (sr.x + 22.0) * s, 7.6 * s, (sw - 26.0) * s, 11.4 * s, 15.0 * s,
+                slot.label.clone(), (sr.x + 23.5) * s, 7.6 * s, (sw - 27.5) * s, 11.4 * s, 15.0 * s,
                 if shov { TEXT_PRIMARY } else { TEXT_SECONDARY },
             ));
             self.hit_rects.push(sr);

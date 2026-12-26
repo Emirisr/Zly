@@ -11,9 +11,10 @@
 //! - Global Shortcuts page organizes all 40 bindable actions across 5 filter pills with live key-hold
 //!   preview (`Recording: LCtrl + LAlt — release keys to save`) and instant conflict detection!
 
-use zly_gpu::{UiQuad, UiScene, UiTextRun, srgb_rgba};
+use zly_gpu::{FULL_CLIP, GlassRenderer, UiQuad, UiScene, UiSprite, UiTextRun, srgb_rgba};
 use zly_win32::{HotkeyActionId, HotkeyBinding, KeyChord, PingMonitor};
 
+use crate::icons::AsyncIconLoader;
 use crate::storage::{
     ContextMenuScope, CustomAppSlot, DockStyle, PopoverStyleMode, RimOpticsPreset, RimOpticsScope,
     SurfaceTheme, ThemePalette, UserSettings,
@@ -120,12 +121,12 @@ impl ShortcutCategory {
                 HotkeyActionId::SnapWindowLeft,
                 HotkeyActionId::SnapWindowRight,
                 HotkeyActionId::SnapWindowMax,
-                HotkeyActionId::LaunchAppSlot1,
-                HotkeyActionId::LaunchAppSlot2,
-                HotkeyActionId::LaunchAppSlot3,
-                HotkeyActionId::LaunchAppSlot4,
-                HotkeyActionId::LaunchAppSlot5,
-                HotkeyActionId::LaunchAppSlot6,
+                HotkeyActionId::LaunchAppSlot(0),
+                HotkeyActionId::LaunchAppSlot(1),
+                HotkeyActionId::LaunchAppSlot(2),
+                HotkeyActionId::LaunchAppSlot(3),
+                HotkeyActionId::LaunchAppSlot(4),
+                HotkeyActionId::LaunchAppSlot(5),
             ],
         }
     }
@@ -199,6 +200,12 @@ pub enum SettingsSliderKind {
     DockMagSpread,
     #[allow(dead_code)]
     DockMagLift,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotEditField {
+    Label,
+    Command,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -310,9 +317,18 @@ pub enum SettingsWinAction {
     CycleFocusDuration,
     ToggleTopBarTerminal,
     ToggleTopBarKeepAwake,
-    // Custom App Shortcut Modules (0..6)
+    // Unlimited Custom Shortcut Modules (S2: Add/Delete, Browse, URL/Inline Edit, Custom Logo!)
+    AddAppSlotFile,
+    AddAppSlotFolder,
+    AddAppSlotUrl,
     ToggleAppSlotTopBar(usize),
+    #[allow(dead_code)]
     CycleAppSlotPreset(usize),
+    BrowseAppSlotTarget(usize),
+    PickAppSlotLogo(usize),
+    ResetAppSlotLogo(usize),
+    EditAppSlotField(usize, SlotEditField),
+    DeleteAppSlot(usize),
     LaunchAppSlotNow(usize),
     // Clock, Switcher & Bar
     ToggleTopBarSwitcher,
@@ -361,6 +377,9 @@ pub struct SettingsWindowState {
     pub recording_hotkey: Option<HotkeyActionId>,
     pub recording_preview: Option<KeyChord>,
     pub hotkey_warning: Option<String>,
+    pub app_slots_scroll: usize,
+    pub editing_slot: Option<(usize, SlotEditField)>,
+    pub editing_buffer: String,
     pub recycle_bin_hidden: bool,
     pub launch_at_startup: bool,
     pub slider_tracks: Vec<(SettingsSliderKind, [f32; 4])>,
@@ -381,6 +400,9 @@ impl SettingsWindowState {
             recording_hotkey: None,
             recording_preview: None,
             hotkey_warning: None,
+            app_slots_scroll: 0,
+            editing_slot: None,
+            editing_buffer: String::new(),
             recycle_bin_hidden: false,
             launch_at_startup: false,
             slider_tracks: Vec::with_capacity(10),
@@ -449,6 +471,8 @@ impl SettingsWindowState {
     #[allow(clippy::too_many_arguments)]
     pub fn build_scene(
         &mut self,
+        renderer: &GlassRenderer,
+        icon_loader: &mut AsyncIconLoader,
         scale: f32,
         settings: &UserSettings,
         hotkeys: &[HotkeyBinding],
@@ -1478,7 +1502,7 @@ impl SettingsWindowState {
                 );
                 let dev_status = "Clipboard · Color Picker · Focus Timer";
                 let app_cnt = app_slots.iter().filter(|a| a.show_in_topbar).count();
-                let app_status = format!("{app_cnt}/6 custom quick-launch slots on bar");
+                let app_status = format!("{app_cnt}/{} custom shortcuts on bar (unlimited)", app_slots.len());
                 let clk_status = if settings.clock_24h { "24h Clock · Date · Battery · Switcher" } else { "12h Clock · Date · Battery · Switcher" };
 
                 let cards: [(ModuleSubPage, u32, &str, &str); 8] = [
@@ -1501,7 +1525,24 @@ impl SettingsWindowState {
                 }
             }
             SettingsSection::ModuleDetail(sub) => {
-                self.build_module_detail(scene, s, pal, card_a, bdr, settings, hotkeys, app_slots, sub, cx, y0, cw, half, col_gap);
+                self.build_module_detail(
+                    renderer,
+                    icon_loader,
+                    scene,
+                    s,
+                    pal,
+                    card_a,
+                    bdr,
+                    settings,
+                    hotkeys,
+                    app_slots,
+                    sub,
+                    cx,
+                    y0,
+                    cw,
+                    half,
+                    col_gap,
+                );
             }
             SettingsSection::Shortcuts => {
                 self.build_shortcuts_page(scene, s, pal, card_a, bdr, hotkeys, cx, y0, cw, half, col_gap);
@@ -1658,6 +1699,8 @@ impl SettingsWindowState {
     #[allow(clippy::too_many_arguments)]
     fn build_module_detail(
         &mut self,
+        renderer: &GlassRenderer,
+        icon_loader: &mut AsyncIconLoader,
         scene: &mut UiScene,
         s: f32,
         pal: ThemePalette,
@@ -1887,62 +1930,245 @@ impl SettingsWindowState {
                 );
             }
             ModuleSubPage::AppShortcuts => {
-                self.draw_section_lbl(scene, s, cx, y, "6 CUSTOMIZABLE QUICK-LAUNCH TOP BAR MODULES + GLOBAL SHORTCUTS");
-                y += 18.0;
-                let slot_actions = [
-                    HotkeyActionId::LaunchAppSlot1,
-                    HotkeyActionId::LaunchAppSlot2,
-                    HotkeyActionId::LaunchAppSlot3,
-                    HotkeyActionId::LaunchAppSlot4,
-                    HotkeyActionId::LaunchAppSlot5,
-                    HotkeyActionId::LaunchAppSlot6,
-                ];
-                for idx in 0..app_slots.len().min(6) {
+                // Top action toolbar: unlimited apps, files, folders, URLs + custom logos!
+                self.draw_action_btn(
+                    scene, s, pal, card_a, bdr, cx, y, 148.0, 30.0,
+                    "+ Add App / File...", SettingsWinAction::AddAppSlotFile,
+                );
+                self.draw_action_btn(
+                    scene, s, pal, card_a, bdr, cx + 156.0, y, 130.0, 30.0,
+                    "+ Add Folder...", SettingsWinAction::AddAppSlotFolder,
+                );
+                self.draw_action_btn(
+                    scene, s, pal, card_a, bdr, cx + 294.0, y, 152.0, 30.0,
+                    "+ Add URL / Custom", SettingsWinAction::AddAppSlotUrl,
+                );
+
+                let visible_rows = 6usize;
+                let max_scroll = app_slots.len().saturating_sub(visible_rows);
+                if self.app_slots_scroll > max_scroll {
+                    self.app_slots_scroll = max_scroll;
+                }
+                let status_txt = if app_slots.len() > visible_rows {
+                    format!(
+                        "{}–{} of {} · Scroll",
+                        self.app_slots_scroll + 1,
+                        (self.app_slots_scroll + visible_rows).min(app_slots.len()),
+                        app_slots.len()
+                    )
+                } else {
+                    format!("{} shortcuts · Click text to edit", app_slots.len())
+                };
+                scene.texts.push(
+                    UiTextRun::single_line(
+                        status_txt,
+                        (cx + 452.0) * s, (y + 7.5) * s, (cw - 452.0) * s,
+                        10.6 * s, 14.0 * s, TEXT_SECONDARY,
+                    )
+                    .right(),
+                );
+                y += 38.0;
+
+                if app_slots.is_empty() {
+                    scene.texts.push(UiTextRun::single_line(
+                        "No shortcut modules yet. Add any .exe, file, folder, or website URL above.".to_owned(),
+                        cx * s, (y + 12.0) * s, cw * s, 11.6 * s, 16.0 * s, TEXT_SECONDARY,
+                    ));
+                }
+
+                let end = (self.app_slots_scroll + visible_rows).min(app_slots.len());
+                for idx in self.app_slots_scroll..end {
                     let sl = &app_slots[idx];
-                    let rh = 68.0;
+                    let rh = 76.0;
                     scene.quads.push(UiQuad::squircle(
                         cx * s, y * s, cw * s, rh * s, 8.0 * s,
                         srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a), bdr, 1.0 * s, 0.0,
                     ));
+
+                    // 1. Live Auto-Detected / Favicon / Custom Logo Tile (Click to pick custom logo; right-click resets!)
+                    let icon_hit = SettingsHit {
+                        x: cx + 10.0, y: y + 16.0, w: 44.0, h: 44.0,
+                        action: SettingsWinAction::PickAppSlotLogo(idx),
+                    };
+                    let icon_hov = self.hovered && icon_hit.contains(self.cursor_log[0], self.cursor_log[1]);
+                    scene.quads.push(UiQuad::squircle(
+                        icon_hit.x * s, icon_hit.y * s, icon_hit.w * s, icon_hit.h * s, 9.0 * s,
+                        if icon_hov {
+                            srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], 0.92)
+                        } else {
+                            srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 0.88)
+                        },
+                        if sl.custom_icon.is_some() {
+                            srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.72)
+                        } else {
+                            bdr
+                        },
+                        1.0 * s, 0.0,
+                    ));
+                    if let Some(icon_key) = sl.effective_icon_key() {
+                        if let Some(atlas_slot) = renderer.get_icon(&icon_key) {
+                            scene.icon_sprites.push(UiSprite {
+                                rect: [
+                                    (icon_hit.x + 6.0) * s,
+                                    (icon_hit.y + 6.0) * s,
+                                    32.0 * s,
+                                    32.0 * s,
+                                ],
+                                uv_rect: atlas_slot.uv_rect,
+                                clip_rect: FULL_CLIP,
+                                params: [6.0 * s, 1.0, 0.0, 0.0],
+                            });
+                        } else {
+                            icon_loader.request_icon(&icon_key);
+                            scene.quads.push(UiQuad::glyph(
+                                (icon_hit.x + 13.0) * s, (icon_hit.y + 13.0) * s, 18.0 * s, 42,
+                                srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.90),
+                            ));
+                        }
+                    } else {
+                        scene.quads.push(UiQuad::glyph(
+                            (icon_hit.x + 13.0) * s, (icon_hit.y + 13.0) * s, 18.0 * s, 42,
+                            srgb_rgba(0x84, 0x84, 0x8E, 0.90),
+                        ));
+                    }
+                    self.hits.push(icon_hit);
+
+                    // 2. Inline-Editable Label Field (top-left)
+                    let edit_lbl = self.editing_slot == Some((idx, SlotEditField::Label));
+                    let lbl_hit = SettingsHit {
+                        x: cx + 62.0, y: y + 8.0, w: 190.0, h: 26.0,
+                        action: SettingsWinAction::EditAppSlotField(idx, SlotEditField::Label),
+                    };
+                    let lbl_hov = self.hovered && lbl_hit.contains(self.cursor_log[0], self.cursor_log[1]);
+                    scene.quads.push(UiQuad::squircle(
+                        lbl_hit.x * s, lbl_hit.y * s, lbl_hit.w * s, lbl_hit.h * s, 5.0 * s,
+                        if edit_lbl {
+                            srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 0.98)
+                        } else if lbl_hov {
+                            srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], 0.55)
+                        } else {
+                            srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 0.52)
+                        },
+                        if edit_lbl {
+                            srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.92)
+                        } else {
+                            bdr
+                        },
+                        1.0 * s, 0.0,
+                    ));
+                    let lbl_display = if edit_lbl {
+                        format!("{}|", self.editing_buffer)
+                    } else if sl.label.is_empty() {
+                        "Name...".to_owned()
+                    } else {
+                        sl.label.clone()
+                    };
                     scene.texts.push(
                         UiTextRun::single_line(
-                            format!("Slot {} · {}", idx + 1, sl.label),
-                            (cx + 12.0) * s, (y + 8.0) * s, 190.0 * s, 12.5 * s, 17.0 * s, TEXT_PRIMARY,
+                            lbl_display,
+                            (lbl_hit.x + 8.0) * s, (lbl_hit.y + 5.0) * s, (lbl_hit.w - 16.0) * s,
+                            12.0 * s, 16.0 * s,
+                            if !edit_lbl && sl.label.is_empty() { TEXT_SECONDARY } else { TEXT_PRIMARY },
                         )
                         .bold(),
                     );
-                    scene.texts.push(UiTextRun::single_line(
-                        format!("Command: {}", sl.command),
-                        (cx + 12.0) * s, (y + 29.0) * s, 210.0 * s, 10.8 * s, 14.0 * s, TEXT_SECONDARY,
+                    self.hits.push(lbl_hit);
+
+                    // 3. Inline-Editable Command / Path / URL Field (bottom-left)
+                    let edit_cmd = self.editing_slot == Some((idx, SlotEditField::Command));
+                    let cmd_hit = SettingsHit {
+                        x: cx + 62.0, y: y + 40.0, w: 278.0, h: 26.0,
+                        action: SettingsWinAction::EditAppSlotField(idx, SlotEditField::Command),
+                    };
+                    let cmd_hov = self.hovered && cmd_hit.contains(self.cursor_log[0], self.cursor_log[1]);
+                    scene.quads.push(UiQuad::squircle(
+                        cmd_hit.x * s, cmd_hit.y * s, cmd_hit.w * s, cmd_hit.h * s, 5.0 * s,
+                        if edit_cmd {
+                            srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 0.98)
+                        } else if cmd_hov {
+                            srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], 0.55)
+                        } else {
+                            srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 0.52)
+                        },
+                        if edit_cmd {
+                            srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.92)
+                        } else {
+                            bdr
+                        },
+                        1.0 * s, 0.0,
                     ));
+                    let cmd_display = if edit_cmd {
+                        format!("{}|", self.editing_buffer)
+                    } else if sl.command.is_empty() {
+                        "Type URL, path, or .exe (Ctrl+V)...".to_owned()
+                    } else {
+                        sl.command.clone()
+                    };
+                    scene.texts.push(UiTextRun::single_line(
+                        cmd_display,
+                        (cmd_hit.x + 8.0) * s, (cmd_hit.y + 6.0) * s, (cmd_hit.w - 16.0) * s,
+                        10.8 * s, 14.0 * s,
+                        if edit_cmd { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                    ));
+                    self.hits.push(cmd_hit);
 
-                    // Top Bar Toggle pill
-                    let tb_lbl = if sl.show_in_topbar { "On Top Bar" } else { "Top Bar: Off" };
-                    self.draw_small_pill(scene, s, pal, bdr, cx + 228.0, y + 19.0, 92.0, 28.0, tb_lbl, sl.show_in_topbar, SettingsWinAction::ToggleAppSlotTopBar(idx));
+                    // 4. Top-Right Row Controls: On Bar | Browse | Logo | Run | [Auto] | Delete
+                    let tb_lbl = if sl.show_in_topbar { "On Bar" } else { "Bar: Off" };
+                    self.draw_small_pill(
+                        scene, s, pal, bdr, cx + 260.0, y + 8.0, 80.0, 26.0,
+                        tb_lbl, sl.show_in_topbar, SettingsWinAction::ToggleAppSlotTopBar(idx),
+                    );
+                    self.draw_small_pill(
+                        scene, s, pal, bdr, cx + 346.0, y + 8.0, 68.0, 26.0,
+                        "Browse", false, SettingsWinAction::BrowseAppSlotTarget(idx),
+                    );
+                    let logo_lbl = if sl.custom_icon.is_some() { "Logo *" } else { "Logo" };
+                    self.draw_small_pill(
+                        scene, s, pal, bdr, cx + 420.0, y + 8.0, 66.0, 26.0,
+                        logo_lbl, sl.custom_icon.is_some(), SettingsWinAction::PickAppSlotLogo(idx),
+                    );
+                    self.draw_small_pill(
+                        scene, s, pal, bdr, cx + 492.0, y + 8.0, 48.0, 26.0,
+                        "Run", false, SettingsWinAction::LaunchAppSlotNow(idx),
+                    );
+                    if sl.custom_icon.is_some() {
+                        self.draw_small_pill(
+                            scene, s, pal, bdr, cx + 546.0, y + 8.0, 44.0, 26.0,
+                            "Auto", false, SettingsWinAction::ResetAppSlotLogo(idx),
+                        );
+                    }
+                    let del_hit = SettingsHit {
+                        x: cx + cw - 30.0, y: y + 8.0, w: 22.0, h: 26.0,
+                        action: SettingsWinAction::DeleteAppSlot(idx),
+                    };
+                    let del_hov = self.hovered && del_hit.contains(self.cursor_log[0], self.cursor_log[1]);
+                    scene.quads.push(UiQuad::glyph(
+                        (del_hit.x + 6.0) * s, (del_hit.y + 8.0) * s, 10.0 * s, 8,
+                        if del_hov { srgb_rgba(0xF8, 0x71, 0x71, 1.0) } else { srgb_rgba(0x84, 0x84, 0x8E, 0.90) },
+                    ));
+                    self.hits.push(del_hit);
 
-                    // Cycle App Preset button
-                    self.draw_small_pill(scene, s, pal, bdr, cx + 328.0, y + 19.0, 96.0, 28.0, "Change App", false, SettingsWinAction::CycleAppSlotPreset(idx));
-
-                    // Launch test button
-                    self.draw_small_pill(scene, s, pal, bdr, cx + 432.0, y + 19.0, 56.0, 28.0, "Run", false, SettingsWinAction::LaunchAppSlotNow(idx));
-
-                    // Inline Hotkey Recorder Badge
-                    let act = slot_actions[idx];
+                    // 5. Bottom-Right Unlimited Global Hotkey Recorder Badge
+                    let act = HotkeyActionId::LaunchAppSlot(idx as u16);
                     let is_rec = self.recording_hotkey == Some(act);
                     let cur_txt = if is_rec {
                         self.recording_preview
                             .as_ref()
                             .filter(|c| !c.is_empty())
                             .map(|c| c.format_human())
-                            .unwrap_or_else(|| "Press keys...".into())
+                            .unwrap_or_else(|| "Press keys, then click...".into())
                     } else {
                         hotkeys
                             .iter()
                             .find(|b| b.action == act)
                             .map(|b| b.chord.format_human())
-                            .unwrap_or_else(|| "Unassigned".into())
+                            .unwrap_or_else(|| "Unassigned (Click to bind)".into())
                     };
-                    self.draw_small_pill(scene, s, pal, bdr, cx + 496.0, y + 19.0, cw - 506.0, 28.0, &cur_txt, is_rec, SettingsWinAction::StartRecordHotkey(act));
+                    self.draw_small_pill(
+                        scene, s, pal, bdr, cx + 346.0, y + 40.0, cw - 356.0, 26.0,
+                        &cur_txt, is_rec, SettingsWinAction::StartRecordHotkey(act),
+                    );
+
                     y += rh + 8.0;
                 }
             }
@@ -2100,7 +2326,7 @@ impl SettingsWindowState {
             let badge_w = if is_assigned { 104.0 } else { 122.0 };
             let label_w = half - badge_w - 30.0;
             scene.texts.push(UiTextRun::single_line(
-                act.label().to_owned(), (rx + 10.0) * s, (ry + 11.0) * s, label_w * s,
+                act.label().into_owned(), (rx + 10.0) * s, (ry + 11.0) * s, label_w * s,
                 11.4 * s, 15.0 * s, TEXT_PRIMARY,
             ));
 

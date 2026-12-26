@@ -10,7 +10,7 @@ pub use persistence::{
 };
 pub use settings::{
     ContextMenuScope, CustomAppSlot, CustomContextMenuItem, DesktopMenuConfig, PlaceKind,
-    SavedPlace, SettingsSaveScheduler, UserSettings, cycle_app_slot_preset,
+    SavedPlace, SettingsSaveScheduler, UserSettings, cycle_app_slot_preset, detect_web_url,
 };
 pub use theme::{
     DockStyle, GlassMode, GpuPreference, PopoverStyleMode, RimOpticsPreset, RimOpticsScope,

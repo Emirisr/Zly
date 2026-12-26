@@ -696,6 +696,8 @@ impl ZlyApp {
 
         let tb_norm = Self::win_rect_norm_for(tb_bundle.pos_phys, tb_bundle.size_phys, metrics);
         self.topbar_state.build_scene(
+            &core.renderer,
+            &mut self.state.icon_loader,
             sf,
             &self.state.settings,
             tb_norm,

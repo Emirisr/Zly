@@ -470,25 +470,34 @@ pub fn save_settings(s: &UserSettings) {
     let _ = fs::write(dir.join("settings.txt"), body);
 }
 pub fn load_app_slots() -> Vec<CustomAppSlot> {
-    let mut slots = default_app_slots();
     let path = config_dir().join("app_slots.txt");
     let Ok(content) = fs::read_to_string(path) else {
-        return slots;
+        return default_app_slots();
     };
-    for (idx, line) in content.lines().enumerate() {
-        if idx >= slots.len() {
-            break;
+    let mut slots = Vec::new();
+    for line in content.lines() {
+        if line.trim().is_empty() {
+            continue;
         }
         let parts: Vec<&str> = line.split('|').collect();
         if parts.len() >= 3 {
-            slots[idx] = CustomAppSlot {
+            let custom_icon = parts
+                .get(3)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            slots.push(CustomAppSlot {
                 show_in_topbar: parts[0].trim() == "1",
                 label: parts[1].trim().to_owned(),
                 command: parts[2].trim().to_owned(),
-            };
+                custom_icon,
+            });
         }
     }
-    slots
+    if slots.is_empty() {
+        default_app_slots()
+    } else {
+        slots
+    }
 }
 
 pub fn save_app_slots(slots: &[CustomAppSlot]) {
@@ -496,11 +505,19 @@ pub fn save_app_slots(slots: &[CustomAppSlot]) {
     let _ = fs::create_dir_all(&dir);
     let mut out = String::new();
     for sl in slots {
+        let lbl = sl.label.replace('|', " ");
+        let cmd = sl.command.replace('|', "");
+        let ico = sl
+            .custom_icon
+            .as_deref()
+            .unwrap_or("")
+            .replace('|', "");
         out.push_str(&format!(
-            "{}|{}|{}\n",
+            "{}|{}|{}|{}\n",
             if sl.show_in_topbar { 1 } else { 0 },
-            sl.label,
-            sl.command
+            lbl,
+            cmd,
+            ico,
         ));
     }
     let _ = fs::write(dir.join("app_slots.txt"), out);
@@ -524,8 +541,11 @@ pub fn load_hotkeys() -> Vec<HotkeyBinding> {
     for line in content.lines() {
         if let Some((k, v)) = line.split_once('=') {
             let k = k.trim();
-            if let Some(b) = bindings.iter_mut().find(|b| b.action.key_name() == k) {
-                b.chord = KeyChord::deserialize(v.trim());
+            let chord = KeyChord::deserialize(v.trim());
+            if let Some(b) = bindings.iter_mut().find(|b| b.action.key_name().as_ref() == k) {
+                b.chord = chord;
+            } else if let Some(action) = HotkeyActionId::from_key_name(k) {
+                bindings.push(HotkeyBinding { action, chord });
             }
         }
     }

@@ -50,6 +50,10 @@ impl WindowSlot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FilePickerTarget {
     DesktopMenuCustomItem,
+    AddAppSlotFile,
+    AddAppSlotFolder,
+    ReplaceAppSlotTarget(usize),
+    PickAppSlotCustomLogo(usize),
 }
 
 #[derive(Debug, Clone)]

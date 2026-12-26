@@ -479,21 +479,21 @@ impl ZlyApp {
         let Some(slot) = self.app_slots.get(idx) else {
             return;
         };
-        let cmd = slot.command.trim();
-        if cmd.is_empty() {
+        let raw_cmd = slot.command.trim().to_owned();
+        if raw_cmd.is_empty() {
             return;
         }
-        if cmd.contains(':') && !cmd.contains('\\') {
-            let _ = std::process::Command::new("cmd.exe")
-                .args(["/C", "start", "", cmd])
-                .spawn();
-        } else {
-            let _ = std::process::Command::new(cmd).spawn().or_else(|_| {
-                std::process::Command::new("cmd.exe")
-                    .args(["/C", "start", "", cmd])
-                    .spawn()
-            });
-        }
+        let launch_target = crate::storage::detect_web_url(&raw_cmd).unwrap_or(raw_cmd);
+        std::thread::spawn(move || {
+            Win32Platform::init_com_thread();
+            if Win32Platform.open_path(Path::new(&launch_target)).is_err() {
+                let _ = std::process::Command::new(&launch_target).spawn().or_else(|_| {
+                    std::process::Command::new("cmd.exe")
+                        .args(["/C", "start", "", &launch_target])
+                        .spawn()
+                });
+            }
+        });
     }
 
     pub(crate) fn adjust_volume_step(&mut self, delta_sign: i8) {

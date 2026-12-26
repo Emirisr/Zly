@@ -167,12 +167,7 @@ impl ZlyApp {
                         Win32Shell::snap_window(self.last_external_fg_hwnd, WindowSnapMode::Maximize, 8);
                     }
                 }
-                HotkeyActionId::LaunchAppSlot1 => self.launch_app_slot(0),
-                HotkeyActionId::LaunchAppSlot2 => self.launch_app_slot(1),
-                HotkeyActionId::LaunchAppSlot3 => self.launch_app_slot(2),
-                HotkeyActionId::LaunchAppSlot4 => self.launch_app_slot(3),
-                HotkeyActionId::LaunchAppSlot5 => self.launch_app_slot(4),
-                HotkeyActionId::LaunchAppSlot6 => self.launch_app_slot(5),
+                HotkeyActionId::LaunchAppSlot(idx) => self.launch_app_slot(idx as usize),
             },
             ZlyUserEvent::ChordPreview(chord) => {
                 if self.settings_win_state.recording_hotkey.is_some() {
@@ -200,15 +195,16 @@ impl ZlyApp {
                 }
             }
             ZlyUserEvent::FilePicked { target, path } => {
+                use crate::window_host::FilePickerTarget;
+                let auto_label = path
+                    .file_stem()
+                    .or_else(|| path.file_name())
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Shortcut".to_owned());
+                let path_str = path.to_string_lossy().into_owned();
                 match target {
-                    crate::window_host::FilePickerTarget::DesktopMenuCustomItem => {
-                        let label = path
-                            .file_stem()
-                            .or_else(|| path.file_name())
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| "Custom Action".to_owned());
-                        let command = path.to_string_lossy().into_owned();
+                    FilePickerTarget::DesktopMenuCustomItem => {
                         let scope = if path.is_dir() {
                             crate::storage::ContextMenuScope::EmptyDesktop
                         } else {
@@ -216,8 +212,8 @@ impl ZlyApp {
                         };
                         self.state.settings.desktop_menu.custom_items.push(
                             crate::storage::CustomContextMenuItem {
-                                label,
-                                command,
+                                label: auto_label,
+                                command: path_str,
                                 args: String::new(),
                                 scope,
                             },
@@ -226,6 +222,43 @@ impl ZlyApp {
                             &self.state.settings.desktop_menu,
                         );
                         self.mark_all_dirty();
+                    }
+                    FilePickerTarget::AddAppSlotFile | FilePickerTarget::AddAppSlotFolder => {
+                        self.state.icon_loader.request_icon(&path_str);
+                        self.app_slots.push(crate::storage::CustomAppSlot {
+                            show_in_topbar: true,
+                            label: auto_label,
+                            command: path_str,
+                            custom_icon: None,
+                        });
+                        save_app_slots(&self.app_slots);
+                        self.topbar_state.app_slots = self.app_slots.clone();
+                        self.settings_win_state.app_slots_scroll =
+                            self.app_slots.len().saturating_sub(6);
+                        self.mark_all_dirty();
+                    }
+                    FilePickerTarget::ReplaceAppSlotTarget(idx) => {
+                        if let Some(sl) = self.app_slots.get_mut(idx) {
+                            sl.command = path_str.clone();
+                            sl.label = auto_label;
+                            if let Some(key) = sl.effective_icon_key() {
+                                self.state.icon_loader.invalidate_icon(&key);
+                                self.state.icon_loader.request_icon(&key);
+                            }
+                            save_app_slots(&self.app_slots);
+                            self.topbar_state.app_slots = self.app_slots.clone();
+                            self.mark_all_dirty();
+                        }
+                    }
+                    FilePickerTarget::PickAppSlotCustomLogo(idx) => {
+                        if let Some(sl) = self.app_slots.get_mut(idx) {
+                            self.state.icon_loader.invalidate_icon(&path_str);
+                            self.state.icon_loader.request_icon(&path_str);
+                            sl.custom_icon = Some(path_str);
+                            save_app_slots(&self.app_slots);
+                            self.topbar_state.app_slots = self.app_slots.clone();
+                            self.mark_all_dirty();
+                        }
                     }
                 }
             }
@@ -762,6 +795,8 @@ impl ZlyApp {
             uploaded_icons = self.state.pump_icons(&mut core.renderer, &core.queue);
             if uploaded_icons {
                 self.dock_dirty = true;
+                self.topbar_dirty = true;
+                self.settings_win_dirty = true;
                 self.switcher_dirty = true;
                 self.audio_pop_dirty = true;
                 self.notif_dirty = true;

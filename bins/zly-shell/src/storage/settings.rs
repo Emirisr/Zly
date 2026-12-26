@@ -540,11 +540,66 @@ pub struct SavedPlace {
 }
 
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustomAppSlot {
     pub show_in_topbar: bool,
     pub label: String,
     pub command: String,
+    /// Optional user-selected custom logo image/icon path (PNG/JPG/WEBP/BMP/ICO/EXE).
+    /// When `None`, Zly automatically extracts the native file/exe/folder icon or website favicon!
+    pub custom_icon: Option<String>,
+}
+
+impl CustomAppSlot {
+    /// Returns the active icon lookup key for `GlassRenderer` / `AsyncIconLoader`:
+    /// user's manual custom logo override takes priority over auto-resolved `command` icon/favicon!
+    pub fn effective_icon_key(&self) -> Option<String> {
+        if let Some(ref custom) = self.custom_icon {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        let cmd = self.command.trim();
+        if cmd.is_empty() {
+            None
+        } else {
+            Some(cmd.to_owned())
+        }
+    }
+}
+
+/// Detects whether a shortcut target looks like a web URL or bare domain (e.g. `youtube.com`, `https://github.com`).
+/// Returns `Some(normalized_url)` with `https://` prefix if it's a web URL, else `None`.
+pub fn detect_web_url(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() || t.contains(' ') {
+        return None;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Some(t.to_owned());
+    }
+    if lower.starts_with("www.") {
+        return Some(format!("https://{t}"));
+    }
+    // Bare domain like `github.com`, `youtube.com/watch?...` — never confuse with `.exe`/`.lnk`/local paths!
+    if !t.contains('\\') && !t.contains(':') && !std::path::Path::new(t).exists() {
+        let host = t.split('/').next().unwrap_or("");
+        if let Some((_, tld)) = host.rsplit_once('.')
+            && tld.len() >= 2
+            && tld.len() <= 8
+            && tld.chars().all(|c| c.is_ascii_alphabetic())
+            && !matches!(
+                tld.to_ascii_lowercase().as_str(),
+                "exe" | "lnk" | "bat" | "cmd" | "msi" | "ps1" | "txt" | "pdf" | "png" | "jpg"
+                    | "jpeg" | "ico" | "webp" | "zip" | "rar" | "dll" | "rs" | "py" | "js" | "ts"
+            )
+        {
+            return Some(format!("https://{t}"));
+        }
+    }
+    None
 }
 
 pub const APP_SLOT_PRESETS: [(&str, &str); 10] = [
@@ -562,15 +617,14 @@ pub const APP_SLOT_PRESETS: [(&str, &str); 10] = [
 
 pub fn default_app_slots() -> Vec<CustomAppSlot> {
     vec![
-        CustomAppSlot { show_in_topbar: false, label: "Terminal".into(), command: "wt.exe".into() },
-        CustomAppSlot { show_in_topbar: false, label: "CMD".into(), command: "cmd.exe".into() },
-        CustomAppSlot { show_in_topbar: false, label: "Explorer".into(), command: "explorer.exe".into() },
-        CustomAppSlot { show_in_topbar: false, label: "Task Mgr".into(), command: "taskmgr.exe".into() },
-        CustomAppSlot { show_in_topbar: false, label: "Calc".into(), command: "calc.exe".into() },
-        CustomAppSlot { show_in_topbar: false, label: "Notepad".into(), command: "notepad.exe".into() },
+        CustomAppSlot { show_in_topbar: false, label: "Terminal".into(), command: "wt.exe".into(), custom_icon: None },
+        CustomAppSlot { show_in_topbar: false, label: "CMD".into(), command: "cmd.exe".into(), custom_icon: None },
+        CustomAppSlot { show_in_topbar: false, label: "Explorer".into(), command: "explorer.exe".into(), custom_icon: None },
+        CustomAppSlot { show_in_topbar: false, label: "Task Mgr".into(), command: "taskmgr.exe".into(), custom_icon: None },
+        CustomAppSlot { show_in_topbar: false, label: "Calc".into(), command: "calc.exe".into(), custom_icon: None },
+        CustomAppSlot { show_in_topbar: false, label: "Notepad".into(), command: "notepad.exe".into(), custom_icon: None },
     ]
 }
-
 
 pub fn cycle_app_slot_preset(slot: &mut CustomAppSlot) {
     let cur = APP_SLOT_PRESETS
@@ -580,6 +634,7 @@ pub fn cycle_app_slot_preset(slot: &mut CustomAppSlot) {
     let (lbl, cmd) = APP_SLOT_PRESETS[(cur + 1) % APP_SLOT_PRESETS.len()];
     slot.label = lbl.to_owned();
     slot.command = cmd.to_owned();
+    slot.custom_icon = None;
 }
 
 
@@ -701,5 +756,29 @@ mod tests {
         s.popover_theme = Some(SurfaceTheme::VoidOled);
         assert_eq!(s.popover_palette().canvas, [0, 0, 0]);
         assert_ne!(s.popover_palette().surface, s.palette().surface);
+    }
+
+    #[test]
+    fn url_detection_and_custom_slot_icon_priority_work() {
+        assert_eq!(
+            detect_web_url("https://github.com/Emirisr"),
+            Some("https://github.com/Emirisr".to_owned())
+        );
+        assert_eq!(
+            detect_web_url("youtube.com"),
+            Some("https://youtube.com".to_owned())
+        );
+        assert_eq!(detect_web_url("wt.exe"), None);
+        assert_eq!(detect_web_url(r"C:\Tools\app.exe"), None);
+
+        let mut sl = CustomAppSlot {
+            show_in_topbar: true,
+            label: "GitHub".into(),
+            command: "github.com".into(),
+            custom_icon: None,
+        };
+        assert_eq!(sl.effective_icon_key().as_deref(), Some("github.com"));
+        sl.custom_icon = Some(r"C:\icons\gh.png".into());
+        assert_eq!(sl.effective_icon_key().as_deref(), Some(r"C:\icons\gh.png"));
     }
 }
