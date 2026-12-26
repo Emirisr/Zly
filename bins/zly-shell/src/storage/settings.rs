@@ -52,6 +52,12 @@ pub struct UserSettings {
     /// blends a seamless app-color-matched Liquid Glass shelf at the bottom so bright wallpaper
     /// never clashes under dark apps!
     pub dock_app_harmony: bool,
+    /// Customizable opacity (`0..=100`, default `94`) for the Adaptive App Harmony shelf:
+    /// `100` = solid matte (zero wallpaper bleed), `50` = soft wallpaper peek, `0` = shelf hidden.
+    pub dock_harmony_opacity: u8,
+    /// When `true` (H2), samples live Dual-Kawase blurred wallpaper behind the Harmony shelf when
+    /// opacity < 100%; when `false` (H1 default), uses pure clean alpha transparency.
+    pub dock_harmony_blur: bool,
     /// Bottom air gap between Dock and monitor bottom edge in logical px (`0..=40`, default `2`).
     pub dock_bottom_gap: u8,
     /// Horizontal gap between Dock icons in logical px (`0..=28`, default `8`).
@@ -209,6 +215,8 @@ impl Default for UserSettings {
             dock_theme: SurfaceTheme::AegisCarbon,
             dock_style: DockStyle::FloatingPill,
             dock_app_harmony: true,
+            dock_harmony_opacity: 94,
+            dock_harmony_blur: false,
             dock_bottom_gap: 2,
             dock_icon_spacing: 8,
             dock_capsule_height: 54,

@@ -199,6 +199,25 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(lin_to_srgb(bg), 1.0);
     }
 
+    // --- Kind 46: Adaptive App Harmony Frosted Live-Blur Shelf (H2 customizable mode) ---
+    if (kind == 46) {
+        let vp = max(globals.viewport, vec2<f32>(1.0, 1.0));
+        let local_uv = clamp(in.screen_pos / vp, vec2<f32>(0.0), vec2<f32>(1.0));
+        let base_uv = clamp(
+            globals.win_rect_norm.xy + local_uv * globals.win_rect_norm.zw,
+            vec2<f32>(0.002),
+            vec2<f32>(0.998),
+        );
+        let raw_bg = textureSample(backdrop_tex, backdrop_sampler, base_uv).rgb;
+        // Gently desaturate dark frosted glass so vivid wallpaper never clashes under dark apps.
+        let lum = dot(raw_bg, vec3<f32>(0.299, 0.587, 0.114));
+        let calm_bg = mix(vec3<f32>(lum), raw_bg, 0.55) * 0.72;
+        let tint_opacity = clamp(glass_strength, 0.0, 1.0);
+        let blended = mix(calm_bg, in.fill_color.rgb, tint_opacity);
+        let final_a = clamp(in.fill_color.a, 0.0, 1.0) * win_alpha;
+        return vec4<f32>(lin_to_srgb(blended), final_a);
+    }
+
     // --- Kind 0 (Squircle), Kind 22 (3D Glass Capsule), Kind 44 (Horiz Grad), Kind 45 (Flat TopBar-Matched Panel) ---
     if (kind == 0 || kind == 22 || kind == 44 || kind == 45) {
         let is_capsule = (kind == 22);

@@ -109,6 +109,28 @@ impl UiQuad {
         }
     }
 
+    /// Adaptive App Harmony frosted glass shelf (`kind = 46`):
+    /// Blends the Dual-Kawase blurred `backdrop_tex` with the app-matched `fill` tone using
+    /// `opacity` (`0.0..=1.0`, stored in `params.w`) and overall fade `fill[3]` (`hmix`).
+    #[inline]
+    pub fn frosted_harmony_shelf(
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        fill: [f32; 4],
+        opacity: f32,
+    ) -> Self {
+        Self {
+            rect: [x, y, w, h],
+            fill_color: fill,
+            fill_color_b: fill,
+            border_color: [0.0; 4],
+            params: [0.0, 0.0, 46.0, opacity.clamp(0.0, 1.0)],
+            clip_rect: FULL_CLIP,
+        }
+    }
+
     /// Applies a smooth top-to-bottom vertical GPU color gradient (`fill_color` -> `bottom`).
     #[inline]
     pub fn with_v_gradient(mut self, bottom: [f32; 4]) -> Self {

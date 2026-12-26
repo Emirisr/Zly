@@ -157,6 +157,10 @@ impl ZlyApp {
                 self.state.settings.dock_mag_spread = (10.0 + f * 90.0).round() as u8;
                 self.dock_state.trigger_settings_preview();
             }
+            SettingsSliderKind::DockHarmonyOpacity => {
+                self.state.settings.dock_harmony_opacity = (f * 100.0).round() as u8;
+                self.dock_hit_region = None;
+            }
             SettingsSliderKind::DockMagLift => {
                 self.state.settings.dock_mag_lift = (f * 20.0).round() as u8;
                 self.dock_state.trigger_settings_preview();
@@ -590,6 +594,13 @@ impl ZlyApp {
                             save_settings(&self.state.settings);
                             self.sync_dock_window_bounds();
                             self.dock_hit_region = None;
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleDockHarmonyBlur => {
+                            self.state.settings.dock_harmony_blur =
+                                !self.state.settings.dock_harmony_blur;
+                            save_settings(&self.state.settings);
+                            self.state.sync_backdrop_worker();
                             self.mark_all_dirty();
                         }
                         SettingsWinAction::ToggleSquircleIcons => {

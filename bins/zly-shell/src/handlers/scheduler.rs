@@ -483,6 +483,7 @@ impl ZlyApp {
                 || self.dock_state.press_depths.iter().any(|&v| v > 0.003)
                 || self.dock_state.press_pops.iter().any(|&v| v > 0.001)
                 || self.dock_state.visual_offset_x.iter().any(|&v| v.abs() > 0.12)
+                || self.dock_state.is_presence_animating()
                 || self.dock_state.preview_timer > 0.001;
             let desired_rgn: Option<([i32; 4], i32)> = if !self.external_drag_lock
                 && (self.dock_state.hovered || scales_active)

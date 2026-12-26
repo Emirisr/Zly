@@ -91,6 +91,10 @@ pub fn load_settings() -> UserSettings {
                     s.dock_style = DockStyle::from_u8(v.trim().parse().unwrap_or(0))
                 }
                 "dock_app_harmony" => s.dock_app_harmony = b,
+                "dock_harmony_opacity" => {
+                    s.dock_harmony_opacity = v.trim().parse::<u8>().unwrap_or(94).min(100)
+                }
+                "dock_harmony_blur" => s.dock_harmony_blur = b,
                 "dock_full_width" if version < 10 => {
                     if b {
                         s.dock_style = DockStyle::FullWidthFlat;
@@ -448,7 +452,7 @@ pub fn save_settings(s: &UserSettings) {
         .map(|th| th.as_u8().to_string())
         .unwrap_or_else(|| "match".to_owned());
     body.push_str(&format!(
-        "show_health_footer={}\nshow_fps_footer={}\nshow_net_footer={}\nshow_cc_footer={}\ndock_icon_spacing={}\nsuppress_windows_native_toasts={}\nnotif_show_banners={}\nnotif_show_app_icon={}\nnotif_glass_percent={}\nnotif_compact_mode={}\nnotif_duration_secs={}\nnotif_max_banners={}\nsync_popover_with_topbar={}\npopover_style={}\nrim_optics_preset={}\nrim_optics_scope={}\nrim_refract_pct={}\nrim_bevel_pct={}\nrim_specular_pct={}\nrim_depth_pct={}\ngpu_preference={}\ndock_pinned_order={}\npopover_theme={}\ntopbar_overflow_style={}\ntopbar_shortcuts_icon_only={}\n",
+        "show_health_footer={}\nshow_fps_footer={}\nshow_net_footer={}\nshow_cc_footer={}\ndock_icon_spacing={}\nsuppress_windows_native_toasts={}\nnotif_show_banners={}\nnotif_show_app_icon={}\nnotif_glass_percent={}\nnotif_compact_mode={}\nnotif_duration_secs={}\nnotif_max_banners={}\nsync_popover_with_topbar={}\npopover_style={}\nrim_optics_preset={}\nrim_optics_scope={}\nrim_refract_pct={}\nrim_bevel_pct={}\nrim_specular_pct={}\nrim_depth_pct={}\ngpu_preference={}\ndock_pinned_order={}\npopover_theme={}\ntopbar_overflow_style={}\ntopbar_shortcuts_icon_only={}\ndock_harmony_opacity={}\ndock_harmony_blur={}\n",
         b(s.show_health_footer),
         b(s.show_fps_footer),
         b(s.show_net_footer),
@@ -474,6 +478,8 @@ pub fn save_settings(s: &UserSettings) {
         pop_theme_val,
         s.topbar_overflow_style.as_u8(),
         b(s.topbar_shortcuts_icon_only),
+        s.dock_harmony_opacity,
+        b(s.dock_harmony_blur),
     ));
     let _ = fs::write(dir.join("settings.txt"), body);
 }

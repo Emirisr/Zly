@@ -198,6 +198,7 @@ pub enum SettingsSliderKind {
     DockBottomGap,
     DockMagStrength,
     DockMagSpread,
+    DockHarmonyOpacity,
     #[allow(dead_code)]
     DockMagLift,
 }
@@ -244,6 +245,7 @@ pub enum SettingsWinAction {
     StartSlider(SettingsSliderKind),
     SetDockStyle(DockStyle),
     ToggleDockAppHarmony,
+    ToggleDockHarmonyBlur,
     ToggleSquircleIcons,
     ToggleExternalWindowBorders,
     ToggleDockMagEnabled,
@@ -1376,7 +1378,30 @@ impl SettingsWindowState {
                     (settings.dock_mag_spread as f32 - 10.0) / 90.0,
                     SettingsSliderKind::DockMagSpread,
                 );
-                y += 62.0;
+                y += 58.0;
+
+                let harm_op_lbl = if settings.dock_harmony_opacity == 0 {
+                    "0% (Off)".into()
+                } else if settings.dock_harmony_opacity == 100 {
+                    "100% Matte".into()
+                } else {
+                    format!("{}%", settings.dock_harmony_opacity)
+                };
+                self.draw_slider_card(
+                    scene, s, pal, card_a, bdr, cx, y, half,
+                    "App Harmony Opacity",
+                    &harm_op_lbl,
+                    settings.dock_harmony_opacity as f32 / 100.0,
+                    SettingsSliderKind::DockHarmonyOpacity,
+                );
+                self.draw_toggle_card(
+                    scene, s, pal, card_a, bdr, cx + half + col_gap, y, half,
+                    "App Harmony Live Blur",
+                    "Frosted Dual-Kawase blur under shelf",
+                    settings.dock_harmony_blur,
+                    SettingsWinAction::ToggleDockHarmonyBlur,
+                );
+                y += 58.0;
 
                 let dock_toggles = [
                     ("Adaptive App Harmony", "Matches maximized app tone on shelf", settings.dock_app_harmony, SettingsWinAction::ToggleDockAppHarmony),
@@ -1390,10 +1415,10 @@ impl SettingsWindowState {
                     let col = i % 2;
                     let row = i / 2;
                     let tx = cx + col as f32 * (half + col_gap);
-                    let ty = y + row as f32 * 52.0;
+                    let ty = y + row as f32 * 49.0;
                     self.draw_toggle_card(scene, s, pal, card_a, bdr, tx, ty, half, t, sub, on, act);
                 }
-                let opt_y = y + 3.0 * 52.0 + 6.0;
+                let opt_y = y + 3.0 * 49.0 + 4.0;
                 self.draw_action_btn(
                     scene,
                     s,
