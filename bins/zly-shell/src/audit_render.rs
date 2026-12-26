@@ -678,23 +678,25 @@ pub fn try_run_screenshot_audit(
         let disc_key = Win32Shell::resolve_app_icon_key("Discord");
         let chrome_key = Win32Shell::resolve_app_icon_key("Chrome");
         ns.push(
-            CapturedNotification {
-                app_name: "Discord".to_owned(),
-                title: "Design Review".to_owned(),
-                body: "New notification cards look ultra clean!".to_owned(),
-                icon_key: disc_key.clone(),
-            },
+            CapturedNotification::local(
+                "Discord",
+                "Design Review",
+                "New notification cards look ultra clean!",
+                disc_key.clone(),
+                None,
+            ),
             &settings,
             "18:30".to_owned(),
             disc_key.clone(),
         );
         ns.push(
-            CapturedNotification {
-                app_name: "WhatsApp".to_owned(),
-                title: "Umut".to_owned(),
-                body: "Aksama bulusuyor muyuz?".to_owned(),
-                icon_key: wa_key.clone(),
-            },
+            CapturedNotification::local(
+                "WhatsApp",
+                "Umut",
+                "Aksama bulusuyor muyuz?",
+                wa_key.clone(),
+                None,
+            ),
             &settings,
             "18:31".to_owned(),
             wa_key.clone(),
@@ -749,34 +751,37 @@ pub fn try_run_screenshot_audit(
         let disc_key = Win32Shell::resolve_app_icon_key("Discord");
         let chrome_key = Win32Shell::resolve_app_icon_key("Chrome");
         ns.push(
-            CapturedNotification {
-                app_name: "Chrome".to_owned(),
-                title: "GitHub".to_owned(),
-                body: "Pull request #42 merged cleanly.".to_owned(),
-                icon_key: chrome_key.clone(),
-            },
+            CapturedNotification::local(
+                "Chrome",
+                "GitHub",
+                "Pull request #42 merged cleanly.",
+                chrome_key.clone(),
+                None,
+            ),
             &settings,
             "18:25".to_owned(),
             chrome_key.clone(),
         );
         ns.push(
-            CapturedNotification {
-                app_name: "Discord".to_owned(),
-                title: "Emir".to_owned(),
-                body: "Liquid Glass drawer matches Top Bar tone!".to_owned(),
-                icon_key: disc_key.clone(),
-            },
+            CapturedNotification::local(
+                "Discord",
+                "Emir",
+                "Liquid Glass drawer matches Top Bar tone!",
+                disc_key.clone(),
+                None,
+            ),
             &settings,
             "18:28".to_owned(),
             disc_key.clone(),
         );
         ns.push(
-            CapturedNotification {
-                app_name: "WhatsApp".to_owned(),
-                title: "Umut".to_owned(),
-                body: "Aksama bulusuyor muyuz?".to_owned(),
-                icon_key: wa_key.clone(),
-            },
+            CapturedNotification::local(
+                "WhatsApp",
+                "Umut",
+                "Aksama bulusuyor muyuz?",
+                wa_key.clone(),
+                None,
+            ),
             &settings,
             "18:31".to_owned(),
             wa_key.clone(),

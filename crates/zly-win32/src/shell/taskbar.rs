@@ -60,7 +60,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MSLLHOOKSTRUCT, PostMessageW, PostThreadMessageW, SPI_GETANIMATION, SPI_SETANIMATION,
     SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
     SW_SHOWNA, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow,
     SetWindowLongW, SetWindowPos, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
     UnhookWindowsHookEx, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE,
     WM_COMMAND, WM_HOTKEY, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WS_CAPTION,
@@ -104,6 +104,58 @@ impl Win32Shell {
             );
 
             Self::apply_frameless_dwm_chrome(hwnd);
+        }
+    }
+
+    /// Toggles `WS_EX_NOACTIVATE` on an overlay HWND without disturbing Z-order or focus.
+    /// Used by `Zly Notifications` so floating banners NEVER steal focus (`no_activate = true`),
+    /// while intentionally opening Notification Center allows clean `Esc` / click-outside focus.
+    pub fn set_overlay_no_activate(hwnd_raw: isize, no_activate: bool) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_raw as *mut _);
+        unsafe {
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            let new_ex = if no_activate {
+                ex | (WS_EX_NOACTIVATE.0 as i32)
+            } else {
+                ex & !(WS_EX_NOACTIVATE.0 as i32)
+            };
+            if new_ex != ex {
+                let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+
+    /// Shows a topmost overlay window strictly WITHOUT activating it or stealing OS foreground
+    /// focus from Settings sliders, browsers, IDEs, or fullscreen apps (`SW_SHOWNA`).
+    pub fn show_window_no_activate(hwnd_raw: isize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        crate::Win32Platform::uncloak_window(hwnd_raw);
+        let hwnd = HWND(hwnd_raw as *mut _);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
         }
     }
 

@@ -27,8 +27,8 @@ pub use capture::LiveBackdropCapturer;
 pub use recovery::SafeRecoveryGuard;
 pub use recorder::ScreenRecorder;
 pub use shell::{
-    CapturedNotification, DesktopHitTarget, DesktopRightClickHook, GlobalMinimizeHook,
-    MonitorMetrics, RunningAppInfo, SystemStatus, Win32Shell, WindowSnapMode,
+    AsyncWpnWatcher, CapturedNotification, DesktopHitTarget, DesktopRightClickHook,
+    GlobalMinimizeHook, MonitorMetrics, RunningAppInfo, SystemStatus, Win32Shell, WindowSnapMode,
     WpnNotificationWatcher,
 };
 pub use telemetry::{

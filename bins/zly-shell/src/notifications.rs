@@ -35,6 +35,9 @@ pub struct BannerItem {
     pub title: String,
     pub body: String,
     pub icon_key: Option<String>,
+    pub primary_id: Option<String>,
+    pub launch_arg: Option<String>,
+    pub is_protocol_launch: bool,
     pub time_label: String,
     pub created_at: Instant,
     pub lifetime: Duration,
@@ -50,12 +53,26 @@ pub struct StoredNotification {
     pub title: String,
     pub body: String,
     pub icon_key: Option<String>,
+    pub primary_id: Option<String>,
+    pub launch_arg: Option<String>,
+    pub is_protocol_launch: bool,
     pub time_label: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActivationTarget {
+    pub app_name: String,
+    pub primary_id: Option<String>,
+    pub launch_arg: Option<String>,
+    pub is_protocol_launch: bool,
+    pub icon_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotifAction {
+    ActivateBanner(u64),
     DismissBanner(u64),
+    ActivateHistory(u64),
     DismissHistory(u64),
     ClearAllHistory,
     ToggleDoNotDisturb,
@@ -137,6 +154,9 @@ impl NotificationState {
                 title: notif.title.clone(),
                 body: notif.body.clone(),
                 icon_key: icon_key.clone(),
+                primary_id: notif.primary_id.clone(),
+                launch_arg: notif.launch_arg.clone(),
+                is_protocol_launch: notif.is_protocol_launch,
                 time_label: time_label.clone(),
             },
         );
@@ -167,6 +187,9 @@ impl NotificationState {
                 title: notif.title,
                 body: notif.body,
                 icon_key,
+                primary_id: notif.primary_id,
+                launch_arg: notif.launch_arg,
+                is_protocol_launch: notif.is_protocol_launch,
                 time_label,
                 created_at: Instant::now(),
                 lifetime: Duration::from_secs(secs),
@@ -181,14 +204,38 @@ impl NotificationState {
         true
     }
 
+    pub fn activation_target_for_banner(&self, id: u64) -> Option<ActivationTarget> {
+        self.items.iter().find(|i| i.id == id).map(|i| ActivationTarget {
+            app_name: i.app_name.clone(),
+            primary_id: i.primary_id.clone(),
+            launch_arg: i.launch_arg.clone(),
+            is_protocol_launch: i.is_protocol_launch,
+            icon_key: i.icon_key.clone(),
+        })
+    }
+
+    pub fn activation_target_for_history(&self, id: u64) -> Option<ActivationTarget> {
+        self.history.iter().find(|h| h.id == id).map(|h| ActivationTarget {
+            app_name: h.app_name.clone(),
+            primary_id: h.primary_id.clone(),
+            launch_arg: h.launch_arg.clone(),
+            is_protocol_launch: h.is_protocol_launch,
+            icon_key: h.icon_key.clone(),
+        })
+    }
+
     pub fn handle_action(&mut self, act: NotifAction) {
         match act {
-            NotifAction::DismissBanner(id) => {
+            NotifAction::ActivateBanner(id) | NotifAction::DismissBanner(id) => {
                 if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
                     item.dismissing = true;
                     item.slide_x.set_target(64.0);
                     item.opacity.set_target(0.0);
                 }
+            }
+            NotifAction::ActivateHistory(id) => {
+                // Keep drawer dismissal smooth & remove activated item from live banners if present
+                self.items.retain(|i| i.id != id);
             }
             NotifAction::DismissHistory(id) => {
                 self.history.retain(|h| h.id != id);
@@ -379,14 +426,22 @@ impl NotificationState {
         for item in &self.items {
             let alpha = item.opacity.value.clamp(0.0, 1.0);
             let x = PAD_X + item.slide_x.value;
-            let hit = NotifHit {
+            let close_hit = NotifHit {
+                x: x + CARD_W - 28.0,
+                y: y + 4.0,
+                w: 22.0,
+                h: 22.0,
+                action: NotifAction::DismissBanner(item.id),
+            };
+            let card_hit = NotifHit {
                 x,
                 y,
                 w: CARD_W,
                 h: card_h,
-                action: NotifAction::DismissBanner(item.id),
+                action: NotifAction::ActivateBanner(item.id),
             };
-            let card_hov = self.hovered && hit.contains(self.cursor_log[0], self.cursor_log[1]);
+            let card_hov = self.hovered && card_hit.contains(self.cursor_log[0], self.cursor_log[1]);
+            let close_hov = self.hovered && close_hit.contains(self.cursor_log[0], self.cursor_log[1]);
             let remaining = if item.dismissing {
                 0.0
             } else {
@@ -413,9 +468,12 @@ impl NotificationState {
                 settings.notif_show_app_icon,
                 settings.notif_compact_mode,
                 card_hov,
+                close_hov,
                 remaining,
             );
-            self.hits.push(hit);
+            // Push close button hit box BEFORE card body so clicking `×` dismisses without opening!
+            self.hits.push(close_hit);
+            self.hits.push(card_hit);
             y += card_h + CARD_GAP;
         }
     }
@@ -535,14 +593,22 @@ impl NotificationState {
             if idx > 0 {
                 draw_monolith_sep(scene, s, style, px + 14.0, cy - row_gap * 0.5, pw - 28.0);
             }
+            let close_hit = NotifHit {
+                x: px + 11.0 + inner_w - 28.0,
+                y: cy + 4.0,
+                w: 22.0,
+                h: 22.0,
+                action: NotifAction::DismissHistory(item.id),
+            };
             let hit = NotifHit {
                 x: px + 11.0,
                 y: cy,
                 w: inner_w,
                 h: inner_h,
-                action: NotifAction::DismissHistory(item.id),
+                action: NotifAction::ActivateHistory(item.id),
             };
             let hov = self.hovered && hit.contains(self.cursor_log[0], self.cursor_log[1]);
+            let close_hov = self.hovered && close_hit.contains(self.cursor_log[0], self.cursor_log[1]);
             draw_popover_card(scene, s, style, hit.x, hit.y, hit.w, hit.h, 9.0, hov, false);
             draw_notif_content(
                 renderer,
@@ -563,7 +629,9 @@ impl NotificationState {
                 settings.notif_show_app_icon,
                 compact,
                 hov,
+                close_hov,
             );
+            self.hits.push(close_hit);
             self.hits.push(hit);
             cy += inner_h + row_gap;
         }
@@ -591,6 +659,7 @@ fn draw_floating_banner(
     show_icon: bool,
     compact: bool,
     card_hov: bool,
+    close_hov: bool,
     remaining_frac: f32,
 ) {
     let pal = style.pal;
@@ -634,6 +703,7 @@ fn draw_floating_banner(
         show_icon,
         compact,
         card_hov,
+        close_hov,
     );
 
     // Thin right-to-left draining bottom countdown hairline (pure flat single tone)
@@ -676,6 +746,7 @@ fn draw_notif_content(
     show_icon: bool,
     compact: bool,
     hovered: bool,
+    close_hov: bool,
 ) {
     let pal = style.pal;
     let tx = if show_icon {
@@ -782,7 +853,11 @@ fn draw_notif_content(
                 (row1_y + 3.5) * s,
                 8.5 * s,
                 8,
-                srgb_rgba(0x84, 0x84, 0x8E, 0.95 * alpha),
+                if close_hov {
+                    srgb_rgba(0xEF, 0x44, 0x44, alpha)
+                } else {
+                    srgb_rgba(0xA1, 0xA1, 0xAA, 0.95 * alpha)
+                },
             ));
         } else {
             scene.texts.push(
@@ -826,7 +901,11 @@ fn draw_notif_content(
                 (top_y + 2.5) * s,
                 8.5 * s,
                 8,
-                srgb_rgba(0xF4, 0xF4, 0xF5, 0.90 * alpha),
+                if close_hov {
+                    srgb_rgba(0xEF, 0x44, 0x44, alpha)
+                } else {
+                    srgb_rgba(0xA1, 0xA1, 0xAA, 0.92 * alpha)
+                },
             ));
         } else {
             scene.texts.push(

@@ -655,13 +655,18 @@ impl ZlyApp {
                             self.state.settings.enable_zly_notifications =
                                 !self.state.settings.enable_zly_notifications;
                             save_settings(&self.state.settings);
+                            self.wpn_watcher.set_enabled(
+                                !self.game_yield_active
+                                    && self.state.settings.enable_zly_notifications,
+                            );
                             if self.state.settings.enable_zly_notifications
                                 && self.state.settings.suppress_windows_native_toasts
                             {
                                 self.guard.track_windows_toasts();
                                 Win32Shell::set_windows_toasts_enabled(true);
-                                Win32Shell::suppress_native_windows_toast_host();
+                                self.wpn_watcher.set_suppress_native(true);
                             } else {
+                                self.wpn_watcher.set_suppress_native(false);
                                 self.guard.restore_windows_toasts_now();
                             }
                             self.state.dirty = true;
@@ -671,12 +676,13 @@ impl ZlyApp {
                                 .map(|k| ("WhatsApp", Some(k)))
                                 .or_else(|| Win32Shell::resolve_app_icon_key("Chrome").map(|k| ("Chrome", Some(k))))
                                 .unwrap_or(("Explorer", Win32Shell::resolve_app_icon_key("Explorer")));
-                            self.push_zly_notification(CapturedNotification {
-                                app_name: sample_app.to_owned(),
-                                title: "Sample Notification".to_owned(),
-                                body: "Calm Liquid Glass with native app icon.".to_owned(),
-                                icon_key: sample_icon,
-                            });
+                            self.push_zly_notification(CapturedNotification::local(
+                                sample_app,
+                                "Sample Notification",
+                                "Calm Liquid Glass with native app icon.",
+                                sample_icon,
+                                None,
+                            ));
                         }
                         HitAction::ToggleStartupSetting => {
                             let next = !Win32Shell::is_launch_at_startup_enabled();

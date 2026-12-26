@@ -433,10 +433,14 @@ impl ZlyApp {
             create_window_surface(&core, WindowSlot::GenieOverlay.index(), go_win, go_hwnd, [metrics.mon_x, metrics.mon_y]);
 
         // 4g. Create Zly Liquid Glass macOS Notification Banner Overlay (slot 9, top-right under Top Bar!)
+        //     N1: Fixed full-ceiling swapchain (`NOTIF_W_LOGICAL x NOTIF_H_LOGICAL`) + permanent
+        //     `WS_EX_NOACTIVATE` for banners -> ZERO swapchain resizes, ZERO focus steals!
         let nw_phys = align_up_4((NOTIF_W_LOGICAL * sf).round() as u32);
         let nh_phys = align_up_4((NOTIF_H_LOGICAL * sf).round() as u32);
-        let nx = metrics.mon_x + metrics.mon_w as i32 - nw_phys as i32 + (8.0 * sf).round() as i32;
-        let ny = metrics.mon_y + tb_h_phys as i32 + (4.0 * sf).round() as i32;
+        let pad_edge = (8.0 * sf).round() as i32;
+        let nx = (metrics.mon_x + metrics.mon_w as i32 - nw_phys as i32)
+            .clamp(metrics.mon_x + pad_edge, (metrics.mon_x + metrics.mon_w as i32 - nw_phys as i32).max(metrics.mon_x + pad_edge));
+        let ny = metrics.mon_y + tb_h_phys as i32 + (6.0 * sf).round() as i32;
         let notif_attrs = Window::default_attributes()
             .with_title("Zly Notifications")
             .with_inner_size(PhysicalSize::new(nw_phys, nh_phys))
@@ -453,7 +457,7 @@ impl ZlyApp {
         );
         notif_win.set_outer_position(PhysicalPosition::new(nx, ny));
         let notif_hwnd = extract_hwnd(&notif_win);
-        Win32Shell::configure_shell_overlay_window(notif_hwnd, false);
+        Win32Shell::configure_shell_overlay_window(notif_hwnd, true);
         let notif_bundle = create_window_surface(&core, WindowSlot::Notifications.index(), notif_win, notif_hwnd, [nx, ny]);
 
         // 4h. Standalone Dedicated Zly Settings Window (slot 10 — completely separate from Spotlight!)

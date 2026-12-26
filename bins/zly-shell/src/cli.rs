@@ -41,6 +41,7 @@ pub struct CliOptions {
     pub settings_tab_override: Option<SettingsTab>,
     pub safe_preview: bool,
     pub diag_trace: bool,
+    pub bench_notifs: u32,
     pub glass_override: Option<GlassMode>,
     pub liquid_override: Option<u8>,
     pub mag_override: Option<u8>,
@@ -251,6 +252,13 @@ impl CliOptions {
                     opts.diag_trace = true;
                     i += 1;
                 }
+                "--bench-notifs" if i + 1 < args.len() => {
+                    if let Ok(n) = args[i + 1].parse::<u32>() {
+                        opts.bench_notifs = n;
+                        opts.diag_trace = true;
+                    }
+                    i += 2;
+                }
                 _ => i += 1,
             }
         }
@@ -263,6 +271,12 @@ impl CliOptions {
             settings.block_windows_snap_bar = false;
             settings.reserve_dock_work_area = false;
             settings.enable_zly_notifications = false;
+        }
+        if self.bench_notifs > 0 {
+            settings.hide_native_taskbar = false;
+            settings.reserve_dock_work_area = false;
+            settings.enable_zly_notifications = true;
+            settings.notif_show_banners = true;
         }
         if let Some(g) = self.glass_override {
             settings.glass_mode = g;

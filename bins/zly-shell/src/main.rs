@@ -50,10 +50,10 @@ use zly_core::spring::{Spring, SpringParams};
 use zly_index::{load_snapshot, save_snapshot, scan_roots_parallel};
 use zly_pal::FsIndexBackend;
 use zly_win32::{
-    ChordHookEvent, ClipboardHistory, DesktopRightClickHook, FpsMonitor, GlobalChordEngine,
-    GlobalMinimizeHook, HotkeyBinding, NvmlSampler, PingMonitor, SafeRecoveryGuard, ScreenRecorder,
-    SingleInstanceLock, SystemHealthSampler, Win32Extras, Win32Platform, Win32Shell,
-    WpnNotificationWatcher,
+    AsyncWpnWatcher, ChordHookEvent, ClipboardHistory, DesktopRightClickHook, FpsMonitor,
+    GlobalChordEngine, GlobalMinimizeHook, HotkeyBinding, NvmlSampler, PingMonitor,
+    SafeRecoveryGuard, ScreenRecorder, SingleInstanceLock, SystemHealthSampler, Win32Extras,
+    Win32Platform, Win32Shell,
 };
 
 use crate::audio_popover::AudioPopoverState;
@@ -212,9 +212,8 @@ pub(crate) struct ZlyApp {
     pub(crate) health_sampler: SystemHealthSampler,
     pub(crate) last_health_poll: Instant,
     pub(crate) last_desktop_rclick_phys: [i32; 2],
-    pub(crate) wpn_watcher: WpnNotificationWatcher,
-    pub(crate) last_notif_poll: Instant,
-    pub(crate) last_toast_hide_poll: Instant,
+    pub(crate) wpn_watcher: AsyncWpnWatcher,
+    pub(crate) notif_hit_region: Option<Option<[i32; 4]>>,
     pub(crate) bottom_appbar_reserve: u32,
     pub(crate) pending_work_area_sync: bool,
     pub(crate) startup_desktop_icons: Vec<(String, i32, i32)>,
@@ -232,6 +231,15 @@ pub(crate) struct ZlyApp {
     pub(crate) is_quitting: bool,
     pub(crate) start_with_spotlight_open: bool,
     pub(crate) start_with_settings_open: bool,
+    pub(crate) bench_notifs_target: u32,
+    pub(crate) bench_notifs_sent: u32,
+    pub(crate) bench_started_at: Option<Instant>,
+    pub(crate) bench_last_push: Instant,
+    pub(crate) bench_last_loop_tick: Instant,
+    pub(crate) bench_max_loop_gap_ms: f64,
+    pub(crate) bench_rgn_calls: u32,
+    pub(crate) bench_swapchain_resizes: u32,
+    pub(crate) bench_focus_steals: u32,
 }
 
 impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
@@ -366,7 +374,8 @@ fn main() {
     }
 
     let start_with_spotlight_open = opts.browse_folder.is_some() || opts.initial_query.is_some();
-    let start_with_settings_open = opts.open_settings;
+    let start_with_settings_open = opts.open_settings || opts.bench_notifs > 0;
+    let bench_notifs_target = opts.bench_notifs;
 
     let mut state = AppState::new(table, indexing_done, settings, places);
     if let Some(dir) = opts.browse_folder {
@@ -415,6 +424,15 @@ fn main() {
     if state.settings.keep_awake_enabled {
         Win32Extras::set_caffeine(true);
     }
+
+    let proxy_wpn = event_loop.create_proxy();
+    let wpn_watcher = AsyncWpnWatcher::spawn(
+        state.settings.enable_zly_notifications,
+        state.settings.suppress_windows_native_toasts,
+        move |captured| {
+            let _ = proxy_wpn.send_event(ZlyUserEvent::CapturedNotification(captured));
+        },
+    );
 
     let event_proxy = event_loop.create_proxy();
     let init_dock_h = dock_window_height_log(&state.settings);
@@ -521,9 +539,8 @@ fn main() {
         health_sampler: SystemHealthSampler::new(),
         last_health_poll: Instant::now(),
         last_desktop_rclick_phys: [240, 240],
-        wpn_watcher: WpnNotificationWatcher::new(),
-        last_notif_poll: Instant::now(),
-        last_toast_hide_poll: Instant::now(),
+        wpn_watcher,
+        notif_hit_region: None,
         bottom_appbar_reserve: 0,
         pending_work_area_sync: false,
         startup_desktop_icons: Vec::new(),
@@ -541,6 +558,15 @@ fn main() {
         is_quitting: false,
         start_with_spotlight_open,
         start_with_settings_open,
+        bench_notifs_target,
+        bench_notifs_sent: 0,
+        bench_started_at: None,
+        bench_last_push: Instant::now(),
+        bench_last_loop_tick: Instant::now(),
+        bench_max_loop_gap_ms: 0.0,
+        bench_rgn_calls: 0,
+        bench_swapchain_resizes: 0,
+        bench_focus_steals: 0,
     };
     let _ = event_loop.run_app(&mut app);
 }

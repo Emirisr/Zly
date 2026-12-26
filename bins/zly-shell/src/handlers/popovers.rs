@@ -90,15 +90,12 @@ impl ZlyApp {
                     self.notif_state.close_drawer();
                     self.notif_dirty = true;
                     if let Some(nw) = &mut self.notif {
-                        let sf = nw.window.scale_factor() as f32;
-                        Win32Shell::set_window_hit_region(
-                            nw.hwnd_raw,
-                            self.notif_state.hit_region_phys(sf, &self.state.settings),
-                        );
+                        Win32Shell::set_overlay_no_activate(nw.hwnd_raw, true);
                         if !self.notif_state.should_be_visible() {
-                            nw.set_shown(false);
+                            nw.set_shown_no_activate(false);
                         }
                     }
+                    self.sync_notif_hit_region();
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -125,23 +122,46 @@ impl ZlyApp {
             } => {
                 let [lx, ly] = self.notif_state.cursor_log;
                 if let Some(act) = self.notif_state.hit_test(lx, ly) {
+                    use crate::notifications::NotifAction;
+                    let activate_target = match act {
+                        NotifAction::ActivateBanner(id) => {
+                            self.notif_state.activation_target_for_banner(id)
+                        }
+                        NotifAction::ActivateHistory(id) => {
+                            let target = self.notif_state.activation_target_for_history(id);
+                            self.notif_state.close_drawer();
+                            if let Some(nw) = &self.notif {
+                                Win32Shell::set_overlay_no_activate(nw.hwnd_raw, true);
+                            }
+                            target
+                        }
+                        _ => None,
+                    };
                     self.notif_state.handle_action(act);
                     self.topbar_state.unread_notifs = self.notif_state.unread_count;
                     self.topbar_dirty = true;
                     self.notif_dirty = true;
-                    let want_h = self.notif_state.preferred_window_height_log(&self.state.settings);
-                    Self::sync_popover_bounds(&self.gpu_core, &mut self.notif, NOTIF_W_LOGICAL, want_h, Some(0.0));
+                    self.sync_notif_hit_region();
                     if let Some(nw) = &mut self.notif {
-                        let sf = nw.window.scale_factor() as f32;
-                        Win32Shell::set_window_hit_region(
-                            nw.hwnd_raw,
-                            self.notif_state.hit_region_phys(sf, &self.state.settings),
-                        );
                         if !self.notif_state.should_be_visible() {
-                            nw.set_shown(false);
+                            Win32Shell::set_overlay_no_activate(nw.hwnd_raw, true);
+                            nw.set_shown_no_activate(false);
+                            self.notif_hit_region = None;
                         } else {
                             nw.window.request_redraw();
                         }
+                    }
+                    // I1: Launch target app / Snipping Tool Editor / WhatsApp deep-link off-thread!
+                    if let Some(t) = activate_target {
+                        let exclude = self.all_zly_hwnds();
+                        Win32Shell::activate_notification(
+                            t.app_name,
+                            t.primary_id,
+                            t.launch_arg,
+                            t.is_protocol_launch,
+                            t.icon_key,
+                            exclude,
+                        );
                     }
                 }
             }
@@ -166,8 +186,9 @@ impl ZlyApp {
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
-                let want_h = self.notif_state.preferred_window_height_log(&self.state.settings);
-                Self::sync_popover_bounds(&self.gpu_core, &mut self.notif, NOTIF_W_LOGICAL, want_h, Some(0.0));
+                Self::sync_popover_bounds(&self.gpu_core, &mut self.notif, NOTIF_W_LOGICAL, NOTIF_H_LOGICAL, Some(0.0));
+                self.notif_hit_region = None;
+                self.sync_notif_hit_region();
                 self.notif_dirty = true;
             }
             WindowEvent::RedrawRequested => {
@@ -249,12 +270,13 @@ impl ZlyApp {
                         NetworkAction::CopyLocalIp => {
                             let ip = self.net_pop_state.local_ip.clone();
                             let _ = Win32Platform::copy_text_to_clipboard(&ip);
-                            self.push_zly_notification(CapturedNotification {
-                                app_name: "Zly Network".to_owned(),
-                                title: format!("Copied Local IP: {ip}"),
-                                body: "LAN IPv4 address copied to clipboard.".to_owned(),
-                                icon_key: None,
-                            });
+                            self.push_zly_notification(CapturedNotification::local(
+                                "Zly Network",
+                                format!("Copied Local IP: {ip}"),
+                                "LAN IPv4 address copied to clipboard.",
+                                None,
+                                None,
+                            ));
                         }
                         NetworkAction::CyclePingTarget => {
                             self.state.settings.ping_target_idx =
@@ -700,12 +722,13 @@ impl ZlyApp {
                                 if let Some(w) = &mut self.clip_pop {
                                     w.set_shown(false);
                                 }
-                                self.push_zly_notification(CapturedNotification {
-                                    app_name: "Clipboard".to_owned(),
-                                    title: "Copied to Clipboard".to_owned(),
-                                    body: entry.preview,
-                                    icon_key: None,
-                                });
+                                self.push_zly_notification(CapturedNotification::local(
+                                    "Clipboard",
+                                    "Copied to Clipboard",
+                                    entry.preview,
+                                    None,
+                                    None,
+                                ));
                             }
                         }
                         ClipboardAction::TogglePin(idx) => {

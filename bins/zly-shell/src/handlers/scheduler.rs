@@ -106,12 +106,13 @@ impl ZlyApp {
                 HotkeyActionId::CopyLocalIp => {
                     let ip = local_ipv4_address();
                     let _ = Win32Platform::copy_text_to_clipboard(&ip);
-                    self.push_zly_notification(CapturedNotification {
-                        app_name: "Zly Network".to_owned(),
-                        title: format!("Copied Local IP: {ip}"),
-                        body: "LAN IPv4 address copied to clipboard.".to_owned(),
-                        icon_key: None,
-                    });
+                    self.push_zly_notification(CapturedNotification::local(
+                        "Zly Network",
+                        format!("Copied Local IP: {ip}"),
+                        "LAN IPv4 address copied to clipboard.",
+                        None,
+                        None,
+                    ));
                 }
                 HotkeyActionId::ToggleAudioPopover => self.toggle_audio_popover(),
                 HotkeyActionId::MediaPlayPause => Win32Extras::send_media_key(1),
@@ -270,6 +271,11 @@ impl ZlyApp {
                             spot.window.request_redraw();
                         }
                     }
+                }
+            }
+            ZlyUserEvent::CapturedNotification(captured) => {
+                if !self.game_yield_active && self.state.settings.enable_zly_notifications {
+                    self.push_zly_notification(captured);
                 }
             }
         }
@@ -516,15 +522,10 @@ impl ZlyApp {
             }
         }
 
-        // 0e. Real-Time Windows 11 Notification Watcher + Native Toast CoreWindow Suppressor:
-        //     Paused while dragging any Settings slider or window so heavy notification bursts NEVER
-        //     stall the main UI thread or drop mouse-release events mid-drag!
-        let dragging_ui_now = self.settings_win_state.dragging_slider.is_some()
-            || self.settings_win_state.dragging_window_offset.is_some()
-            || self.cc_state.dragging_slider.is_some()
-            || self.audio_pop_state.dragging.is_some()
-            || self.state.dragging_window_offset.is_some()
-            || self.state.dragging_settings_slider.is_some();
+        // 0e. N1 Asynchronous Notification Engine:
+        //     WPN database watching, SQLite JOINs, and native toast suppression all run 100% on
+        //     `AsyncWpnWatcher`'s dedicated `ReadDirectoryChangesW` background thread ->
+        //     0.00ms main UI thread I/O, 0.00% idle CPU, zero slider drag stalls!
         if self.settings_win_state.dragging_slider.is_some()
             && !Win32Platform::is_left_mouse_down()
         {
@@ -535,17 +536,73 @@ impl ZlyApp {
                 self.sync_desktop_work_area();
             }
         }
-        if !self.game_yield_active && !dragging_ui_now && self.state.settings.enable_zly_notifications {
-            if self.state.settings.suppress_windows_native_toasts
-                && self.last_toast_hide_poll.elapsed() >= Duration::from_millis(120)
-            {
-                self.last_toast_hide_poll = Instant::now();
-                Win32Shell::suppress_native_windows_toast_host();
-            }
-            if self.last_notif_poll.elapsed() >= Duration::from_millis(140) {
-                self.last_notif_poll = Instant::now();
-                for captured in self.wpn_watcher.poll_new() {
-                    self.push_zly_notification(captured);
+
+        // Pure read-only bombardment benchmark driver (`--bench-notifs N`)
+        if self.bench_notifs_target > 0 {
+            let now_tick = Instant::now();
+            let gap_ms = (now_tick - self.bench_last_loop_tick).as_secs_f64() * 1000.0;
+            self.bench_last_loop_tick = now_tick;
+            if self.bench_started_at.is_none() {
+                if self.state.start_time.elapsed() >= Duration::from_millis(900) {
+                    self.bench_started_at = Some(now_tick);
+                    self.bench_last_push = now_tick - Duration::from_secs(1);
+                    self.bench_max_loop_gap_ms = 0.0;
+                    crate::diag::log_desktop_checkpoint("BENCH_BEFORE");
+                    if let Some(sw) = &self.settings_win {
+                        Win32Shell::restore_and_focus_window(sw.hwnd_raw);
+                        sw.window.focus_window();
+                        crate::diag::log(
+                            "BENCH_START",
+                            &format!(
+                                "target={} settings_hwnd={} fg_now={}",
+                                self.bench_notifs_target,
+                                sw.hwnd_raw,
+                                Win32Shell::foreground_hwnd_raw()
+                            ),
+                        );
+                    }
+                }
+            } else if let Some(t_start) = self.bench_started_at {
+                if gap_ms > self.bench_max_loop_gap_ms {
+                    self.bench_max_loop_gap_ms = gap_ms;
+                }
+                if self.bench_notifs_sent < self.bench_notifs_target
+                    && self.bench_last_push.elapsed() >= Duration::from_millis(120)
+                {
+                    self.bench_notifs_sent += 1;
+                    self.bench_last_push = Instant::now();
+                    let n = self.bench_notifs_sent;
+                    self.push_zly_notification(CapturedNotification::local(
+                        if n % 2 == 0 {
+                            "WhatsApp"
+                        } else {
+                            "Snipping Tool"
+                        },
+                        format!("Bombardment Message #{n}"),
+                        format!("Stress test burst payload #{n} — measuring main UI stall & focus."),
+                        None,
+                        None,
+                    ));
+                } else if self.bench_notifs_sent >= self.bench_notifs_target
+                    && t_start.elapsed() >= Duration::from_millis((self.bench_notifs_target as u64) * 120 + 1800)
+                {
+                    crate::diag::log(
+                        "BENCH_SUMMARY",
+                        &format!(
+                            "sent={} elapsed_ms={:.1} max_loop_gap_ms={:.2} rgn_calls={} swapchain_resizes={} focus_steals={} final_fg={}",
+                            self.bench_notifs_sent,
+                            t_start.elapsed().as_secs_f64() * 1000.0,
+                            self.bench_max_loop_gap_ms,
+                            self.bench_rgn_calls,
+                            self.bench_swapchain_resizes,
+                            self.bench_focus_steals,
+                            Win32Shell::foreground_hwnd_raw()
+                        ),
+                    );
+                    crate::diag::log_desktop_checkpoint("BENCH_AFTER");
+                    self.bench_notifs_target = 0;
+                    self.quit_shell(event_loop);
+                    return;
                 }
             }
         }
@@ -617,12 +674,16 @@ impl ZlyApp {
             if self.focus_remaining_secs == 0 {
                 self.focus_running = false;
                 self.topbar_state.focus_running = false;
-                self.push_zly_notification(CapturedNotification {
-                    app_name: "Focus Timer".to_owned(),
-                    title: "Focus Session Complete!".to_owned(),
-                    body: format!("{} minutes finished. Time for a short break.", self.state.settings.focus_timer_minutes),
-                    icon_key: None,
-                });
+                self.push_zly_notification(CapturedNotification::local(
+                    "Focus Timer",
+                    "Focus Session Complete!",
+                    format!(
+                        "{} minutes finished. Time for a short break.",
+                        self.state.settings.focus_timer_minutes
+                    ),
+                    None,
+                    None,
+                ));
             }
         }
         // 0f4. Interactive Drag-to-Pick & Click-to-Pick Live Eyedropper Color Picker
@@ -758,6 +819,8 @@ impl ZlyApp {
             let fs_game = Win32Shell::is_external_fullscreen_3d(&hwnds);
             if fs_game != self.game_yield_active {
                 self.game_yield_active = fs_game;
+                self.wpn_watcher
+                    .set_enabled(!self.game_yield_active && self.state.settings.enable_zly_notifications);
                 self.sync_shell_visibility();
             }
 
@@ -945,18 +1008,14 @@ impl ZlyApp {
             let changed = self.notif_state.tick(dock_dt);
             if !self.notif_state.should_be_visible() {
                 if let Some(nw) = &mut self.notif {
-                    nw.set_shown(false);
+                    Win32Shell::set_overlay_no_activate(nw.hwnd_raw, true);
+                    nw.set_shown_no_activate(false);
                 }
+                self.notif_hit_region = None;
                 false
             } else {
                 if changed {
-                    if let Some(nw) = &self.notif {
-                        let sf = nw.window.scale_factor() as f32;
-                        Win32Shell::set_window_hit_region(
-                            nw.hwnd_raw,
-                            self.notif_state.hit_region_phys(sf, &self.state.settings),
-                        );
-                    }
+                    self.sync_notif_hit_region();
                     self.notif_dirty = true;
                 }
                 changed

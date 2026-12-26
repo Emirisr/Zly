@@ -69,6 +69,7 @@ pub(crate) enum ZlyUserEvent {
         target: FilePickerTarget,
         path: std::path::PathBuf,
     },
+    CapturedNotification(zly_win32::CapturedNotification),
 }
 
 /// Active live 20x40 curved Pour-Into-Dock macOS Quartz Genie minimize animation.
@@ -109,6 +110,22 @@ impl WindowSurface {
         if show {
             Win32Platform::uncloak_window(self.hwnd_raw);
             self.window.set_visible(true);
+            self.window.request_redraw();
+        } else {
+            Win32Platform::hide_window_instantly(self.hwnd_raw);
+            self.window.set_visible(false);
+        }
+        self.visible = show;
+    }
+
+    /// Shows or hides a topmost overlay strictly WITHOUT activating it or stealing OS foreground
+    /// focus (`SW_SHOWNA`) — used by floating notification banners (N1).
+    pub(crate) fn set_shown_no_activate(&mut self, show: bool) {
+        if show == self.visible {
+            return;
+        }
+        if show {
+            zly_win32::Win32Shell::show_window_no_activate(self.hwnd_raw);
             self.window.request_redraw();
         } else {
             Win32Platform::hide_window_instantly(self.hwnd_raw);
