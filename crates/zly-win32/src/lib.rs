@@ -37,7 +37,9 @@ pub use telemetry::{
     pick_color_under_cursor, sample_system_disk,
 };
 
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, POINT, RECT, SIZE};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HGLOBAL, HWND, POINT, RECT, SIZE,
+};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
@@ -54,6 +56,7 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::Shell::{
@@ -84,6 +87,37 @@ pub struct NativeBitmap {
     pub rgba: Vec<u8>,
     /// Dominant non-transparent accent tint `[r, g, b]` for tinted squircle tiles.
     pub dominant_rgb: [u8; 3],
+}
+
+/// Process-wide Win32 named mutex guaranteeing ONLY ONE live Zly shell instance can run per user
+/// session (prevents duplicate AppBar work-area corruption and ghost Zly entries in the Dock).
+pub struct SingleInstanceLock {
+    handle: HANDLE,
+}
+
+impl SingleInstanceLock {
+    /// Acquires the single-instance lock, returning `None` if another live Zly shell is running.
+    pub fn try_acquire() -> Option<Self> {
+        unsafe {
+            let handle =
+                CreateMutexW(None, false, w!("Local\\ZlyShell_SingleInstance_Mutex_v1")).ok()?;
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(handle);
+                return None;
+            }
+            Some(Self { handle })
+        }
+    }
+}
+
+impl Drop for SingleInstanceLock {
+    fn drop(&mut self) {
+        if !self.handle.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
 }
 
 /// Official Windows 11 platform implementation.

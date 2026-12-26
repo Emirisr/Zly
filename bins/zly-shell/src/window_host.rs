@@ -9,6 +9,14 @@ use winit::window::Window;
 use zly_gpu::{GlassRenderer, UiScene};
 use zly_win32::{HotkeyActionId, KeyChord, Win32Platform};
 
+/// Rounds a physical pixel dimension up to the nearest multiple of 4 (`ceil_to_4`).
+/// Prevents hybrid-GPU cross-adapter DX12/DirectComposition swapchain tile padding (e.g. `281 -> 284`)
+/// from stretching via `DXGI_SCALING_STRETCH` and exposing a 1–3px transparent gap at window edges.
+#[inline]
+pub(crate) const fn align_up_4(px: u32) -> u32 {
+    (px + 3) & !3
+}
+
 /// Typed GPU render-slot identifier matching `zly_gpu::GlassRenderer` slot indices (`0..17`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -102,6 +110,15 @@ impl WindowSurface {
         }
         if self.config.width == new_size.width && self.config.height == new_size.height {
             return false;
+        }
+        if self.slot_idx == WindowSlot::Dock.index() && crate::diag::is_enabled() {
+            crate::diag::log(
+                "DOCK_HANDLE_RESIZE",
+                &format!(
+                    "old_cfg={}x{} -> new={}x{}",
+                    self.config.width, self.config.height, new_size.width, new_size.height
+                ),
+            );
         }
         self.size_phys = [new_size.width, new_size.height];
         self.config.width = new_size.width;

@@ -76,7 +76,7 @@ use crate::topbar::{TOPBAR_H_LOGICAL, TopBarAction};
 use crate::window_chrome::{CHROME_H_LOGICAL, CHROME_W_LOGICAL, ChromeAction};
 #[allow(unused_imports)]
 use crate::window_host::{
-    ActiveExternalGenie, SharedGpuCore, WindowSlot, WindowSurface, ZlyUserEvent,
+    ActiveExternalGenie, SharedGpuCore, WindowSlot, WindowSurface, ZlyUserEvent, align_up_4,
     create_window_surface, extract_hwnd, keycode_to_win32_vk, select_surface_format,
 };
 use crate::ZlyApp;
@@ -258,8 +258,8 @@ impl ZlyApp {
             let clamped_h = h_log.clamp(80.0, max_h_log);
             let clamped_w = w_log.min((mon_w_log - 16.0).max(180.0));
 
-            let want_w = (clamped_w * sf).round().max(120.0) as u32;
-            let want_h = (clamped_h * sf).round().max(80.0) as u32;
+            let want_w = align_up_4((clamped_w * sf).round().max(120.0) as u32);
+            let want_h = align_up_4((clamped_h * sf).round().max(80.0) as u32);
             if w.size_phys[0] != want_w || w.size_phys[1] != want_h {
                 if let Some(actual) = w
                     .window
@@ -651,7 +651,7 @@ impl ZlyApp {
                 .dock_state
                 .preferred_window_size_log(&self.state.settings, metrics.mon_w as f32 / sf);
             let want_w_phys = metrics.mon_w.max(360);
-            let want_h_phys = (want_h_log * sf).round().max(80.0) as u32;
+            let want_h_phys = align_up_4((want_h_log * sf).round().max(80.0) as u32);
             if want_w_phys != dk.size_phys[0] || want_h_phys != dk.size_phys[1] {
                 let old_pos = dk.pos_phys;
                 let old_sz = dk.size_phys;

@@ -389,3 +389,33 @@ impl SurfaceTheme {
         self.palette().elevated
     }
 }
+
+/// GPU adapter preference for Zly's DirectComposition shell.
+/// - `WindowsDefault`: Matches Windows Desktop/DWM (`LowPower` — display-connected iGPU on hybrid
+///   laptops so discrete gaming GPUs stay idle; automatically selects the dGPU on single-GPU PCs).
+/// - `HighPerformance`: Runs Zly's compositor on the discrete high-performance GPU (`HighPerformance`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuPreference {
+    WindowsDefault = 0,
+    HighPerformance = 1,
+}
+
+impl GpuPreference {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::HighPerformance,
+            _ => Self::WindowsDefault,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WindowsDefault => "Windows Default (iGPU)",
+            Self::HighPerformance => "High Performance (dGPU)",
+        }
+    }
+}

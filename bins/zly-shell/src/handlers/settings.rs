@@ -1009,6 +1009,11 @@ impl ZlyApp {
                                 Win32Shell::is_launch_at_startup_enabled();
                             self.mark_all_dirty();
                         }
+                        SettingsWinAction::SetGpuPreference(pref) => {
+                            self.state.settings.gpu_preference = pref;
+                            save_settings(&self.state.settings);
+                            self.mark_all_dirty();
+                        }
                         SettingsWinAction::ToggleKeepAwakeState => {
                             self.toggle_keep_awake();
                         }

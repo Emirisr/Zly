@@ -51,7 +51,8 @@ use zly_pal::FsIndexBackend;
 use zly_win32::{
     ChordHookEvent, ClipboardHistory, DesktopRightClickHook, FpsMonitor, GlobalChordEngine,
     GlobalMinimizeHook, HotkeyBinding, NvmlSampler, PingMonitor, SafeRecoveryGuard, ScreenRecorder,
-    SystemHealthSampler, Win32Extras, Win32Platform, Win32Shell, WpnNotificationWatcher,
+    SingleInstanceLock, SystemHealthSampler, Win32Extras, Win32Platform, Win32Shell,
+    WpnNotificationWatcher,
 };
 
 use crate::audio_popover::AudioPopoverState;
@@ -311,7 +312,6 @@ fn main() {
     let opts = CliOptions::parse(&args);
     diag::init(opts.diag_trace);
 
-    let guard = SafeRecoveryGuard::new(false);
     Win32Platform::init_com_thread();
     let mut settings = load_settings();
     opts.apply_overrides(&mut settings);
@@ -323,6 +323,14 @@ fn main() {
     if try_run_screenshot_audit(&opts, settings.clone(), places.clone(), &roots, &snap) {
         return;
     }
+
+    // Enforce strictly ONE live Zly shell instance per Windows session so launching a second copy
+    // NEVER corrupts AppBar work areas or shows a ghost "Zly" entry in the Dock.
+    let Some(_single_instance_lock) = SingleInstanceLock::try_acquire() else {
+        return;
+    };
+
+    let guard = SafeRecoveryGuard::new(false);
 
     let initial_table = load_snapshot(&snap).unwrap_or_default();
     let table = Arc::new(Mutex::new(initial_table));

@@ -13,6 +13,6 @@ pub use settings::{
     cycle_app_slot_preset,
 };
 pub use theme::{
-    DockStyle, GlassMode, PopoverStyleMode, RimOpticsPreset, RimOpticsScope, SurfaceTheme,
-    ThemePalette,
+    DockStyle, GlassMode, GpuPreference, PopoverStyleMode, RimOpticsPreset, RimOpticsScope,
+    SurfaceTheme, ThemePalette,
 };

@@ -216,6 +216,11 @@ pub fn load_settings() -> UserSettings {
                 "notif_max_banners" => {
                     s.notif_max_banners = v.trim().parse::<u8>().unwrap_or(3).clamp(1, 5)
                 }
+                "gpu_preference" => {
+                    if let Ok(n) = v.trim().parse::<u8>() {
+                        s.gpu_preference = super::theme::GpuPreference::from_u8(n);
+                    }
+                }
                 _ => {}
             }
         }
@@ -326,7 +331,7 @@ pub fn save_settings(s: &UserSettings) {
         b(s.show_net_ip),
     ));
     body.push_str(&format!(
-        "show_health_footer={}\nshow_fps_footer={}\nshow_net_footer={}\nshow_cc_footer={}\ndock_icon_spacing={}\nsuppress_windows_native_toasts={}\nnotif_show_banners={}\nnotif_show_app_icon={}\nnotif_glass_percent={}\nnotif_compact_mode={}\nnotif_duration_secs={}\nnotif_max_banners={}\nsync_popover_with_topbar={}\npopover_style={}\nrim_optics_preset={}\nrim_optics_scope={}\nrim_refract_pct={}\nrim_bevel_pct={}\nrim_specular_pct={}\nrim_depth_pct={}\n",
+        "show_health_footer={}\nshow_fps_footer={}\nshow_net_footer={}\nshow_cc_footer={}\ndock_icon_spacing={}\nsuppress_windows_native_toasts={}\nnotif_show_banners={}\nnotif_show_app_icon={}\nnotif_glass_percent={}\nnotif_compact_mode={}\nnotif_duration_secs={}\nnotif_max_banners={}\nsync_popover_with_topbar={}\npopover_style={}\nrim_optics_preset={}\nrim_optics_scope={}\nrim_refract_pct={}\nrim_bevel_pct={}\nrim_specular_pct={}\nrim_depth_pct={}\ngpu_preference={}\n",
         b(s.show_health_footer),
         b(s.show_fps_footer),
         b(s.show_net_footer),
@@ -347,6 +352,7 @@ pub fn save_settings(s: &UserSettings) {
         s.rim_bevel_pct,
         s.rim_specular_pct,
         s.rim_depth_pct,
+        s.gpu_preference.as_u8(),
     ));
     let _ = fs::write(dir.join("settings.txt"), body);
 }

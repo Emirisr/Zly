@@ -315,6 +315,7 @@ pub enum SettingsWinAction {
     OpenNotificationCenter,
     ToggleDoNotDisturb,
     ToggleStartup,
+    SetGpuPreference(crate::storage::GpuPreference),
     ToggleKeepAwakeState,
     PreviewNotification,
     OpenWindowsSettings,
@@ -1338,7 +1339,33 @@ impl SettingsWindowState {
                     let ty = y + row as f32 * 56.0;
                     self.draw_toggle_card(scene, s, pal, card_a, bdr, tx, ty, half, t, sub, on, act);
                 }
-                y += 4.0 * 56.0 + 16.0;
+                y += 4.0 * 56.0 + 14.0;
+                self.draw_section_lbl(scene, s, cx, y, "GRAPHICS ADAPTER (APPLIES ON NEXT LAUNCH)");
+                y += 18.0;
+                for (i, pref) in [
+                    crate::storage::GpuPreference::WindowsDefault,
+                    crate::storage::GpuPreference::HighPerformance,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let bx = cx + i as f32 * (half + col_gap);
+                    let active = settings.gpu_preference == pref;
+                    self.draw_small_pill(
+                        scene,
+                        s,
+                        pal,
+                        bdr,
+                        bx,
+                        y,
+                        half,
+                        32.0,
+                        pref.label(),
+                        active,
+                        SettingsWinAction::SetGpuPreference(pref),
+                    );
+                }
+                y += 44.0;
                 self.draw_action_btn(scene, s, pal, card_a, bdr, cx, y, half, 34.0, "Preview Liquid Glass Notification", SettingsWinAction::PreviewNotification);
                 self.draw_action_btn(scene, s, pal, card_a, bdr, cx + half + col_gap, y, half, 34.0, "Restore Removed Dock Apps", SettingsWinAction::RestoreDockItems);
                 y += 44.0;

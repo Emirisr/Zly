@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use super::persistence::save_settings;
 use super::theme::{
-    DockStyle, GlassMode, PopoverStyleMode, RimOpticsPreset, RimOpticsScope, SurfaceTheme,
-    ThemePalette,
+    DockStyle, GlassMode, GpuPreference, PopoverStyleMode, RimOpticsPreset, RimOpticsScope,
+    SurfaceTheme, ThemePalette,
 };
 
 #[derive(Debug, Clone)]
@@ -172,6 +172,8 @@ pub struct UserSettings {
     pub notif_duration_secs: u8,
     /// Maximum number of stacked floating banners visible on screen at once (`1..=5`, default `3`).
     pub notif_max_banners: u8,
+    /// Graphics adapter preference (`WindowsDefault` iGPU matching DWM vs `HighPerformance` dGPU; applies on restart).
+    pub gpu_preference: GpuPreference,
 }
 
 impl Default for UserSettings {
@@ -291,6 +293,7 @@ impl Default for UserSettings {
             notif_compact_mode: false,
             notif_duration_secs: 5,
             notif_max_banners: 3,
+            gpu_preference: GpuPreference::WindowsDefault,
         }
     }
 }

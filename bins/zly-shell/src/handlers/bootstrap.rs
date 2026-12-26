@@ -65,7 +65,7 @@ use crate::spotlight::{
 };
 #[allow(unused_imports)]
 use crate::storage::{
-    PlaceKind, SurfaceTheme, cycle_app_slot_preset, default_hotkeys, default_places,
+    GpuPreference, PlaceKind, SurfaceTheme, cycle_app_slot_preset, default_hotkeys, default_places,
     save_app_slots, save_hotkeys, save_places, save_settings,
 };
 #[allow(unused_imports)]
@@ -76,7 +76,7 @@ use crate::topbar::{TOPBAR_H_LOGICAL, TopBarAction, TopBarState};
 use crate::window_chrome::{CHROME_H_LOGICAL, CHROME_W_LOGICAL, ChromeAction};
 #[allow(unused_imports)]
 use crate::window_host::{
-    ActiveExternalGenie, SharedGpuCore, WindowSlot, WindowSurface, ZlyUserEvent,
+    ActiveExternalGenie, SharedGpuCore, WindowSlot, WindowSurface, ZlyUserEvent, align_up_4,
     create_window_surface, extract_hwnd, keycode_to_win32_vk, select_surface_format,
 };
 use crate::ZlyApp;
@@ -144,15 +144,33 @@ impl ZlyApp {
                 .create_surface(spot_win.clone())
                 .expect("create spotlight DxgiFromVisual surface");
 
+            let power_preference = match self.state.settings.gpu_preference {
+                GpuPreference::WindowsDefault => wgpu::PowerPreference::LowPower,
+                GpuPreference::HighPerformance => wgpu::PowerPreference::HighPerformance,
+            };
             let adapter = instance
                 .request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    power_preference,
                     compatible_surface: Some(&spot_surface),
                     force_fallback_adapter: false,
                     ..Default::default()
                 })
                 .await
                 .expect("find DX12 GPU adapter");
+            if crate::diag::is_enabled() {
+                let info = adapter.get_info();
+                crate::diag::log(
+                    "GPU_ADAPTER",
+                    &format!(
+                        "pref={:?} name={} vendor=0x{:X} type={:?} backend={:?}",
+                        self.state.settings.gpu_preference,
+                        info.name,
+                        info.vendor,
+                        info.device_type,
+                        info.backend
+                    ),
+                );
+            }
             let (device, queue) = adapter
                 .request_device(&wgpu::DeviceDescriptor::default())
                 .await
@@ -216,8 +234,8 @@ impl ZlyApp {
 
         self.state.dcomp_active = core.dcomp_supported;
 
-        // 3. Create macOS Top Menu Bar Window (28px tall, full width, NOACTIVATE + skip_taskbar)
-        let tb_h_phys = (TOPBAR_H_LOGICAL * sf).round().max(24.0) as u32;
+        // 3. Create macOS Top Menu Bar Window (32px tall, full width, NOACTIVATE + skip_taskbar)
+        let tb_h_phys = align_up_4((TOPBAR_H_LOGICAL * sf).round().max(24.0) as u32);
         let tb_attrs = Window::default_attributes()
             .with_title("Zly Menu Bar")
             .with_inner_size(PhysicalSize::new(metrics.mon_w, tb_h_phys))
@@ -250,7 +268,7 @@ impl ZlyApp {
         let (dock_w_log, dock_h_log) = init_dock_state
             .preferred_window_size_log(&self.state.settings, metrics.mon_w as f32 / sf);
         let dock_w_phys = metrics.mon_w.max(360);
-        let dock_h_phys = (dock_h_log * sf).round().max(80.0) as u32;
+        let dock_h_phys = align_up_4((dock_h_log * sf).round().max(80.0) as u32);
         init_dock_state.width_log = dock_w_phys as f32 / sf;
         init_dock_state.height_log = dock_h_phys as f32 / sf;
         let _ = dock_w_log;
@@ -282,8 +300,8 @@ impl ZlyApp {
         self.dock_state = init_dock_state;
 
         // 4a. Create separate Floating Dock Right-Click Context Menu Window (hidden until right-click!)
-        let dm_w_phys = (DOCK_MENU_W_LOGICAL * sf).round() as u32;
-        let dm_h_phys = (DOCK_MENU_H_LOGICAL * sf).round() as u32;
+        let dm_w_phys = align_up_4((DOCK_MENU_W_LOGICAL * sf).round() as u32);
+        let dm_h_phys = align_up_4((DOCK_MENU_H_LOGICAL * sf).round() as u32);
         let dm_attrs = Window::default_attributes()
             .with_title("Zly Dock Menu")
             .with_inner_size(PhysicalSize::new(dm_w_phys, dm_h_phys))
@@ -303,8 +321,8 @@ impl ZlyApp {
         let dm_bundle = create_window_surface(&core, WindowSlot::DockMenu.index(), dm_win, dm_hwnd, [dock_x, dock_y]);
 
         // 4b. Create macOS Control Center Popover Window (top-right under Top Bar)
-        let cc_w_phys = (CC_W_LOGICAL * sf).round() as u32;
-        let cc_h_phys = (CC_H_LOGICAL * sf).round() as u32;
+        let cc_w_phys = align_up_4((CC_W_LOGICAL * sf).round() as u32);
+        let cc_h_phys = align_up_4((CC_H_LOGICAL * sf).round() as u32);
         let cc_x = metrics.mon_x + metrics.mon_w as i32 - cc_w_phys as i32 - (10.0 * sf).round() as i32;
         let cc_y = metrics.mon_y + tb_h_phys as i32 + (6.0 * sf).round() as i32;
         let cc_attrs = Window::default_attributes()
@@ -327,8 +345,8 @@ impl ZlyApp {
         let cc_bundle = create_window_surface(&core, WindowSlot::ControlCenter.index(), cc_win, cc_hwnd, [cc_x, cc_y]);
 
         // 4c. Create macOS Liquid Glass Window Switcher (`Alt + \``)
-        let sw_w_phys = (SWITCHER_W_LOGICAL * sf).round() as u32;
-        let sw_h_phys = (SWITCHER_H_LOGICAL * sf).round() as u32;
+        let sw_w_phys = align_up_4((SWITCHER_W_LOGICAL * sf).round() as u32);
+        let sw_h_phys = align_up_4((SWITCHER_H_LOGICAL * sf).round() as u32);
         let sw_x = metrics.mon_x + ((metrics.mon_w as i32 - sw_w_phys as i32) / 2);
         let sw_y = metrics.mon_y + ((metrics.mon_h as i32 - sw_h_phys as i32) / 2);
         let sw_attrs = Window::default_attributes()
@@ -351,8 +369,8 @@ impl ZlyApp {
         let sw_bundle = create_window_surface(&core, WindowSlot::Switcher.index(), sw_win, sw_hwnd, [sw_x, sw_y]);
 
         // 4d. Create Zly Liquid Glass Desktop Right-Click Context Menu Window (slot 6)
-        let ctx_w_phys = (CTX_MENU_W_LOGICAL * sf).round() as u32;
-        let ctx_h_phys = (CTX_MENU_H_LOGICAL * sf).round() as u32;
+        let ctx_w_phys = align_up_4((CTX_MENU_W_LOGICAL * sf).round() as u32);
+        let ctx_h_phys = align_up_4((CTX_MENU_H_LOGICAL * sf).round() as u32);
         let ctx_attrs = Window::default_attributes()
             .with_title("Zly Desktop Menu")
             .with_inner_size(PhysicalSize::new(ctx_w_phys, ctx_h_phys))
@@ -372,8 +390,8 @@ impl ZlyApp {
         let ctx_bundle = create_window_surface(&core, WindowSlot::DesktopMenu.index(), ctx_win, ctx_hwnd, [200, 200]);
 
         // 4e. Create Floating macOS Traffic-Light Window Controls Overlay (slot 7, NOACTIVATE!)
-        let wc_w_phys = (CHROME_W_LOGICAL * sf).round() as u32;
-        let wc_h_phys = (CHROME_H_LOGICAL * sf).round() as u32;
+        let wc_w_phys = align_up_4((CHROME_W_LOGICAL * sf).round() as u32);
+        let wc_h_phys = align_up_4((CHROME_H_LOGICAL * sf).round() as u32);
         let wc_attrs = Window::default_attributes()
             .with_title("Zly Window Controls")
             .with_inner_size(PhysicalSize::new(wc_w_phys, wc_h_phys))
@@ -415,8 +433,8 @@ impl ZlyApp {
             create_window_surface(&core, WindowSlot::GenieOverlay.index(), go_win, go_hwnd, [metrics.mon_x, metrics.mon_y]);
 
         // 4g. Create Zly Liquid Glass macOS Notification Banner Overlay (slot 9, top-right under Top Bar!)
-        let nw_phys = (NOTIF_W_LOGICAL * sf).round() as u32;
-        let nh_phys = (NOTIF_H_LOGICAL * sf).round() as u32;
+        let nw_phys = align_up_4((NOTIF_W_LOGICAL * sf).round() as u32);
+        let nh_phys = align_up_4((NOTIF_H_LOGICAL * sf).round() as u32);
         let nx = metrics.mon_x + metrics.mon_w as i32 - nw_phys as i32 + (8.0 * sf).round() as i32;
         let ny = metrics.mon_y + tb_h_phys as i32 + (4.0 * sf).round() as i32;
         let notif_attrs = Window::default_attributes()
@@ -439,8 +457,8 @@ impl ZlyApp {
         let notif_bundle = create_window_surface(&core, WindowSlot::Notifications.index(), notif_win, notif_hwnd, [nx, ny]);
 
         // 4h. Standalone Dedicated Zly Settings Window (slot 10 — completely separate from Spotlight!)
-        let swin_w_phys = (SETTINGS_W_LOGICAL * sf).round() as u32;
-        let swin_h_phys = (SETTINGS_H_LOGICAL * sf).round() as u32;
+        let swin_w_phys = align_up_4((SETTINGS_W_LOGICAL * sf).round() as u32);
+        let swin_h_phys = align_up_4((SETTINGS_H_LOGICAL * sf).round() as u32);
         let swin_x = metrics.mon_x + ((metrics.mon_w as i32 - swin_w_phys as i32) / 2);
         let swin_y = metrics.mon_y + ((metrics.mon_h as i32 - swin_h_phys as i32) / 2);
         let swin_win = Arc::new(
@@ -464,8 +482,8 @@ impl ZlyApp {
         let swin_bundle = create_window_surface(&core, WindowSlot::Settings.index(), swin_win, swin_hwnd, [swin_x, swin_y]);
 
         // 4i. Dedicated Wi-Fi & Bluetooth Popover (slot 11)
-        let np_w_phys = (NET_W_LOGICAL * sf).round() as u32;
-        let np_h_phys = (NET_H_LOGICAL * sf).round() as u32;
+        let np_w_phys = align_up_4((NET_W_LOGICAL * sf).round() as u32);
+        let np_h_phys = align_up_4((NET_H_LOGICAL * sf).round() as u32);
         let np_x = (metrics.mon_x + metrics.mon_w as i32 - np_w_phys as i32 - (120.0 * sf).round() as i32)
             .max(metrics.mon_x + 8);
         let np_y = metrics.mon_y + tb_h_phys as i32 + (6.0 * sf).round() as i32;
@@ -490,8 +508,8 @@ impl ZlyApp {
         let np_bundle = create_window_surface(&core, WindowSlot::NetworkPopover.index(), np_win, np_hwnd, [np_x, np_y]);
 
         // 4j. Dedicated Audio Volume & Per-App Mixer Popover (slot 12)
-        let ap_w_phys = (AUDIO_W_LOGICAL * sf).round() as u32;
-        let ap_h_phys = (AUDIO_H_LOGICAL * sf).round() as u32;
+        let ap_w_phys = align_up_4((AUDIO_W_LOGICAL * sf).round() as u32);
+        let ap_h_phys = align_up_4((AUDIO_H_LOGICAL * sf).round() as u32);
         let ap_x = (metrics.mon_x + metrics.mon_w as i32 - ap_w_phys as i32 - (84.0 * sf).round() as i32)
             .max(metrics.mon_x + 8);
         let ap_y = metrics.mon_y + tb_h_phys as i32 + (6.0 * sf).round() as i32;
@@ -516,8 +534,8 @@ impl ZlyApp {
         let ap_bundle = create_window_surface(&core, WindowSlot::AudioPopover.index(), ap_win, ap_hwnd, [ap_x, ap_y]);
 
         // 4k. Dedicated System Health & Utilities Popover (slot 13)
-        let hp_w_phys = (HEALTH_W_LOGICAL * sf).round() as u32;
-        let hp_h_phys = (HEALTH_H_LOGICAL * sf).round() as u32;
+        let hp_w_phys = align_up_4((HEALTH_W_LOGICAL * sf).round() as u32);
+        let hp_h_phys = align_up_4((HEALTH_H_LOGICAL * sf).round() as u32);
         let hp_x = (metrics.mon_x + metrics.mon_w as i32 - hp_w_phys as i32 - (210.0 * sf).round() as i32)
             .max(metrics.mon_x + 8);
         let hp_y = metrics.mon_y + tb_h_phys as i32 + (6.0 * sf).round() as i32;
@@ -542,8 +560,8 @@ impl ZlyApp {
         let hp_bundle = create_window_surface(&core, WindowSlot::HealthPopover.index(), hp_win, hp_hwnd, [hp_x, hp_y]);
 
         // 4l. Dedicated System & Power Dropdown Menu (slot 14)
-        let pm_w_phys = (POWER_MENU_W_LOGICAL * sf).round() as u32;
-        let pm_h_phys = (POWER_MENU_H_LOGICAL * sf).round() as u32;
+        let pm_w_phys = align_up_4((POWER_MENU_W_LOGICAL * sf).round() as u32);
+        let pm_h_phys = align_up_4((POWER_MENU_H_LOGICAL * sf).round() as u32);
         let pm_win = Arc::new(
             event_loop
                 .create_window(
@@ -564,8 +582,8 @@ impl ZlyApp {
         let pm_bundle = create_window_surface(&core, WindowSlot::PowerMenu.index(), pm_win, pm_hwnd, [8, tb_h_phys as i32]);
 
         // 4m. Dedicated FPS & Frame-Time Telemetry Popover (slot 15)
-        let fp_w_phys = (FPS_W_LOGICAL * sf).round() as u32;
-        let fp_h_phys = (FPS_H_LOGICAL * sf).round() as u32;
+        let fp_w_phys = align_up_4((FPS_W_LOGICAL * sf).round() as u32);
+        let fp_h_phys = align_up_4((FPS_H_LOGICAL * sf).round() as u32);
         let fp_x = (metrics.mon_x + metrics.mon_w as i32 - fp_w_phys as i32 - (260.0 * sf).round() as i32)
             .max(metrics.mon_x + 8);
         let fp_y = metrics.mon_y + tb_h_phys as i32 + (6.0 * sf).round() as i32;
@@ -590,8 +608,8 @@ impl ZlyApp {
         let fp_bundle = create_window_surface(&core, WindowSlot::FpsPopover.index(), fp_win, fp_hwnd, [fp_x, fp_y]);
 
         // 4n. Dedicated Clipboard History Popover (slot 16)
-        let cp_w_phys = (CLIP_W_LOGICAL * sf).round() as u32;
-        let cp_h_phys = (CLIP_H_LOGICAL * sf).round() as u32;
+        let cp_w_phys = align_up_4((CLIP_W_LOGICAL * sf).round() as u32);
+        let cp_h_phys = align_up_4((CLIP_H_LOGICAL * sf).round() as u32);
         let cp_x = (metrics.mon_x + metrics.mon_w as i32 - cp_w_phys as i32 - (170.0 * sf).round() as i32)
             .max(metrics.mon_x + 8);
         let cp_y = metrics.mon_y + tb_h_phys as i32 + (6.0 * sf).round() as i32;

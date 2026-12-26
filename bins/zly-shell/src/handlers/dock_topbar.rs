@@ -280,7 +280,9 @@ impl ZlyApp {
                 if let (Some(core), Some(tb)) = (&self.gpu_core, &mut self.topbar) {
                     let sf = tb.window.scale_factor() as f32;
                     let metrics = Win32Shell::primary_monitor_metrics();
-                    let want_h = (TOPBAR_H_LOGICAL * sf).round().max(26.0) as u32;
+                    let want_h = crate::window_host::align_up_4(
+                        (TOPBAR_H_LOGICAL * sf).round().max(26.0) as u32,
+                    );
                     let _ = tb.window.request_inner_size(PhysicalSize::new(metrics.mon_w, want_h));
                     tb.handle_resize(core, PhysicalSize::new(metrics.mon_w, want_h));
                     self.topbar_state.width_log = metrics.mon_w as f32 / sf;
@@ -470,18 +472,15 @@ impl ZlyApp {
             self.dock_dirty = false;
             if crate::diag::is_enabled() {
                 let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                let w_actual = dk.window.inner_size();
-                let p_actual = dk.window.outer_position().ok().map(|p| [p.x, p.y]);
                 crate::diag::log(
                     "DOCK_PRESENT",
                     &format!(
-                        "render={dt_ms:.2}ms dk_pos={:?} actual_pos={:?} dk_sz={:?} actual_sz={}x{} w_log={:.1} pill={:?} h_act={} h_mix={:.3} rgn={:?}",
+                        "render={dt_ms:.2}ms dk_pos={:?} dk_sz={:?} w_log={:.1} h_log={:.1} gap={} pill={:?} h_act={} h_mix={:.3} rgn={:?}",
                         dk.pos_phys,
-                        p_actual,
                         dk.size_phys,
-                        w_actual.width,
-                        w_actual.height,
                         self.dock_state.width_log,
+                        self.dock_state.height_log,
+                        self.state.settings.dock_bottom_gap,
                         self.dock_state.pill_rect_log,
                         self.dock_state.app_harmony_active,
                         self.dock_state.app_harmony_mix,
@@ -645,6 +644,11 @@ impl ZlyApp {
                 }
             }
             WindowEvent::Moved(pos) => {
+                // Ignore minimized/offscreen Win32 sentinel coordinates (`-32000, -32000`)
+                // so `Win+D` or OS minimize never triggers a tight `SetWindowPos` spin loop.
+                if pos.x <= -10000 || pos.y <= -10000 {
+                    return;
+                }
                 if crate::diag::is_enabled() {
                     crate::diag::log(
                         "DOCK_WM_MOVED",
