@@ -11,26 +11,14 @@ use zly_gpu::{UiQuad, UiScene, UiTextRun, srgb_rgba};
 use zly_win32::{FpsTelemetry, GpuTelemetry, PingTelemetry, SystemHealthMetrics, SystemStatus};
 
 use crate::storage::{CustomAppSlot, UserSettings};
+use crate::ui_kit::HitBox;
 
 pub const TOPBAR_H_LOGICAL: f32 = 32.0;
 
 const TEXT_PRIMARY: [u8; 4] = [0xF4, 0xF4, 0xF5, 0xFF];
 const TEXT_SECONDARY: [u8; 4] = [0xA1, 0xA1, 0xAA, 0xFF];
 
-#[derive(Debug, Clone, Copy)]
-pub struct TopBarHitRect {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub action: TopBarAction,
-}
-
-impl TopBarHitRect {
-    pub fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
-    }
-}
+pub type TopBarHitRect = HitBox<TopBarAction>;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TopBarAction {
@@ -91,7 +79,12 @@ impl TopBarState {
             cursor_log: [-100.0, -100.0],
             hovered: false,
             active_app: "Zly".to_owned(),
-            status: zly_win32::Win32Shell::system_status(),
+            status: SystemStatus {
+                time_str: String::new(),
+                date_str: String::new(),
+                battery_percent: None,
+                is_charging: false,
+            },
             health: SystemHealthMetrics::default(),
             gpu: GpuTelemetry::default(),
             fps: FpsTelemetry::default(),
@@ -163,7 +156,7 @@ impl TopBarState {
             scene.quads.push(UiQuad::backdrop_preview(w, h));
         }
 
-        // Unified theme Top Bar surface
+        // Pure calm flat Top Bar surface (strictly single-tone matte/smoked — zero gradients!)
         scene.quads.push(UiQuad::squircle(
             0.0,
             0.0,
@@ -182,9 +175,9 @@ impl TopBarState {
             1.0 * s,
             0.0,
             if glass_mix > 0.12 {
-                srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], 0.55)
+                srgb_rgba(0xFF, 0xFF, 0xFF, 0.10)
             } else {
-                srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
+                srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 0.90)
             },
             [0.0; 4],
             0.0,
@@ -305,7 +298,7 @@ impl TopBarState {
         // === RIGHT CLUSTER (right-to-left, strictly modular & zero duplication!) ===
         let mut rx = self.width_log - 8.0;
 
-        // 1. Safe Quit ("×")
+        // 1. Safe Quit ("×") — zero surrounding box/border on hover; ONLY the X glyph turns red!
         let quit_w = 26.0;
         rx -= quit_w;
         let quit_r = TopBarHitRect {
@@ -316,26 +309,13 @@ impl TopBarState {
             action: TopBarAction::QuitShell,
         };
         let q_hov = self.hovered && quit_r.contains(self.cursor_log[0], self.cursor_log[1]);
-        if q_hov {
-            scene.quads.push(UiQuad::squircle(
-                quit_r.x * s,
-                quit_r.y * s,
-                quit_r.w * s,
-                quit_r.h * s,
-                6.0 * s,
-                srgb_rgba(0x2D, 0x18, 0x1A, 0.92),
-                srgb_rgba(0x55, 0x26, 0x2A, 0.95),
-                1.0 * s,
-                0.0,
-            ));
-        }
         scene.quads.push(UiQuad::glyph(
             (quit_r.x + 7.0) * s,
             (quit_r.y + 7.0) * s,
             12.0 * s,
             8,
             if q_hov {
-                srgb_rgba(0xF0, 0x71, 0x78, 1.0)
+                srgb_rgba(0xEF, 0x44, 0x44, 1.0)
             } else {
                 srgb_rgba(0xA1, 0xA1, 0xAA, 0.92)
             },

@@ -1,33 +1,33 @@
-//! Zly Native Liquid Glass Notification Banners + Top Bar Notification Center.
+//! Zly Native TopBar-Harmonized Liquid Glass Notification Banners + Dynamic Notification Center.
 //!
 //! Design Philosophy (Linear / Apple Pro Restraint):
-//! - Calm TopBar-matched neutral smoked Liquid Glass (`notif_glass_percent`, default 24%) —
-//!   ZERO chunky double-bezel pillow boxes, ZERO generic `[Z]` placeholder icons!
-//! - Renders each sender application's REAL native 256x256 mipmapped icon (WhatsApp, Discord,
-//!   Chrome, Snipping Tool, Teams, Telegram, Steam, etc.) with optional icon-hide & compact modes.
-//! - Strict 2-tone typography hierarchy (`#F4F4F5` primary + `#A1A1AA` secondary), subtle 1px
-//!   hairline borders, right-to-left draining bottom countdown hairline on live floating banners,
-//!   and flat whisper-quiet list rows inside the Notification Center drawer.
+//! - Shares the exact TopBar gradient smoked-glass language (`ui_kit::PopoverStyle`) & customizable
+//!   rim optics (`settings.popover_rim_optics()`) — zero flat monochrome slab!
+//! - 100% dynamic Notification Center drawer height strictly matching notification history count
+//!   (compact empty state instead of a giant empty box!).
+//! - Strict 2-tone typography hierarchy (`#F4F4F5` primary + `#84848E` secondary), real 256x256
+//!   sender app icons, and right-to-left draining bottom countdown hairline on live floating banners.
 
 use std::time::{Duration, Instant};
 
 use zly_core::spring::{Spring, SpringParams};
 use zly_gpu::{FULL_CLIP, GlassRenderer, UiQuad, UiScene, UiSprite, UiTextRun, srgb_rgba};
-use zly_win32::{CapturedNotification, Win32Shell};
+use zly_win32::CapturedNotification;
 
 use crate::icons::AsyncIconLoader;
-use crate::storage::{ThemePalette, UserSettings};
+use crate::storage::UserSettings;
+use crate::ui_kit::{
+    HitBox, POP_TEXT_PRIMARY, POP_TEXT_SECONDARY, PopoverStyle, draw_monolith_sep,
+    draw_popover_button, draw_popover_card, draw_popover_divider, draw_popover_shell_rect,
+    reset_glass_scene,
+};
 
 pub const NOTIF_W_LOGICAL: f32 = 368.0; // 340px card/panel + 14px clean margin each side
-pub const NOTIF_H_LOGICAL: f32 = 468.0; // Fits full Notification Center drawer OR up to 5 stacked banners
+pub const NOTIF_H_LOGICAL: f32 = 468.0; // Max logical height ceiling (dynamically shrinks to content!)
 const PAD_X: f32 = 14.0;
-const PAD_TOP: f32 = 10.0;
+const PAD_TOP: f32 = 8.0;
 const CARD_W: f32 = 340.0;
 const CARD_GAP: f32 = 8.0;
-
-// Strict 2-Tone Typography Hierarchy (Visual Craft Standard)
-const TEXT_PRIMARY: [u8; 4] = [0xF4, 0xF4, 0xF5, 0xFF];
-const TEXT_SECONDARY: [u8; 4] = [0xA1, 0xA1, 0xAA, 0xFF];
 
 pub struct BannerItem {
     pub id: u64,
@@ -61,29 +61,12 @@ pub enum NotifAction {
     ToggleDoNotDisturb,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct NotifHit {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub action: NotifAction,
-}
-
-impl NotifHit {
-    pub fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
-    }
-}
+pub type NotifHit = HitBox<NotifAction>;
 
 pub struct NotificationState {
-    /// Live floating toast banners currently visible on screen.
     pub items: Vec<BannerItem>,
-    /// Persistent history shown inside Top Bar Notification Center.
     pub history: Vec<StoredNotification>,
-    /// Whether the Top Bar Notification Center drawer is currently open.
     pub drawer_open: bool,
-    /// When enabled, new notifications still log into Notification Center history silently.
     pub do_not_disturb: bool,
     pub unread_count: usize,
     pub drawer_scale: Spring,
@@ -126,7 +109,13 @@ impl NotificationState {
         self.drawer_open = false;
     }
 
-    pub fn push(&mut self, notif: CapturedNotification, settings: &UserSettings) -> bool {
+    pub fn push(
+        &mut self,
+        notif: CapturedNotification,
+        settings: &UserSettings,
+        time_label: String,
+        resolved_icon_key: Option<String>,
+    ) -> bool {
         let sig = format!("{}|{}|{}", notif.app_name, notif.title, notif.body);
         if let Some((ref prev, ts)) = self.last_dedup
             && prev == &sig
@@ -138,12 +127,8 @@ impl NotificationState {
 
         let id = self.next_id;
         self.next_id += 1;
-        let time_label = Win32Shell::system_status().time_str;
-        let icon_key = notif
-            .icon_key
-            .or_else(|| Win32Shell::resolve_app_icon_key(&notif.app_name));
+        let icon_key = notif.icon_key.or(resolved_icon_key);
 
-        // Always record into Notification Center history
         self.history.insert(
             0,
             StoredNotification {
@@ -162,7 +147,6 @@ impl NotificationState {
             self.unread_count = (self.unread_count + 1).min(99);
         }
 
-        // Respect both Do Not Disturb AND the user's "Show Banners on Main Screen" setting!
         if self.do_not_disturb || !settings.notif_show_banners {
             return self.drawer_open;
         }
@@ -248,7 +232,6 @@ impl NotificationState {
                     item.opacity.set_target(0.0);
                     changed = true;
                 } else if !self.hovered {
-                    // Smoothly animate the thin bottom countdown hairline while live
                     changed = true;
                 }
             }
@@ -281,10 +264,50 @@ impl NotificationState {
         }
     }
 
-    /// Tight physical-pixel hit region so empty space below active banners NEVER blocks clicks!
+    /// Exact dynamic drawer panel height strictly matching notification count (ZERO giant empty box!).
+    pub fn drawer_panel_height_log(&self, settings: &UserSettings) -> f32 {
+        let compact = settings.notif_compact_mode;
+        let inner_h = if compact { 52.0 } else { 66.0 };
+        let row_gap = 6.0;
+        let max_panel_h = NOTIF_H_LOGICAL - PAD_TOP - 10.0;
+        if self.history.is_empty() {
+            106.0
+        } else {
+            let max_rows = ((max_panel_h - 60.0) / (inner_h + row_gap)).floor().max(1.0) as usize;
+            let n = self.history.len().min(max_rows);
+            (52.0 + n as f32 * inner_h + (n.saturating_sub(1)) as f32 * row_gap + 12.0)
+                .min(max_panel_h)
+                .ceil()
+        }
+    }
+
+    /// Dynamic logical window height for both Notification Center drawer AND live floating banners.
+    pub fn preferred_window_height_log(&self, settings: &UserSettings) -> f32 {
+        if self.drawer_open {
+            (PAD_TOP + self.drawer_panel_height_log(settings) + 10.0).ceil()
+        } else if self.items.is_empty() {
+            120.0
+        } else {
+            let card_h = Self::banner_card_h(settings);
+            (PAD_TOP
+                + self.items.len() as f32 * card_h
+                + (self.items.len().saturating_sub(1)) as f32 * CARD_GAP
+                + 12.0)
+                .min(NOTIF_H_LOGICAL)
+                .ceil()
+        }
+    }
+
+    /// Tight physical-pixel hit region so empty space around active banners/drawer NEVER blocks clicks!
     pub fn hit_region_phys(&self, sf: f32, settings: &UserSettings) -> Option<[i32; 4]> {
         if self.drawer_open {
-            return None;
+            let ph = self.drawer_panel_height_log(settings);
+            return Some([
+                ((PAD_X - 2.0) * sf).floor().max(0.0) as i32,
+                ((PAD_TOP - 2.0) * sf).floor().max(0.0) as i32,
+                ((PAD_X + CARD_W + 2.0) * sf).ceil() as i32,
+                ((PAD_TOP + ph + 2.0) * sf).ceil() as i32,
+            ]);
         }
         if self.items.is_empty() {
             return Some([0, 0, 1, 1]);
@@ -293,7 +316,7 @@ impl NotificationState {
         let total_h = PAD_TOP
             + self.items.len() as f32 * card_h
             + (self.items.len().saturating_sub(1)) as f32 * CARD_GAP
-            + 14.0;
+            + 12.0;
         Some([
             0,
             0,
@@ -314,49 +337,37 @@ impl NotificationState {
         time_sec: f32,
         scene: &mut UiScene,
     ) {
-        scene.quads.clear();
-        scene.icon_sprites.clear();
-        scene.preview_sprite = None;
-        scene.genie_sprite = None;
-        scene.texts.clear();
-        scene.caret = None;
         self.hits.clear();
 
         let s = scale;
         let glass_mix = settings.notif_glass_mix();
-        let pal = settings.palette();
-
-        scene.scale_factor = scale;
-        scene.time_sec = time_sec;
-        scene.cursor_px = [self.cursor_log[0] * s, self.cursor_log[1] * s];
-        scene.win_anim = if self.drawer_open {
+        let total_h = self.preferred_window_height_log(settings);
+        let win_anim = if self.drawer_open {
             [self.drawer_scale.value, self.drawer_opacity.value, 0.0, 0.5]
         } else {
             [1.0, 1.0, 0.0, 0.5]
         };
-        scene.win_rect_norm = win_rect_norm;
-        scene.glass_mode = if glass_mix > 0.005 { 1 } else { 0 };
-        scene.glass_mix = glass_mix;
-        scene.clear_color = if dcomp_active {
-            [0.0, 0.0, 0.0, 0.0]
-        } else {
-            [0.0056, 0.0056, 0.0070, 1.0]
-        };
 
-        if !dcomp_active {
-            scene.quads.push(UiQuad::backdrop_preview(
-                NOTIF_W_LOGICAL * s,
-                NOTIF_H_LOGICAL * s,
-            ));
-        }
+        reset_glass_scene(
+            scene,
+            scale,
+            time_sec,
+            self.cursor_log,
+            win_anim,
+            win_rect_norm,
+            glass_mix,
+            dcomp_active,
+            Some((NOTIF_W_LOGICAL * s, total_h * s)),
+        );
+        scene.rim_optics = settings.popover_rim_optics();
+        let style = PopoverStyle::from_settings(settings, glass_mix);
 
         if self.drawer_open {
             self.build_notification_center_drawer(
                 renderer,
                 icon_loader,
                 s,
-                glass_mix,
-                pal,
+                &style,
                 settings,
                 scene,
             );
@@ -392,8 +403,7 @@ impl NotificationState {
                 CARD_W,
                 card_h,
                 s,
-                glass_mix,
-                pal,
+                &style,
                 alpha,
                 &item.app_name,
                 &item.time_label,
@@ -416,54 +426,39 @@ impl NotificationState {
         renderer: &GlassRenderer,
         icon_loader: &mut AsyncIconLoader,
         s: f32,
-        glass_mix: f32,
-        pal: ThemePalette,
+        style: &PopoverStyle,
         settings: &UserSettings,
         scene: &mut UiScene,
     ) {
         let px = PAD_X;
         let py = PAD_TOP;
         let pw = CARD_W;
-        let ph = NOTIF_H_LOGICAL - PAD_TOP - 14.0;
+        let ph = self.drawer_panel_height_log(settings);
+        let pal = style.pal;
 
-        // Calm TopBar-toned Liquid Glass panel (`UiQuad::squircle`, ZERO thick 3D Dock bevel!)
-        let panel_border = if glass_mix > 0.12 {
-            srgb_rgba(0xFF, 0xFF, 0xFF, 0.11)
-        } else {
-            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
-        };
-        scene.quads.push(UiQuad::squircle(
-            px * s,
-            py * s,
-            pw * s,
-            ph * s,
+        // Pure calm flat TopBar-matched panel (zero gradients, zero header wash!)
+        draw_popover_shell_rect(scene, s, style, px, py, pw, ph, 12.0);
+
+        // Clean Header Row
+        scene.quads.push(UiQuad::glyph(
+            (px + 14.0) * s,
+            (py + 15.0) * s,
             14.0 * s,
-            srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
-            panel_border,
-            1.0 * s,
-            if glass_mix > 0.005 { 0.88 } else { 0.0 },
+            43,
+            srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.95),
         ));
-
-        // Clean Header Row: "Notifications" + equal-height calm DND & Clear buttons
         scene.texts.push(
             UiTextRun::single_line(
                 "Notifications".to_owned(),
-                (px + 14.0) * s,
+                (px + 34.0) * s,
                 (py + 13.5) * s,
-                136.0 * s,
+                120.0 * s,
                 13.5 * s,
                 18.0 * s,
-                TEXT_PRIMARY,
+                POP_TEXT_PRIMARY,
             )
             .bold(),
         );
-
-        let btn_a = if glass_mix > 0.15 { 0.48 } else { 0.96 };
-        let btn_bdr = if glass_mix > 0.15 {
-            srgb_rgba(0xFF, 0xFF, 0xFF, 0.10)
-        } else {
-            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
-        };
 
         let dnd_hit = NotifHit {
             x: px + pw - 144.0,
@@ -473,42 +468,18 @@ impl NotificationState {
             action: NotifAction::ToggleDoNotDisturb,
         };
         let dnd_hov = self.hovered && dnd_hit.contains(self.cursor_log[0], self.cursor_log[1]);
-        scene.quads.push(UiQuad::squircle(
-            dnd_hit.x * s,
-            dnd_hit.y * s,
-            dnd_hit.w * s,
-            dnd_hit.h * s,
-            6.0 * s,
-            if self.do_not_disturb {
-                srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.24)
-            } else if dnd_hov {
-                srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], btn_a)
-            } else {
-                srgb_rgba(pal.card[0], pal.card[1], pal.card[2], btn_a)
-            },
-            if self.do_not_disturb {
-                srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.65)
-            } else {
-                btn_bdr
-            },
-            1.0 * s,
-            0.0,
-        ));
-        scene.texts.push(
-            UiTextRun::single_line(
-                if self.do_not_disturb { "DND On" } else { "DND Off" }.to_owned(),
-                dnd_hit.x * s,
-                (dnd_hit.y + 4.5) * s,
-                dnd_hit.w * s,
-                11.0 * s,
-                15.0 * s,
-                if self.do_not_disturb || dnd_hov {
-                    TEXT_PRIMARY
-                } else {
-                    TEXT_SECONDARY
-                },
-            )
-            .centered(),
+        draw_popover_button(
+            scene,
+            s,
+            style,
+            dnd_hit.x,
+            dnd_hit.y,
+            dnd_hit.w,
+            dnd_hit.h,
+            if self.do_not_disturb { "DND On" } else { "DND Off" },
+            11.0,
+            dnd_hov,
+            self.do_not_disturb,
         );
         self.hits.push(dnd_hit);
 
@@ -520,62 +491,33 @@ impl NotificationState {
             action: NotifAction::ClearAllHistory,
         };
         let clr_hov = self.hovered && clr_hit.contains(self.cursor_log[0], self.cursor_log[1]);
-        scene.quads.push(UiQuad::squircle(
-            clr_hit.x * s,
-            clr_hit.y * s,
-            clr_hit.w * s,
-            clr_hit.h * s,
-            6.0 * s,
-            if clr_hov {
-                srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], btn_a)
-            } else {
-                srgb_rgba(pal.card[0], pal.card[1], pal.card[2], btn_a)
-            },
-            btn_bdr,
-            1.0 * s,
-            0.0,
-        ));
-        scene.texts.push(
-            UiTextRun::single_line(
-                "Clear".to_owned(),
-                clr_hit.x * s,
-                (clr_hit.y + 4.5) * s,
-                clr_hit.w * s,
-                11.0 * s,
-                15.0 * s,
-                if clr_hov { TEXT_PRIMARY } else { TEXT_SECONDARY },
-            )
-            .centered(),
+        draw_popover_button(
+            scene,
+            s,
+            style,
+            clr_hit.x,
+            clr_hit.y,
+            clr_hit.w,
+            clr_hit.h,
+            "Clear",
+            11.0,
+            clr_hov,
+            false,
         );
         self.hits.push(clr_hit);
 
-        // Whisper-quiet 1px divider
-        scene.quads.push(UiQuad::squircle(
-            (px + 12.0) * s,
-            (py + 43.0) * s,
-            (pw - 24.0) * s,
-            1.0 * s,
-            0.0,
-            if glass_mix > 0.12 {
-                srgb_rgba(0xFF, 0xFF, 0xFF, 0.08)
-            } else {
-                srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 0.85)
-            },
-            [0.0; 4],
-            0.0,
-            0.0,
-        ));
+        draw_popover_divider(scene, s, style, px + 14.0, py + 42.0, pw - 28.0);
 
         if self.history.is_empty() {
             scene.texts.push(
                 UiTextRun::single_line(
                     "No recent notifications".to_owned(),
                     px * s,
-                    (py + ph * 0.48) * s,
+                    (py + 64.0) * s,
                     pw * s,
-                    12.5 * s,
+                    12.2 * s,
                     16.0 * s,
-                    TEXT_SECONDARY,
+                    POP_TEXT_SECONDARY,
                 )
                 .centered(),
             );
@@ -583,22 +525,26 @@ impl NotificationState {
         }
 
         let compact = settings.notif_compact_mode;
-        let inner_w = pw - 20.0;
+        let inner_w = pw - 22.0;
         let inner_h = if compact { 52.0 } else { 66.0 };
         let row_gap = 6.0;
         let max_rows = ((ph - 58.0) / (inner_h + row_gap)).floor().max(1.0) as usize;
-        let mut cy = py + 52.0;
+        let mut cy = py + 51.0;
 
-        for item in self.history.iter().take(max_rows) {
+        for (idx, item) in self.history.iter().take(max_rows).enumerate() {
+            if idx > 0 {
+                draw_monolith_sep(scene, s, style, px + 14.0, cy - row_gap * 0.5, pw - 28.0);
+            }
             let hit = NotifHit {
-                x: px + 10.0,
+                x: px + 11.0,
                 y: cy,
                 w: inner_w,
                 h: inner_h,
                 action: NotifAction::DismissHistory(item.id),
             };
             let hov = self.hovered && hit.contains(self.cursor_log[0], self.cursor_log[1]);
-            draw_drawer_row(
+            draw_popover_card(scene, s, style, hit.x, hit.y, hit.w, hit.h, 9.0, hov, false);
+            draw_notif_content(
                 renderer,
                 icon_loader,
                 scene,
@@ -607,8 +553,8 @@ impl NotificationState {
                 hit.w,
                 hit.h,
                 s,
-                glass_mix,
-                pal,
+                style,
+                1.0,
                 &item.app_name,
                 &item.time_label,
                 &item.title,
@@ -624,7 +570,7 @@ impl NotificationState {
     }
 }
 
-/// Renders a sleek, calm TopBar-toned Liquid Glass floating banner on the main screen.
+/// Renders a sleek TopBar-harmonized vertical-gradient floating notification banner.
 #[allow(clippy::too_many_arguments)]
 fn draw_floating_banner(
     renderer: &GlassRenderer,
@@ -635,8 +581,7 @@ fn draw_floating_banner(
     w: f32,
     h: f32,
     s: f32,
-    glass_mix: f32,
-    pal: ThemePalette,
+    style: &PopoverStyle,
     alpha: f32,
     app_name: &str,
     time_label: &str,
@@ -648,26 +593,26 @@ fn draw_floating_banner(
     card_hov: bool,
     remaining_frac: f32,
 ) {
-    let base_rgb = if card_hov { pal.card } else { pal.surface };
-    let border_col = if glass_mix > 0.12 {
-        srgb_rgba(0xFF, 0xFF, 0xFF, (if card_hov { 0.15 } else { 0.09 }) * alpha)
+    let pal = style.pal;
+    let fill_rgb = if card_hov { pal.card } else { pal.surface };
+    let border_col = if style.glass_mix > 0.12 {
+        srgb_rgba(0xFF, 0xFF, 0xFF, (if card_hov { 0.16 } else { 0.10 }) * alpha)
     } else if card_hov {
         srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], alpha)
     } else {
         srgb_rgba(pal.border[0], pal.border[1], pal.border[2], alpha)
     };
 
-    // Ultra-calm TopBar-matched Liquid Glass squircle (`n = 4.2`, restrained rim — zero glossy double-bevel!)
-    scene.quads.push(UiQuad::squircle(
+    scene.quads.push(UiQuad::flat_glass_panel(
         x * s,
         y * s,
         w * s,
         h * s,
         12.0 * s,
-        srgb_rgba(base_rgb[0], base_rgb[1], base_rgb[2], alpha),
+        srgb_rgba(fill_rgb[0], fill_rgb[1], fill_rgb[2], alpha),
         border_col,
         1.0 * s,
-        if glass_mix > 0.005 { 0.56 * alpha } else { 0.0 },
+        if style.glass_mix > 0.005 { 1.0 * alpha } else { 0.0 },
     ));
 
     draw_notif_content(
@@ -679,8 +624,7 @@ fn draw_floating_banner(
         w,
         h,
         s,
-        glass_mix,
-        pal,
+        style,
         alpha,
         app_name,
         time_label,
@@ -692,7 +636,7 @@ fn draw_floating_banner(
         card_hov,
     );
 
-    // Subtle right-to-left draining bottom countdown hairline (1.5px, cleanly inset from rim)
+    // Thin right-to-left draining bottom countdown hairline (pure flat single tone)
     if remaining_frac > 0.01 {
         let bar_max_w = (w - 32.0).max(1.0);
         let bar_w = bar_max_w * remaining_frac;
@@ -704,93 +648,12 @@ fn draw_floating_banner(
             bar_w * s,
             1.5 * s,
             0.75 * s,
-            srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.42 * alpha),
+            srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.48 * alpha),
             [0.0; 4],
             0.0,
             0.0,
         ));
     }
-}
-
-/// Renders a flat, whisper-quiet list item inside the Notification Center drawer (ZERO double-bezel!).
-#[allow(clippy::too_many_arguments)]
-fn draw_drawer_row(
-    renderer: &GlassRenderer,
-    icon_loader: &mut AsyncIconLoader,
-    scene: &mut UiScene,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    s: f32,
-    glass_mix: f32,
-    pal: ThemePalette,
-    app_name: &str,
-    time_label: &str,
-    title: &str,
-    body: &str,
-    icon_key: Option<&str>,
-    show_icon: bool,
-    compact: bool,
-    row_hov: bool,
-) {
-    // Soft flat card fill inside the glass panel — never nested double-bevel glass!
-    let fill = if row_hov {
-        srgb_rgba(
-            pal.hover[0],
-            pal.hover[1],
-            pal.hover[2],
-            if glass_mix > 0.12 { 0.46 } else { 0.96 },
-        )
-    } else {
-        srgb_rgba(
-            pal.card[0],
-            pal.card[1],
-            pal.card[2],
-            if glass_mix > 0.12 { 0.34 } else { 0.82 },
-        )
-    };
-    let border = if glass_mix > 0.12 {
-        srgb_rgba(0xFF, 0xFF, 0xFF, if row_hov { 0.13 } else { 0.06 })
-    } else if row_hov {
-        srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], 1.0)
-    } else {
-        srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 0.72)
-    };
-
-    scene.quads.push(UiQuad::squircle(
-        x * s,
-        y * s,
-        w * s,
-        h * s,
-        9.0 * s,
-        fill,
-        border,
-        1.0 * s,
-        0.0,
-    ));
-
-    draw_notif_content(
-        renderer,
-        icon_loader,
-        scene,
-        x,
-        y,
-        w,
-        h,
-        s,
-        glass_mix,
-        pal,
-        1.0,
-        app_name,
-        time_label,
-        title,
-        body,
-        icon_key,
-        show_icon,
-        compact,
-        row_hov,
-    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -803,8 +666,7 @@ fn draw_notif_content(
     w: f32,
     h: f32,
     s: f32,
-    glass_mix: f32,
-    pal: ThemePalette,
+    style: &PopoverStyle,
     alpha: f32,
     app_name: &str,
     time_label: &str,
@@ -815,6 +677,7 @@ fn draw_notif_content(
     compact: bool,
     hovered: bool,
 ) {
+    let pal = style.pal;
     let tx = if show_icon {
         let icon_sz = if compact { 24.0f32 } else { 30.0f32 };
         let ix = x + 12.0;
@@ -836,7 +699,6 @@ fn draw_notif_content(
             }
         }
 
-        // Clean neutral initial fallback ONLY when an app truly has no icon on disk (ZERO Z logo!)
         if !drew_real_icon {
             scene.quads.push(UiQuad::squircle(
                 ix * s,
@@ -845,13 +707,13 @@ fn draw_notif_content(
                 icon_sz * s,
                 icon_rad * s,
                 srgb_rgba(
-                    pal.elevated[0],
-                    pal.elevated[1],
-                    pal.elevated[2],
-                    if glass_mix > 0.15 { 0.55 * alpha } else { 0.92 * alpha },
+                    pal.card[0],
+                    pal.card[1],
+                    pal.card[2],
+                    if style.glass_mix > 0.15 { 0.65 * alpha } else { 0.96 * alpha },
                 ),
-                srgb_rgba(0xFF, 0xFF, 0xFF, 0.08 * alpha),
-                1.0 * s,
+                [0.0; 4],
+                0.0,
                 0.0,
             ));
             let initial = app_name
@@ -868,7 +730,12 @@ fn draw_notif_content(
                     icon_sz * s,
                     init_fs * s,
                     (init_fs + 3.0) * s,
-                    [TEXT_PRIMARY[0], TEXT_PRIMARY[1], TEXT_PRIMARY[2], (255.0 * alpha) as u8],
+                    [
+                        POP_TEXT_PRIMARY[0],
+                        POP_TEXT_PRIMARY[1],
+                        POP_TEXT_PRIMARY[2],
+                        (255.0 * alpha) as u8,
+                    ],
                 )
                 .bold()
                 .centered(),
@@ -882,11 +749,20 @@ fn draw_notif_content(
 
     let right_pad = 14.0;
     let tw = (x + w - tx - right_pad).max(80.0);
-    let p_col = [TEXT_PRIMARY[0], TEXT_PRIMARY[1], TEXT_PRIMARY[2], (255.0 * alpha) as u8];
-    let s_col = [TEXT_SECONDARY[0], TEXT_SECONDARY[1], TEXT_SECONDARY[2], (255.0 * alpha) as u8];
+    let p_col = [
+        POP_TEXT_PRIMARY[0],
+        POP_TEXT_PRIMARY[1],
+        POP_TEXT_PRIMARY[2],
+        (255.0 * alpha) as u8,
+    ];
+    let s_col = [
+        POP_TEXT_SECONDARY[0],
+        POP_TEXT_SECONDARY[1],
+        POP_TEXT_SECONDARY[2],
+        (255.0 * alpha) as u8,
+    ];
 
     if compact {
-        // Ultra-clean 2-line compact toast: `Title` + right timestamp/`×`, and `Body` below
         let row1_y = if body.is_empty() { y + (h - 16.0) * 0.5 } else { y + 9.5 };
         scene.texts.push(
             UiTextRun::single_line(
@@ -906,7 +782,7 @@ fn draw_notif_content(
                 (row1_y + 3.5) * s,
                 8.5 * s,
                 8,
-                srgb_rgba(0xA1, 0xA1, 0xAA, 0.95 * alpha),
+                srgb_rgba(0x84, 0x84, 0x8E, 0.95 * alpha),
             ));
         } else {
             scene.texts.push(
@@ -934,7 +810,6 @@ fn draw_notif_content(
             ));
         }
     } else {
-        // Standard calm 3-line layout with generous breathing room & strict 2-tone contrast
         let top_y = y + 8.5;
         scene.texts.push(UiTextRun::single_line(
             app_name.to_owned(),

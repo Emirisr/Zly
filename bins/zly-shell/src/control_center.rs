@@ -1,18 +1,19 @@
-//! Focused Liquid Glass Control Center Popover (`336 x 426` logical px).
+//! Focused TopBar-Harmonized Liquid Glass Control Center Popover (`336px` wide, dynamic height).
 //!
 //! ZERO DUPLICATION: Strictly Visual Appearance & Shell Layout ONLY!
-//! (Sound & Volume live in Sound & Mixer; Network lives in Network & Bluetooth;
-//! Hardware Telemetry lives in Hardware Monitor; Keep Screen Awake is its own standalone module!)
+//! Flows dynamically top-to-bottom with zero fixed bottom buttons or dead gaps.
 
 use zly_gpu::{UiQuad, UiScene, UiTextRun, srgb_rgba};
 
-use crate::storage::{SurfaceTheme, ThemePalette, UserSettings};
+use crate::storage::{SurfaceTheme, UserSettings};
+use crate::ui_kit::{
+    HitBox, POP_TEXT_PRIMARY, POP_TEXT_SECONDARY, PopoverStyle, begin_topbar_popover,
+    draw_monolith_sep, draw_popover_bar, draw_popover_button, draw_popover_card,
+    draw_popover_divider, slider_frac as kit_slider_frac,
+};
 
 pub const CC_W_LOGICAL: f32 = 336.0;
-pub const CC_H_LOGICAL: f32 = 426.0;
-
-const TEXT_PRIMARY: [u8; 4] = [0xF4, 0xF4, 0xF5, 0xFF];
-const TEXT_SECONDARY: [u8; 4] = [0x84, 0x84, 0x8E, 0xFF];
+pub const CC_H_LOGICAL: f32 = 424.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlCenterAction {
@@ -26,20 +27,7 @@ pub enum ControlCenterAction {
     OpenSettings,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct CcHit {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub action: ControlCenterAction,
-}
-
-impl CcHit {
-    pub fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
-    }
-}
+pub type CcHit = HitBox<ControlCenterAction>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CcDragSlider {
@@ -79,18 +67,20 @@ impl ControlCenterState {
     }
 
     pub fn slider_frac(track: [f32; 4], lx: f32) -> f32 {
-        if track[2] <= 1.0 {
-            return 0.0;
-        }
-        ((lx - track[0]) / track[2]).clamp(0.0, 1.0)
+        kit_slider_frac(track, lx)
     }
 
+    /// Exact dynamic top-to-bottom height matching rendered content (zero dead vertical gap).
     pub fn preferred_height_log(settings: &UserSettings) -> f32 {
+        let mut h: f32 = 14.0 + 30.0; // Top pad + header + divider
+        h += 54.0 + 8.0; // Global Liquid Glass
+        h += 54.0 + 8.0; // Dock Liquid Glass
+        h += 54.0 + 8.0; // Top Bar Glass
+        h += 62.0; // Global Theme Swatches
         if settings.show_cc_footer {
-            CC_H_LOGICAL
-        } else {
-            320.0
+            h += 10.0 + 32.0 + 8.0 + 32.0; // 2x2 dynamic tiles
         }
+        (h + 14.0).ceil()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -105,117 +95,125 @@ impl ControlCenterState {
         anim_opacity: f32,
         scene: &mut UiScene,
     ) {
-        scene.quads.clear();
-        scene.icon_sprites.clear();
-        scene.preview_sprite = None;
-        scene.genie_sprite = None;
-        scene.texts.clear();
-        scene.caret = None;
         self.hits.clear();
 
         let s = scale;
         let total_h = Self::preferred_height_log(settings);
-        let w = CC_W_LOGICAL * s;
-        let h = total_h * s;
         let glass_mix = settings.popover_glass_mix();
-        let pal = settings.palette();
-
-        scene.scale_factor = scale;
-        scene.time_sec = time_sec;
-        scene.cursor_px = [self.cursor_log[0] * s, self.cursor_log[1] * s];
-        scene.win_anim = [anim_scale, anim_opacity, 0.0, 0.0];
-        scene.win_rect_norm = win_rect_norm;
-        scene.glass_mode = if glass_mix > 0.005 { 1 } else { 0 };
-        scene.glass_mix = glass_mix;
-        scene.clear_color = if dcomp_active {
-            [0.0, 0.0, 0.0, 0.0]
-        } else {
-            [0.0056, 0.0056, 0.0070, 1.0]
-        };
-
-        if !dcomp_active {
-            scene.quads.push(UiQuad::backdrop_preview(w, h));
-        }
-
-        let card_a = 1.0 - glass_mix * 0.56;
-        let card_bdr = if glass_mix > 0.15 {
-            srgb_rgba(0xFF, 0xFF, 0xFF, 0.13)
-        } else {
-            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
-        };
-
-        scene.quads.push(UiQuad::squircle(
-            0.0,
-            0.0,
-            w,
-            h,
-            14.0 * s,
-            srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
-            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
-            1.0 * s,
-            if glass_mix > 0.005 { 1.0 } else { 0.0 },
-        ));
+        let style = begin_topbar_popover(
+            scene,
+            scale,
+            time_sec,
+            self.cursor_log,
+            [anim_scale, anim_opacity, 0.0, 0.0],
+            win_rect_norm,
+            settings,
+            glass_mix,
+            dcomp_active,
+            CC_W_LOGICAL,
+            total_h,
+        );
+        let pal = style.pal;
 
         let pad = 14.0f32;
         let card_w = CC_W_LOGICAL - pad * 2.0;
         let mut y = 14.0f32;
 
+        scene.quads.push(UiQuad::glyph(
+            pad * s,
+            (y + 2.0) * s,
+            14.0 * s,
+            20,
+            srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.95),
+        ));
         scene.texts.push(
             UiTextRun::single_line(
                 "Appearance & Shell".to_owned(),
-                pad * s,
+                (pad + 21.0) * s,
                 y * s,
-                200.0 * s,
+                190.0 * s,
                 13.5 * s,
                 18.0 * s,
-                TEXT_PRIMARY,
+                POP_TEXT_PRIMARY,
             )
             .bold(),
         );
-        y += 28.0;
+        scene.texts.push(
+            UiTextRun::single_line(
+                settings.rim_optics_preset.label().to_owned(),
+                (pad + card_w - 110.0) * s,
+                (y + 1.5) * s,
+                110.0 * s,
+                11.0 * s,
+                15.0 * s,
+                POP_TEXT_SECONDARY,
+            )
+            .right(),
+        );
+        y += 24.0;
+        draw_popover_divider(scene, s, &style, pad, y, card_w);
+        y += 6.0;
 
         // 1. Global Liquid Glass %
         self.global_liq_track = self.draw_slider_card(
-            scene, s, pal, pad, y, card_w,
+            scene,
+            s,
+            &style,
+            pad,
+            y,
+            card_w,
             "Global Liquid Glass",
-            if settings.liquid_percent == 0 { "Matte".into() } else { format!("{}%", settings.liquid_percent) },
+            if settings.liquid_percent == 0 {
+                "Matte".into()
+            } else {
+                format!("{}%", settings.liquid_percent)
+            },
             settings.global_glass_mix(),
             ControlCenterAction::SetGlobalLiquidSlider,
         );
-        y += 62.0;
+        y += 54.0 + 8.0;
 
         // 2. Dock Liquid Glass %
         self.dock_liq_track = self.draw_slider_card(
-            scene, s, pal, pad, y, card_w,
+            scene,
+            s,
+            &style,
+            pad,
+            y,
+            card_w,
             "Dock Liquid Glass",
-            if settings.dock_liquid_percent == 0 { "Matte".into() } else { format!("{}%", settings.dock_liquid_percent) },
+            if settings.dock_liquid_percent == 0 {
+                "Matte".into()
+            } else {
+                format!("{}%", settings.dock_liquid_percent)
+            },
             settings.dock_glass_mix(),
             ControlCenterAction::SetDockLiquidSlider,
         );
-        y += 62.0;
+        y += 54.0 + 8.0;
 
         // 3. Top Bar Glass %
         self.topbar_liq_track = self.draw_slider_card(
-            scene, s, pal, pad, y, card_w,
+            scene,
+            s,
+            &style,
+            pad,
+            y,
+            card_w,
             "Top Bar Glass",
-            if settings.topbar_glass_percent == 0 { "Solid".into() } else { format!("{}%", settings.topbar_glass_percent) },
+            if settings.topbar_glass_percent == 0 {
+                "Solid".into()
+            } else {
+                format!("{}%", settings.topbar_glass_percent)
+            },
             settings.topbar_glass_mix(),
             ControlCenterAction::SetTopBarLiquidSlider,
         );
-        y += 62.0;
+        y += 54.0 + 8.0;
+        draw_monolith_sep(scene, s, &style, pad, y - 4.0, card_w);
 
         // 4. Unified 8-Palette Global Theme Color Swatches
-        scene.quads.push(UiQuad::squircle(
-            pad * s,
-            y * s,
-            card_w * s,
-            62.0 * s,
-            8.0 * s,
-            srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a),
-            card_bdr,
-            1.0 * s,
-            0.0,
-        ));
+        draw_popover_card(scene, s, &style, pad, y, card_w, 62.0, 9.0, false, false);
         scene.texts.push(UiTextRun::single_line(
             "Global Theme Color".to_owned(),
             (pad + 12.0) * s,
@@ -223,7 +221,7 @@ impl ControlCenterState {
             150.0 * s,
             11.5 * s,
             15.0 * s,
-            TEXT_SECONDARY,
+            POP_TEXT_SECONDARY,
         ));
         scene.texts.push(
             UiTextRun::single_line(
@@ -233,7 +231,7 @@ impl ControlCenterState {
                 88.0 * s,
                 11.5 * s,
                 15.0 * s,
-                TEXT_PRIMARY,
+                POP_TEXT_PRIMARY,
             )
             .right(),
         );
@@ -263,22 +261,26 @@ impl ControlCenterState {
                 if active {
                     srgb_rgba(tpal.accent[0], tpal.accent[1], tpal.accent[2], 1.0)
                 } else if hov {
-                    srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], 1.0)
+                    style.hover_border
                 } else {
-                    srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
+                    style.btn_border
                 },
-                if active { 1.8 * s } else { 1.0 * s },
+                if active { 1.6 * s } else { 1.0 * s },
                 0.0,
             ));
             self.hits.push(hit);
         }
-        y += 72.0;
-
-        // 5. Optional 2x2 Shell Layout Tiles (toggleable in Settings!)
+        y += 62.0;
         if settings.show_cc_footer {
+            draw_monolith_sep(scene, s, &style, pad, y + 4.0, card_w);
+        }
+
+        // 5. Dynamic 2x2 Shell Layout Tiles (flows directly beneath swatches!)
+        if settings.show_cc_footer {
+            y += 10.0;
             let tile_gap = 8.0f32;
             let tile_w = (card_w - tile_gap) * 0.5;
-            let tile_h = 34.0f32;
+            let tile_h = 32.0f32;
             let tiles = [
                 (
                     settings.dock_style.label(),
@@ -311,43 +313,7 @@ impl ControlCenterState {
                     action,
                 };
                 let hov = self.hovered && hit.contains(self.cursor_log[0], self.cursor_log[1]);
-                let fill = if hov {
-                    srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], (card_a + 0.16).min(1.0))
-                } else if on {
-                    srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], (card_a + 0.10).min(1.0))
-                } else {
-                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a)
-                };
-                let bdr = if on {
-                    srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.72)
-                } else if hov {
-                    srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], 1.0)
-                } else {
-                    card_bdr
-                };
-                scene.quads.push(UiQuad::squircle(
-                    tx * s,
-                    ty * s,
-                    tile_w * s,
-                    tile_h * s,
-                    6.0 * s,
-                    fill,
-                    bdr,
-                    1.0 * s,
-                    0.0,
-                ));
-                scene.texts.push(
-                    UiTextRun::single_line(
-                        label.to_owned(),
-                        tx * s,
-                        (ty + 9.0) * s,
-                        tile_w * s,
-                        11.8 * s,
-                        16.0 * s,
-                        if on || hov { TEXT_PRIMARY } else { TEXT_SECONDARY },
-                    )
-                    .centered(),
-                );
+                draw_popover_button(scene, s, &style, tx, ty, tile_w, tile_h, label, 11.6, hov, on);
                 self.hits.push(hit);
             }
         }
@@ -358,7 +324,7 @@ impl ControlCenterState {
         &mut self,
         scene: &mut UiScene,
         s: f32,
-        pal: ThemePalette,
+        style: &PopoverStyle,
         x: f32,
         y: f32,
         w: f32,
@@ -368,23 +334,7 @@ impl ControlCenterState {
         slider_action: ControlCenterAction,
     ) -> [f32; 4] {
         let card_h = 54.0f32;
-        let card_a = 1.0 - scene.glass_mix * 0.56;
-        let card_bdr = if scene.glass_mix > 0.15 {
-            srgb_rgba(0xFF, 0xFF, 0xFF, 0.13)
-        } else {
-            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
-        };
-        scene.quads.push(UiQuad::squircle(
-            x * s,
-            y * s,
-            w * s,
-            card_h * s,
-            8.0 * s,
-            srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a),
-            card_bdr,
-            1.0 * s,
-            0.0,
-        ));
+        draw_popover_card(scene, s, style, x, y, w, card_h, 9.0, false, false);
         scene.texts.push(UiTextRun::single_line(
             title.to_owned(),
             (x + 12.0) * s,
@@ -392,7 +342,7 @@ impl ControlCenterState {
             (w - 90.0) * s,
             11.8 * s,
             15.0 * s,
-            TEXT_PRIMARY,
+            POP_TEXT_PRIMARY,
         ));
         scene.texts.push(
             UiTextRun::single_line(
@@ -402,7 +352,7 @@ impl ControlCenterState {
                 70.0 * s,
                 11.5 * s,
                 15.0 * s,
-                TEXT_SECONDARY,
+                POP_TEXT_SECONDARY,
             )
             .right(),
         );
@@ -411,49 +361,7 @@ impl ControlCenterState {
         let ty = y + 34.0;
         let tw = w - 24.0;
         let th = 6.0;
-
-        scene.quads.push(UiQuad::squircle(
-            tx * s,
-            ty * s,
-            tw * s,
-            th * s,
-            3.0 * s,
-            srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 1.0),
-            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
-            1.0 * s,
-            0.0,
-        ));
-
-        let f = frac.clamp(0.0, 1.0);
-        let fill_w = (tw * f).clamp(0.0, tw);
-        if fill_w > 1.0 {
-            scene.quads.push(UiQuad::squircle(
-                tx * s,
-                ty * s,
-                fill_w * s,
-                th * s,
-                3.0 * s,
-                srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.88),
-                [0.0; 4],
-                0.0,
-                0.0,
-            ));
-        }
-
-        let thumb_sz = 12.0f32;
-        let thumb_x = tx + (tw - thumb_sz) * f;
-        let thumb_y = ty + (th - thumb_sz) * 0.5;
-        scene.quads.push(UiQuad::squircle(
-            thumb_x * s,
-            thumb_y * s,
-            thumb_sz * s,
-            thumb_sz * s,
-            6.0 * s,
-            srgb_rgba(0xF4, 0xF4, 0xF8, 1.0),
-            srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.90),
-            1.2 * s,
-            0.0,
-        ));
+        draw_popover_bar(scene, s, style, tx, ty, tw, th, frac, false, true);
 
         self.hits.push(CcHit {
             x: tx - 4.0,

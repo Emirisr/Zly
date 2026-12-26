@@ -15,6 +15,7 @@ use zly_win32::RunningAppInfo;
 
 use crate::icons::AsyncIconLoader;
 use crate::storage::{DockStyle, UserSettings};
+use crate::ui_kit::HitBox;
 
 const TOOLTIP_H: f32 = 24.0;
 const TOOLTIP_GAP: f32 = 10.0;
@@ -48,18 +49,19 @@ pub fn dock_max_boost(settings: &UserSettings) -> f32 {
     (base * 0.96).clamp(28.0, 60.0) * mag_factor
 }
 
-/// Computes a STABLE Dock logical window height based on BOTH `dock_capsule_height` and `dock_icon_size`.
+/// Computes a STABLE Dock logical window height using the full `40px` bottom-gap ceiling so
+/// dragging `Dock Bottom Gap` NEVER resizes the Dock window or recreates the swapchain (0 resizes!).
 /// All transparent pixels above/beside the visible Dock pill are 100% excluded via kernel `SetWindowRgn`!
 pub fn dock_window_height_log(settings: &UserSettings) -> f32 {
     let base = (settings.dock_icon_size as f32).clamp(28.0, 64.0);
     let cap_h = (settings.dock_capsule_height as f32).clamp(42.0, 84.0);
-    let bottom_margin = dock_bottom_margin_log(settings);
+    let max_bottom_margin = 40.0f32;
     let max_possible_boost = (base * 0.96).clamp(24.0, 56.0);
     let max_possible_lift = 20.0f32;
-    let base_bottom_from_bot = bottom_margin + ((cap_h - base) * 0.5).max(5.0);
+    let base_bottom_from_bot = max_bottom_margin + ((cap_h - base) * 0.5).max(5.0);
     let max_icon_top_from_bottom =
         (base_bottom_from_bot + base + max_possible_boost + max_possible_lift)
-            .max(bottom_margin + cap_h + 10.0);
+            .max(max_bottom_margin + cap_h + 10.0);
     (max_icon_top_from_bottom + TOOLTIP_GAP + TOOLTIP_H + 10.0).ceil()
 }
 
@@ -118,20 +120,7 @@ pub enum DockMenuAction {
     RemoveFromDock(usize),
 }
 
-#[derive(Debug, Clone)]
-pub struct DockMenuRow {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub action: DockMenuAction,
-}
-
-impl DockMenuRow {
-    pub fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
-    }
-}
+pub type DockMenuRow = HitBox<DockMenuAction>;
 
 /// Separate floating Right-Click Context Menu window for Dock icons.
 pub struct DockMenuState {
@@ -188,6 +177,7 @@ impl DockMenuState {
         scene.cursor_px = [self.cursor_log[0] * s, self.cursor_log[1] * s];
         scene.win_anim = [1.0, 1.0, 0.0, 0.0];
         scene.win_rect_norm = win_rect_norm;
+        scene.rim_optics = settings.dock_rim_optics();
         scene.glass_mode = if mix > 0.005 { 1 } else { 0 };
         scene.glass_mix = mix;
         scene.clear_color = if dcomp_active {
@@ -311,9 +301,15 @@ pub struct DockState {
     pub app_harmony_target_rgb: [u8; 3],
     pub items: Vec<DockItem>,
     pub scales: Vec<f32>,
-    /// Smooth macOS launch bounce phase (`0.0` = idle, `> 0.0` = decaying sinusoidal bounce).
+    /// Smooth macOS launch/focus bounce phase (`0.0` = idle, `> 0.0` = active hop timer).
     pub bounce_timers: Vec<f32>,
-    /// Instant 130ms tactile press-squish feedback (`0.0` = idle, `1.0` -> `0.0` crisp click pop).
+    /// Per-icon bounce total duration (`0.56` = double-hop launch, `0.26` = single-hop focus).
+    pub bounce_durations: Vec<f32>,
+    /// Currently pressed Dock icon index (`MouseInput::Pressed` -> `Released` tactile squish).
+    pub pressed_idx: Option<usize>,
+    /// Smooth tactile press depth (`0.0` = rest, `1.0` = fully pressed down).
+    pub press_depths: Vec<f32>,
+    /// Legacy click pop decay vector (kept synced for compatibility).
     pub press_pops: Vec<f32>,
     pub hit_rects: Vec<DockHitRect>,
     pinned_templates: Vec<(String, String)>,
@@ -341,6 +337,9 @@ impl DockState {
             items: Vec::with_capacity(24),
             scales: Vec::with_capacity(24),
             bounce_timers: Vec::with_capacity(24),
+            bounce_durations: Vec::with_capacity(24),
+            pressed_idx: None,
+            press_depths: Vec::with_capacity(24),
             press_pops: Vec::with_capacity(24),
             hit_rects: Vec::with_capacity(24),
             pinned_templates,
@@ -368,9 +367,16 @@ impl DockState {
     /// shaved off when idle (and ZERO dark shadow exists outside the pill -> 100% invisible margin!).
     pub fn idle_hit_region_phys(&self, scale: f32, settings: &UserSettings) -> ([i32; 4], i32) {
         let [px, py, pw, ph] = self.pill_rect_log;
-        let harmony_shelf =
-            settings.dock_app_harmony && (self.app_harmony_active || self.app_harmony_mix > 0.02);
-        if settings.dock_style.is_full_width() || harmony_shelf {
+        // Option 1: Draw & cover full-width Adaptive Harmony strip whenever a bottom strip is
+        // actually reserved (`FullWidth*` or `reserve_dock_work_area`) for ANY `dock_bottom_gap`
+        // (0..=40px). When `FloatingPill` has `reserve_dock_work_area = false`, apps extend all
+        // the way to `mon_h` (0px gap) so no full-width backing strip is needed or hit-tested!
+        let has_reserved_strip =
+            settings.dock_style.is_full_width() || settings.reserve_dock_work_area;
+        let draw_harmony_strip = settings.dock_app_harmony
+            && has_reserved_strip
+            && (self.app_harmony_active || self.app_harmony_mix > 0.02);
+        if settings.dock_style.is_full_width() || draw_harmony_strip {
             let t = ((py - 4.0) * scale).floor().max(0.0) as i32;
             let r = (self.width_log * scale).ceil() as i32;
             let b = (self.height_log * scale).ceil() as i32;
@@ -382,7 +388,8 @@ impl DockState {
                 top = r.y;
             }
         }
-        let pad = 4.0;
+        // 6px margin protects 3D bevel, AA edge, and micro-settle tails from ever being shaved.
+        let pad = 6.0;
         let l = ((px - pad) * scale).floor().max(0.0) as i32;
         let t = ((top - pad) * scale).floor().max(0.0) as i32;
         let r = ((px + pw + pad) * scale).ceil() as i32;
@@ -390,14 +397,82 @@ impl DockState {
         ([l, t, r.max(l + 1), b.max(t + 1)], 0)
     }
 
-    pub fn trigger_launch_bounce(&mut self, idx: usize) {
-        if idx < self.bounce_timers.len() {
-            self.bounce_timers[idx] = 0.60;
+    /// Immediate tactile press-down feedback (`2B` Phase 1 on `MouseInput::Pressed`).
+    /// Seeds `press_depths[idx] = 0.58` so the very first rendered frame shows crisp squish!
+    pub fn begin_press(&mut self, idx: usize) {
+        if self.press_depths.len() != self.items.len() {
+            self.press_depths.resize(self.items.len(), 0.0);
         }
-        self.trigger_click_pop(idx);
+        if idx < self.items.len() {
+            self.pressed_idx = Some(idx);
+            self.press_depths[idx] = self.press_depths[idx].max(0.58);
+        }
+    }
+
+    /// Releases the currently pressed Dock icon (`2B` Phase 2 on `MouseInput::Released`).
+    pub fn release_press(&mut self) -> Option<usize> {
+        self.pressed_idx.take()
+    }
+
+    /// Double-hop macOS launch bounce (seeded at 10% progress so frame 0 immediately lifts off!).
+    pub fn trigger_launch_bounce(&mut self, idx: usize) {
+        if self.bounce_durations.len() != self.items.len() {
+            self.bounce_durations.resize(self.items.len(), 0.56);
+        }
+        if idx < self.bounce_timers.len() {
+            let dur = 0.56f32;
+            self.bounce_durations[idx] = dur;
+            self.bounce_timers[idx] = dur * 0.90;
+        }
+    }
+
+    /// Crisp single-hop macOS bounce when focusing/restoring an app or opening Spotlight/Settings.
+    pub fn trigger_focus_bounce(&mut self, idx: usize) {
+        if self.bounce_durations.len() != self.items.len() {
+            self.bounce_durations.resize(self.items.len(), 0.56);
+        }
+        if idx < self.bounce_timers.len() {
+            let dur = 0.26f32;
+            self.bounce_durations[idx] = dur;
+            self.bounce_timers[idx] = dur * 0.86;
+        }
+    }
+
+    /// Evaluates current vertical bounce lift in logical pixels (zero dead initial frame!).
+    pub fn compute_bounce_y(&self, idx: usize) -> f32 {
+        let bt = self.bounce_timers.get(idx).copied().unwrap_or(0.0);
+        if bt <= 0.0 {
+            return 0.0;
+        }
+        let dur = self
+            .bounce_durations
+            .get(idx)
+            .copied()
+            .unwrap_or(0.56)
+            .max(0.1);
+        let phase = (1.0 - (bt / dur)).clamp(0.0, 1.0);
+        if dur <= 0.32 {
+            // Single snappy upward hop (focus / restore / shell toggle)
+            (phase * std::f32::consts::PI).sin() * 10.5
+        } else if phase < 0.56 {
+            // Launch Hop 1: crisp 16px upward jump
+            ((phase / 0.56) * std::f32::consts::PI).sin() * 16.0
+        } else {
+            // Launch Hop 2: smooth dampened follow-through
+            (((phase - 0.56) / 0.44) * std::f32::consts::PI).sin() * 8.5
+        }
+    }
+
+    /// Evaluates current press squish scale multiplier (`1.0` = normal, `0.88` = pressed down).
+    pub fn compute_press_mul(&self, idx: usize) -> f32 {
+        let depth = self.press_depths.get(idx).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+        let pop = self.press_pops.get(idx).copied().unwrap_or(0.0);
+        let pop_squish = (pop * std::f32::consts::PI).sin().abs() * 0.11;
+        1.0 - (depth * 0.12).max(pop_squish)
     }
 
     /// Instant tactile macOS click feedback (zero-lag squish & pop on every Dock icon click!).
+    #[allow(dead_code)]
     pub fn trigger_click_pop(&mut self, idx: usize) {
         if self.press_pops.len() != self.items.len() {
             self.press_pops.resize(self.items.len(), 0.0);
@@ -434,33 +509,26 @@ impl DockState {
         settings: &UserSettings,
         max_mon_w_log: f32,
     ) -> (f32, f32) {
+        // 1A Architectural Lock: Keep the transparent DirectComposition Dock window permanently
+        // full monitor width from startup so Floating Pill, Full-Width Glass, Full-Width Flat,
+        // and Adaptive App Harmony NEVER resize/reconfigure the swapchain or shift Win32 HRGN
+        // coordinates on minimize/restore! All empty space outside the visible Floating Pill is
+        // 100% transparent and kernel click-through via `idle_hit_region_phys()`.
         let h = dock_window_height_log(settings);
-        if settings.dock_style.is_full_width()
-            || (settings.dock_app_harmony && self.app_harmony_active)
-        {
-            return (max_mon_w_log.ceil().max(360.0), h);
-        }
-        let base = (settings.dock_icon_size as f32).clamp(28.0, 64.0);
-        let icon_gap = dock_icon_spacing_log(settings);
-        let cap_h = (settings.dock_capsule_height as f32).clamp(42.0, 84.0);
-        let max_possible_boost = (base * 0.96).clamp(24.0, 56.0);
-        let count = self.items.len().max(1);
-        let sep_count = self.items.iter().filter(|i| i.is_separator_before).count();
-        let rest_icons = count as f32 * (base + icon_gap) - icon_gap + sep_count as f32 * 16.0;
-        let extra_pad = (cap_h * 0.42).clamp(20.0, 44.0);
-        let w = (rest_icons + 56.0 + extra_pad + max_possible_boost * 3.0)
-            .clamp(260.0, (max_mon_w_log - 12.0).max(360.0));
-        (w.ceil(), h)
+        (max_mon_w_log.ceil().max(360.0), h)
     }
 
     /// Synchronizes running Windows apps while preserving STABLE icon slot order and respecting
     /// removable Spotlight / Settings / Pinned items in `settings`!
     pub fn sync_running_apps(&mut self, running: &[RunningAppInfo], settings: &UserSettings) {
-        let mut prev_state: HashMap<String, (f32, f32)> = HashMap::with_capacity(self.items.len());
+        let mut prev_state: HashMap<String, (f32, f32, f32, f32)> =
+            HashMap::with_capacity(self.items.len());
         for (i, it) in self.items.iter().enumerate() {
             let sc = self.scales.get(i).copied().unwrap_or(0.0);
             let bt = self.bounce_timers.get(i).copied().unwrap_or(0.0);
-            prev_state.insert(it.stable_id(), (sc, bt));
+            let bd = self.bounce_durations.get(i).copied().unwrap_or(0.56);
+            let pd = self.press_depths.get(i).copied().unwrap_or(0.0);
+            prev_state.insert(it.stable_id(), (sc, bt, bd, pd));
         }
 
         let mut next: Vec<DockItem> =
@@ -566,24 +634,38 @@ impl DockState {
 
         let mut new_scales = Vec::with_capacity(next.len());
         let mut new_bounces = Vec::with_capacity(next.len());
+        let mut new_durs = Vec::with_capacity(next.len());
+        let mut new_press = Vec::with_capacity(next.len());
         for it in &next {
-            let (sc, bt) = prev_state.get(&it.stable_id()).copied().unwrap_or((0.0, 0.0));
+            let (sc, bt, bd, pd) = prev_state
+                .get(&it.stable_id())
+                .copied()
+                .unwrap_or((0.0, 0.0, 0.56, 0.0));
             new_scales.push(sc);
             new_bounces.push(bt);
+            new_durs.push(bd);
+            new_press.push(pd);
         }
 
         self.scales = new_scales;
         self.bounce_timers = new_bounces;
+        self.bounce_durations = new_durs;
+        self.press_depths = new_press;
         self.press_pops.resize(next.len(), 0.0);
+        if self.pressed_idx.is_some_and(|idx| idx >= next.len()) {
+            self.pressed_idx = None;
+        }
         self.items = next;
     }
 
-    /// Advances smooth raised-cosine macOS magnification, tactile click pop & launch bounce.
+    /// Advances smooth raised-cosine macOS magnification, tactile press squish & launch bounce.
     /// Crisp 144Hz exponential smoothing (`k = 28` / `48`) for instant zero-lag Apple feel!
     pub fn tick_animation(&mut self, dt: f32, settings: &UserSettings) -> bool {
         if self.scales.len() != self.items.len() {
             self.scales.resize(self.items.len(), 0.0);
             self.bounce_timers.resize(self.items.len(), 0.0);
+            self.bounce_durations.resize(self.items.len(), 0.56);
+            self.press_depths.resize(self.items.len(), 0.0);
             self.press_pops.resize(self.items.len(), 0.0);
         }
         let count = self.items.len();
@@ -594,27 +676,38 @@ impl DockState {
         let dt = dt.clamp(0.0005, 0.05);
         let smooth_alpha = 1.0 - (-28.0 * dt).exp();
         let cursor_alpha = 1.0 - (-48.0 * dt).exp();
-        let harmony_alpha = 1.0 - (-10.0 * dt).exp();
-
-        let mut harmony_animating = false;
+        let press_alpha = 1.0 - (-45.0 * dt).exp();
+        // 1A: Asymmetric Adaptive Harmony — smooth fade-in (~200ms), snappy animated fade-out (~150ms)!
         let target_hmix = if settings.dock_app_harmony && self.app_harmony_active {
             1.0
         } else {
             0.0
         };
-        if (self.app_harmony_mix - target_hmix).abs() > 0.004 {
+        let harmony_k = if target_hmix < self.app_harmony_mix {
+            30.0
+        } else {
+            14.0
+        };
+        let harmony_alpha = 1.0 - (-harmony_k * dt).exp();
+
+        let mut harmony_animating = false;
+        if (self.app_harmony_mix - target_hmix).abs() > 0.008 {
             self.app_harmony_mix += (target_hmix - self.app_harmony_mix) * harmony_alpha;
             harmony_animating = true;
         } else {
             self.app_harmony_mix = target_hmix;
         }
-        for ch in 0..3 {
-            let tgt = self.app_harmony_target_rgb[ch] as f32;
-            if (self.app_harmony_rgb[ch] - tgt).abs() > 0.35 {
-                self.app_harmony_rgb[ch] += (tgt - self.app_harmony_rgb[ch]) * harmony_alpha;
-                harmony_animating = true;
-            } else {
-                self.app_harmony_rgb[ch] = tgt;
+        // Only chase live app RGB while harmony is active; lock RGB during fade-out so the strip
+        // cleanly dissolves without muddy wallpaper color shifting or extra trailing frames.
+        if target_hmix > 0.5 {
+            for ch in 0..3 {
+                let tgt = self.app_harmony_target_rgb[ch] as f32;
+                if (self.app_harmony_rgb[ch] - tgt).abs() > 0.35 {
+                    self.app_harmony_rgb[ch] += (tgt - self.app_harmony_rgb[ch]) * harmony_alpha;
+                    harmony_animating = true;
+                } else {
+                    self.app_harmony_rgb[ch] = tgt;
+                }
             }
         }
 
@@ -691,6 +784,16 @@ impl DockState {
                 self.bounce_timers[i] = (self.bounce_timers[i] - dt).max(0.0);
                 animating = true;
             }
+            if i < self.press_depths.len() {
+                let target_pd = if self.pressed_idx == Some(i) { 1.0 } else { 0.0 };
+                let cur_pd = self.press_depths[i];
+                if (cur_pd - target_pd).abs() > 0.005 {
+                    self.press_depths[i] = cur_pd + (target_pd - cur_pd) * press_alpha;
+                    animating = true;
+                } else {
+                    self.press_depths[i] = target_pd;
+                }
+            }
             if i < self.press_pops.len() && self.press_pops[i] > 0.0 {
                 self.press_pops[i] = (self.press_pops[i] - dt * 7.5).max(0.0);
                 animating = true;
@@ -744,6 +847,7 @@ impl DockState {
         scene.cursor_px = [self.cursor_log[0] * s, self.cursor_log[1] * s];
         scene.win_anim = [1.0, 1.0, 0.0, 0.0];
         scene.win_rect_norm = win_rect_norm;
+        scene.rim_optics = settings.dock_rim_optics();
         scene.glass_mode = if dock_mix > 0.005 { 1 } else { 0 };
         scene.glass_mix = dock_mix;
         scene.clear_color = if dcomp_active {
@@ -820,16 +924,17 @@ impl DockState {
             blend_ch(pal.surface[2], self.app_harmony_rgb[2], hmix * 0.92),
         ];
 
-        // 0. Adaptive App Harmony Backing Strip (works across ALL 3 Dock styles — FloatingPill,
-        //    FullWidthGlass, AND FullWidthFlat — whenever an external app like Antigravity IDE or
-        //    Chrome is maximized!): neutralizes clashing bright blue desktop wallpaper underneath
-        //    the bottom bar so the Dock feels like a seamless Liquid Glass continuation of the app!
-        if hmix > 0.01 {
+        // 0. Adaptive App Harmony Backing Strip (Option 1):
+        //    Whenever a bottom work-area strip is reserved (`FullWidth*` or `reserve_dock_work_area`),
+        //    seamlessly paint the entire reserved bottom strip at EVERY `dock_bottom_gap` (0..=40px)
+        //    so bright desktop wallpaper NEVER leaks beneath maximized apps!
+        //    When `FloatingPill` has `reserve_dock_work_area = false`, maximized apps fill all the
+        //    way to `mon_h` (0px bottom gap) and the pill floats cleanly above the app with zero strip!
+        let has_reserved_strip =
+            settings.dock_style.is_full_width() || settings.reserve_dock_work_area;
+        if hmix > 0.01 && has_reserved_strip {
             let shelf_y = (pill_y - 2.0).max(0.0);
             let shelf_h = (self.height_log - shelf_y).max(pill_h + 2.0);
-            // High harmonized opacity (0.94) eliminates bright blue wallpaper bleed even when
-            // Dock Liquid Glass % is at 80-100%, while the 3D glass capsule on top provides crisp
-            // curved bevel refraction & Fresnel specular reflections!
             let shelf_alpha = 0.94 * hmix;
             scene.quads.push(UiQuad::squircle(
                 0.0,
@@ -941,19 +1046,10 @@ impl DockState {
             }
 
             let mag = self.scales[i];
-            let pop = self.press_pops.get(i).copied().unwrap_or(0.0);
-            // Crisp tactile Apple click squish (scales down 11% on press, pops right back!)
-            let press_mul = 1.0 - (pop * std::f32::consts::PI).sin().abs() * 0.11;
+            let press_mul = self.compute_press_mul(i);
             let sz_slot = base + max_boost * mag;
             let sz = sz_slot * press_mul;
-            let bounce_t = self.bounce_timers[i];
-            let bounce_y = if bounce_t > 0.0 {
-                ((bounce_t / 0.60) * std::f32::consts::PI * 2.0).sin().abs()
-                    * 15.0
-                    * (bounce_t / 0.60)
-            } else {
-                0.0
-            };
+            let bounce_y = self.compute_bounce_y(i);
             let lift = (settings.dock_mag_lift as f32) * mag * mag_factor + bounce_y;
             let ix = cur_x + (sz_slot - sz) * 0.5;
             let iy = base_bottom_y - sz - lift;
@@ -1017,12 +1113,13 @@ impl DockState {
                             params: [tile_rad * 0.65 * s, 1.0, 0.0, 0.0],
                         });
                     } else {
-                        // Crisp full-size Retina 256x256 icon floating directly over 3D glass!
+                        // Crisp full-size Retina 256x256 icon floating directly over 3D glass
+                        // (`params.x = 0.0` avoids squircle-shaving circular icons like Chrome!).
                         scene.icon_sprites.push(UiSprite {
                             rect: [ix * s, iy * s, sz * s, sz * s],
                             uv_rect: uv,
                             clip_rect: FULL_CLIP,
-                            params: [tile_rad * 0.72 * s, 1.0, 0.0, 0.0],
+                            params: [0.0, 1.0, 0.0, 0.0],
                         });
                     }
                 } else {

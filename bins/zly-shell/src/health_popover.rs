@@ -1,24 +1,21 @@
-//! Pure Modular Hardware System Monitor Popover (`356 x 418` logical px).
+//! Pure Modular TopBar-Harmonized Hardware System Monitor Popover (`356px` wide, dynamic height).
 //!
-//! ZERO DUPLICATION: Strictly hardware telemetry ONLY (no Network, no Keep Screen Awake,
-//! no Screenshot, no Terminal, no Windows Settings — each of those is its own independent module!).
-//! Every single hardware card below is individually toggleable inside Zly Settings!
-//! - Live CPU Usage & Thread Count
-//! - Live GPU Utilization (direct in-process NVIDIA NVML — 0 child processes!)
-//! - Live VRAM Used / Total GB
-//! - Live System Memory (RAM) GB & %
-//! - Live GPU Temperature (°C), Fan Speed (% / RPM / Auto) & Power Draw (W) + System Uptime
+//! ZERO DUPLICATION: Strictly hardware telemetry ONLY!
+//! Every single hardware card is individually toggleable inside Zly Settings, and all cards + footer
+//! flow dynamically top-to-bottom with ZERO fixed dead gaps!
 
 use zly_gpu::{UiQuad, UiScene, UiTextRun, srgb_rgba};
 use zly_win32::{DiskSpaceInfo, GpuTelemetry, SystemHealthMetrics};
 
 use crate::storage::UserSettings;
+use crate::ui_kit::{
+    HitBox, POP_TEXT_PRIMARY, POP_TEXT_SECONDARY, PopoverStyle, begin_topbar_popover,
+    draw_monolith_sep, draw_popover_bar, draw_popover_button, draw_popover_card,
+    draw_popover_divider,
+};
 
 pub const HEALTH_W_LOGICAL: f32 = 356.0;
 pub const HEALTH_H_LOGICAL: f32 = 474.0;
-
-const TEXT_PRIMARY: [u8; 4] = [0xF4, 0xF4, 0xF5, 0xFF];
-const TEXT_SECONDARY: [u8; 4] = [0x84, 0x84, 0x8E, 0xFF];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HealthAction {
@@ -26,20 +23,7 @@ pub enum HealthAction {
     OpenCustomize,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct HealthHit {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub action: HealthAction,
-}
-
-impl HealthHit {
-    pub fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
-    }
-}
+pub type HealthHit = HitBox<HealthAction>;
 
 pub struct HealthPopoverState {
     pub metrics: SystemHealthMetrics,
@@ -69,19 +53,21 @@ impl HealthPopoverState {
             .map(|h| h.action)
     }
 
-    /// Computes exact dynamic height strictly from enabled cards & footer -> ZERO dead empty gap!
+    /// Exact dynamic top-to-bottom height matching rendered content -> ZERO dead empty gap!
     pub fn preferred_height_log(&self, settings: &UserSettings) -> f32 {
-        let mut h: f32 = 14.0 + 28.0; // Top pad + header
-        if settings.show_mon_cpu { h += 56.0; }
-        if settings.show_mon_gpu { h += 56.0; }
-        if settings.show_mon_vram && self.gpu.available { h += 56.0; }
-        if settings.show_mon_ram { h += 56.0; }
-        if settings.show_mon_temps_fan { h += 62.0; }
-        if settings.show_mon_disk && self.disk.total_gb > 0.1 { h += 56.0; }
+        let mut y: f32 = 44.0; // Top pad + header + divider
+        if settings.show_mon_cpu { y += 56.0; }
+        if settings.show_mon_gpu { y += 56.0; }
+        if settings.show_mon_vram && self.gpu.available { y += 56.0; }
+        if settings.show_mon_ram { y += 56.0; }
+        if settings.show_mon_temps_fan { y += 60.0; }
+        if settings.show_mon_disk && self.disk.total_gb > 0.1 { y += 56.0; }
         if settings.show_health_footer {
-            h += 4.0 + 28.0;
+            y += 4.0 + 28.0 + 14.0;
+        } else {
+            y += 6.0;
         }
-        (h + 14.0).max(96.0)
+        y.max(96.0).ceil()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -96,55 +82,25 @@ impl HealthPopoverState {
         anim_opacity: f32,
         scene: &mut UiScene,
     ) {
-        scene.quads.clear();
-        scene.icon_sprites.clear();
-        scene.preview_sprite = None;
-        scene.genie_sprite = None;
-        scene.texts.clear();
-        scene.caret = None;
         self.hits.clear();
 
         let s = scale;
         let total_h = self.preferred_height_log(settings);
-        let w = HEALTH_W_LOGICAL * s;
-        let h = total_h * s;
         let glass_mix = settings.popover_glass_mix();
-        let pal = settings.palette();
-        let card_a = 1.0 - glass_mix * 0.54;
-        let bdr = if glass_mix > 0.15 {
-            srgb_rgba(0xFF, 0xFF, 0xFF, 0.14)
-        } else {
-            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
-        };
-
-        scene.scale_factor = scale;
-        scene.time_sec = time_sec;
-        scene.cursor_px = [self.cursor_log[0] * s, self.cursor_log[1] * s];
-        scene.win_anim = [anim_scale, anim_opacity, 0.0, 0.0];
-        scene.win_rect_norm = win_rect_norm;
-        scene.glass_mode = if glass_mix > 0.005 { 1 } else { 0 };
-        scene.glass_mix = glass_mix;
-        scene.clear_color = if dcomp_active {
-            [0.0, 0.0, 0.0, 0.0]
-        } else {
-            [0.0056, 0.0056, 0.0070, 1.0]
-        };
-
-        if !dcomp_active {
-            scene.quads.push(UiQuad::backdrop_preview(w, h));
-        }
-
-        scene.quads.push(UiQuad::squircle(
-            0.0,
-            0.0,
-            w,
-            h,
-            14.0 * s,
-            srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
-            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
-            1.0 * s,
-            if glass_mix > 0.005 { 1.0 } else { 0.0 },
-        ));
+        let style = begin_topbar_popover(
+            scene,
+            scale,
+            time_sec,
+            self.cursor_log,
+            [anim_scale, anim_opacity, 0.0, 0.0],
+            win_rect_norm,
+            settings,
+            glass_mix,
+            dcomp_active,
+            HEALTH_W_LOGICAL,
+            total_h,
+        );
+        let pal = style.pal;
 
         let pad = 14.0f32;
         let inner_w = HEALTH_W_LOGICAL - pad * 2.0;
@@ -156,7 +112,7 @@ impl HealthPopoverState {
             (y + 2.0) * s,
             15.0 * s,
             25,
-            srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 1.0),
+            srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.95),
         ));
         scene.texts.push(
             UiTextRun::single_line(
@@ -166,7 +122,7 @@ impl HealthPopoverState {
                 160.0 * s,
                 13.5 * s,
                 18.0 * s,
-                TEXT_PRIMARY,
+                POP_TEXT_PRIMARY,
             )
             .bold(),
         );
@@ -180,20 +136,20 @@ impl HealthPopoverState {
                 92.0 * s,
                 11.0 * s,
                 15.0 * s,
-                TEXT_SECONDARY,
+                POP_TEXT_SECONDARY,
             )
             .right(),
         );
-        y += 28.0;
+        y += 24.0;
+        draw_popover_divider(scene, s, &style, pad, y, inner_w);
+        y += 6.0;
 
-        // 1. CPU Meter (Modular)
+        // 1. CPU Meter
         if settings.show_mon_cpu {
             draw_metric_bar(
                 scene,
                 s,
-                pal,
-                card_a,
-                bdr,
+                &style,
                 pad,
                 y,
                 inner_w,
@@ -204,7 +160,7 @@ impl HealthPopoverState {
             y += 56.0;
         }
 
-        // 2. GPU Utilization Meter (Modular — Direct NVML!)
+        // 2. GPU Utilization Meter
         if settings.show_mon_gpu {
             let gpu_label = if self.gpu.available {
                 format!("GPU · {}", self.gpu.name)
@@ -214,9 +170,7 @@ impl HealthPopoverState {
             draw_metric_bar(
                 scene,
                 s,
-                pal,
-                card_a,
-                bdr,
+                &style,
                 pad,
                 y,
                 inner_w,
@@ -227,14 +181,12 @@ impl HealthPopoverState {
             y += 56.0;
         }
 
-        // 3. GPU VRAM Meter (Modular)
+        // 3. GPU VRAM Meter
         if settings.show_mon_vram && self.gpu.available {
             draw_metric_bar(
                 scene,
                 s,
-                pal,
-                card_a,
-                bdr,
+                &style,
                 pad,
                 y,
                 inner_w,
@@ -248,14 +200,12 @@ impl HealthPopoverState {
             y += 56.0;
         }
 
-        // 4. System RAM Meter (Modular)
+        // 4. System RAM Meter
         if settings.show_mon_ram {
             draw_metric_bar(
                 scene,
                 s,
-                pal,
-                card_a,
-                bdr,
+                &style,
                 pad,
                 y,
                 inner_w,
@@ -269,7 +219,7 @@ impl HealthPopoverState {
             y += 56.0;
         }
 
-        // 5. Thermals, Fan Speed & Power Telemetry Strip (Modular 3-column hardware readout)
+        // 5. Thermals, Fan Speed & Power Telemetry Strip
         if settings.show_mon_temps_fan {
             let col_gap = 8.0f32;
             let col_w = (inner_w - col_gap * 2.0) / 3.0;
@@ -301,17 +251,7 @@ impl HealthPopoverState {
             .enumerate()
             {
                 let bx = pad + i as f32 * (col_w + col_gap);
-                scene.quads.push(UiQuad::squircle(
-                    bx * s,
-                    y * s,
-                    col_w * s,
-                    card_h * s,
-                    8.0 * s,
-                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a),
-                    bdr,
-                    1.0 * s,
-                    0.0,
-                ));
+                draw_popover_card(scene, s, &style, bx, y, col_w, card_h, 9.0, false, false);
                 scene.texts.push(
                     UiTextRun::single_line(
                         lbl.to_owned(),
@@ -320,7 +260,7 @@ impl HealthPopoverState {
                         col_w * s,
                         10.4 * s,
                         14.0 * s,
-                        TEXT_SECONDARY,
+                        POP_TEXT_SECONDARY,
                     )
                     .centered(),
                 );
@@ -332,23 +272,22 @@ impl HealthPopoverState {
                         col_w * s,
                         13.0 * s,
                         17.0 * s,
-                        TEXT_PRIMARY,
+                        POP_TEXT_PRIMARY,
                     )
                     .bold()
                     .centered(),
                 );
             }
-            y += card_h + 10.0;
+            y += card_h + 8.0;
+            draw_monolith_sep(scene, s, &style, pad, y - 4.0, inner_w);
         }
 
-        // 6. System Disk Storage Card (C:\ Used / Total GB)
+        // 6. System Disk Storage Card
         if settings.show_mon_disk && self.disk.total_gb > 0.1 {
             draw_metric_bar(
                 scene,
                 s,
-                pal,
-                card_a,
-                bdr,
+                &style,
                 pad,
                 y,
                 inner_w,
@@ -362,7 +301,7 @@ impl HealthPopoverState {
             y += 56.0;
         }
 
-        // Optional Bottom 2-column action footer (customizable in Settings -> ZERO dead gap!)
+        // Dynamic Footer Actions (flows directly below last enabled metric!)
         if settings.show_health_footer {
             let btn_y = y + 4.0;
             let gap = 8.0f32;
@@ -384,33 +323,7 @@ impl HealthPopoverState {
                     action: act,
                 };
                 let hov = self.hovered && hit.contains(self.cursor_log[0], self.cursor_log[1]);
-                scene.quads.push(UiQuad::squircle(
-                    bx * s,
-                    btn_y * s,
-                    tw * s,
-                    th * s,
-                    6.0 * s,
-                    if hov {
-                        srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], (card_a + 0.16).min(1.0))
-                    } else {
-                        srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a)
-                    },
-                    bdr,
-                    1.0 * s,
-                    0.0,
-                ));
-                scene.texts.push(
-                    UiTextRun::single_line(
-                        label.to_owned(),
-                        bx * s,
-                        (btn_y + 6.5) * s,
-                        tw * s,
-                        11.5 * s,
-                        15.0 * s,
-                        TEXT_PRIMARY,
-                    )
-                    .centered(),
-                );
+                draw_popover_button(scene, s, &style, bx, btn_y, tw, th, label, 11.5, hov, false);
                 self.hits.push(hit);
             }
         }
@@ -421,9 +334,7 @@ impl HealthPopoverState {
 fn draw_metric_bar(
     scene: &mut UiScene,
     s: f32,
-    pal: crate::storage::ThemePalette,
-    card_a: f32,
-    bdr: [f32; 4],
+    style: &PopoverStyle,
     x: f32,
     y: f32,
     w: f32,
@@ -432,17 +343,7 @@ fn draw_metric_bar(
     frac: f32,
 ) {
     let h = 48.0f32;
-    scene.quads.push(UiQuad::squircle(
-        x * s,
-        y * s,
-        w * s,
-        h * s,
-        8.0 * s,
-        srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a),
-        bdr,
-        1.0 * s,
-        0.0,
-    ));
+    draw_popover_card(scene, s, style, x, y, w, h, 9.0, false, false);
     scene.texts.push(UiTextRun::single_line(
         label.to_owned(),
         (x + 12.0) * s,
@@ -450,7 +351,7 @@ fn draw_metric_bar(
         (w - 64.0) * s,
         11.6 * s,
         15.0 * s,
-        TEXT_PRIMARY,
+        POP_TEXT_PRIMARY,
     ));
     scene.texts.push(
         UiTextRun::single_line(
@@ -460,45 +361,12 @@ fn draw_metric_bar(
             42.0 * s,
             11.6 * s,
             15.0 * s,
-            TEXT_PRIMARY,
+            POP_TEXT_PRIMARY,
         )
         .bold()
         .right(),
     );
-    let tx = x + 12.0;
-    let ty = y + 32.0;
-    let tw = w - 24.0;
-    let th = 6.0;
-    scene.quads.push(UiQuad::squircle(
-        tx * s,
-        ty * s,
-        tw * s,
-        th * s,
-        3.0 * s,
-        srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 1.0),
-        srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
-        1.0 * s,
-        0.0,
-    ));
-    let fw = (tw * frac.clamp(0.0, 1.0)).clamp(0.0, tw);
-    if fw > 1.0 {
-        let bar_col = if frac >= 0.85 {
-            srgb_rgba(0xF0, 0x71, 0x78, 0.95)
-        } else {
-            srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.92)
-        };
-        scene.quads.push(UiQuad::squircle(
-            tx * s,
-            ty * s,
-            fw * s,
-            th * s,
-            3.0 * s,
-            bar_col,
-            [0.0; 4],
-            0.0,
-            0.0,
-        ));
-    }
+    draw_popover_bar(scene, s, style, x + 12.0, y + 32.0, w - 24.0, 6.0, frac, true, false);
 }
 
 pub fn fmt_rate(kbps: f32) -> String {

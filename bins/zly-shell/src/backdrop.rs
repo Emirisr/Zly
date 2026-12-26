@@ -27,7 +27,7 @@ pub struct CapturedFrame {
 /// (`4.5%..6.5%` right below Zly Top Bar) — completely IGNORING center scrolling content like
 /// YouTube video thumbnails! Also damps chroma by 68% so scrolling bright media NEVER turns
 /// the Dock rainbow-colored!
-fn sample_bottom_app_rgb(rgba: &[u8], cw: u32, ch: u32) -> [u8; 3] {
+pub(crate) fn sample_bottom_app_rgb(rgba: &[u8], cw: u32, ch: u32) -> [u8; 3] {
     if cw < 32 || ch < 32 {
         return [0x14, 0x14, 0x18];
     }

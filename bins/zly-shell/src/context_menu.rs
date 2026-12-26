@@ -13,6 +13,7 @@ use zly_gpu::{UiQuad, UiScene, UiTextRun, srgb_rgba};
 use zly_win32::DesktopHitTarget;
 
 use crate::storage::UserSettings;
+use crate::ui_kit::HitBox;
 
 pub const CTX_MENU_W_LOGICAL: f32 = 286.0; // 242px glass menu + 22px soft shadow each side
 pub const CTX_MENU_H_LOGICAL: f32 = 384.0; // Fits Empty Desktop, Recycle Bin, and File/Folder menus cleanly
@@ -48,20 +49,7 @@ pub enum DesktopMenuAction {
     ItemProperties(PathBuf),
 }
 
-#[derive(Debug, Clone)]
-pub struct DesktopMenuRow {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub action: DesktopMenuAction,
-}
-
-impl DesktopMenuRow {
-    pub fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
-    }
-}
+pub type DesktopMenuRow = HitBox<DesktopMenuAction>;
 
 pub struct DesktopContextMenuState {
     pub target: DesktopHitTarget,
@@ -120,6 +108,7 @@ impl DesktopContextMenuState {
         scene.cursor_px = [self.cursor_log[0] * s, self.cursor_log[1] * s];
         scene.win_anim = [anim_scale, anim_opacity, 0.0, 0.5];
         scene.win_rect_norm = win_rect_norm;
+        scene.rim_optics = settings.popover_rim_optics();
         scene.glass_mode = if glass_mix > 0.005 { 1 } else { 0 };
         scene.glass_mix = glass_mix;
         scene.clear_color = if dcomp_active {

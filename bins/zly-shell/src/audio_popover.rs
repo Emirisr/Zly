@@ -1,22 +1,25 @@
-//! Dedicated Liquid Glass Audio Volume & Per-App Sound Mixer Popover (`364 x 462` logical px).
+//! Dedicated TopBar-Harmonized Audio Volume & Per-App Sound Mixer Popover (`364px` wide, dynamic height).
 //!
 //! Opens when clicking the Top Bar Speaker icon OR the customizable standalone Volume Mixer icon!
 //! - Live Master Volume slider + Mute button
-//! - Live Active Output Devices list (Speakers, Headphones, HDMI, etc.)
 //! - Live Per-App Volume Mixer (`IAudioSessionManager2`) with real app icons, individual volume
-//!   sliders & individual mute buttons!
+//!   sliders & individual mute buttons
+//! - 100% dynamic downward flow: footer buttons follow directly below the active stream list
+//!   with ZERO fixed bottom gaps!
 
 use zly_gpu::{FULL_CLIP, GlassRenderer, UiQuad, UiScene, UiSprite, UiTextRun, srgb_rgba};
 use zly_win32::{AudioAppSession, AudioOutputDevice, Win32Extras, Win32Shell};
 
 use crate::icons::AsyncIconLoader;
 use crate::storage::UserSettings;
+use crate::ui_kit::{
+    HitBox, POP_TEXT_DANGER, POP_TEXT_PRIMARY, POP_TEXT_SECONDARY, begin_topbar_popover,
+    draw_monolith_sep, draw_popover_bar, draw_popover_button, draw_popover_card,
+    draw_popover_divider, slider_frac as kit_slider_frac,
+};
 
 pub const AUDIO_W_LOGICAL: f32 = 364.0;
 pub const AUDIO_H_LOGICAL: f32 = 468.0;
-
-const TEXT_PRIMARY: [u8; 4] = [0xF4, 0xF4, 0xF5, 0xFF];
-const TEXT_SECONDARY: [u8; 4] = [0x84, 0x84, 0x8E, 0xFF];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioAction {
@@ -34,20 +37,7 @@ pub enum AudioDragTarget {
     App(u32),
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct AudioHit {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub action: AudioAction,
-}
-
-impl AudioHit {
-    pub fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
-    }
-}
+pub type AudioHit = HitBox<AudioAction>;
 
 pub struct AudioPopoverState {
     pub master_vol: f32,
@@ -101,10 +91,22 @@ impl AudioPopoverState {
     }
 
     pub fn slider_frac(track: [f32; 4], lx: f32) -> f32 {
-        if track[2] <= 1.0 {
-            return 0.0;
+        kit_slider_frac(track, lx)
+    }
+
+    /// Computes exact dynamic height strictly from live active sessions -> ZERO fixed dead gap!
+    pub fn preferred_height_log(&self) -> f32 {
+        let mut h = 14.0 + 30.0; // Top pad + header + divider
+        h += 62.0 + 12.0; // Master volume card
+        h += 17.0; // "APP VOLUME MIXER" section title
+        let visible_sessions = self.sessions.len().min(6);
+        if visible_sessions == 0 {
+            h += 28.0; // Compact empty message
+        } else {
+            h += visible_sessions as f32 * 54.0 + (visible_sessions.saturating_sub(1)) as f32 * 6.0;
         }
-        ((lx - track[0]) / track[2]).clamp(0.0, 1.0)
+        h += 12.0 + 28.0 + 14.0; // Gap + dynamic footer buttons + bottom pad
+        h.clamp(192.0, AUDIO_H_LOGICAL).ceil()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -121,96 +123,58 @@ impl AudioPopoverState {
         anim_opacity: f32,
         scene: &mut UiScene,
     ) {
-        scene.quads.clear();
-        scene.icon_sprites.clear();
-        scene.preview_sprite = None;
-        scene.genie_sprite = None;
-        scene.texts.clear();
-        scene.caret = None;
         self.hits.clear();
         self.app_tracks.clear();
 
         let s = scale;
-        let w = AUDIO_W_LOGICAL * s;
-        let h = AUDIO_H_LOGICAL * s;
+        let total_h = self.preferred_height_log();
         let glass_mix = settings.popover_glass_mix();
-        let pal = settings.palette();
-        let card_a = 1.0 - glass_mix * 0.56;
-        let bdr = if glass_mix > 0.15 {
-            srgb_rgba(0xFF, 0xFF, 0xFF, 0.14)
-        } else {
-            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
-        };
-
-        scene.scale_factor = scale;
-        scene.time_sec = time_sec;
-        scene.cursor_px = [self.cursor_log[0] * s, self.cursor_log[1] * s];
-        scene.win_anim = [anim_scale, anim_opacity, 0.0, 0.0];
-        scene.win_rect_norm = win_rect_norm;
-        scene.glass_mode = if glass_mix > 0.005 { 1 } else { 0 };
-        scene.glass_mix = glass_mix;
-        scene.clear_color = if dcomp_active {
-            [0.0, 0.0, 0.0, 0.0]
-        } else {
-            [0.0056, 0.0056, 0.0070, 1.0]
-        };
-
-        if !dcomp_active {
-            scene.quads.push(UiQuad::backdrop_preview(w, h));
-        }
-
-        // Outer Liquid Glass Panel
-        scene.quads.push(UiQuad::squircle(
-            0.0,
-            0.0,
-            w,
-            h,
-            14.0 * s,
-            srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
-            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
-            1.0 * s,
-            if glass_mix > 0.005 { 1.0 } else { 0.0 },
-        ));
+        let style = begin_topbar_popover(
+            scene,
+            scale,
+            time_sec,
+            self.cursor_log,
+            [anim_scale, anim_opacity, 0.0, 0.0],
+            win_rect_norm,
+            settings,
+            glass_mix,
+            dcomp_active,
+            AUDIO_W_LOGICAL,
+            total_h,
+        );
+        let pal = style.pal;
 
         let pad = 14.0f32;
         let inner_w = AUDIO_W_LOGICAL - pad * 2.0;
         let mut y = 14.0f32;
 
-        // Title
+        // Header
         scene.quads.push(UiQuad::glyph(
             pad * s,
             (y + 2.0) * s,
             15.0 * s,
             24,
-            srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 1.0),
+            srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.95),
         ));
         scene.texts.push(
             UiTextRun::single_line(
                 "Sound & Volume Mixer".to_owned(),
                 (pad + 22.0) * s,
                 y * s,
-                210.0 * s,
+                220.0 * s,
                 13.5 * s,
                 18.0 * s,
-                TEXT_PRIMARY,
+                POP_TEXT_PRIMARY,
             )
             .bold(),
         );
-        y += 28.0;
+        y += 24.0;
+        draw_popover_divider(scene, s, &style, pad, y, inner_w);
+        y += 6.0;
 
         // 1. Master Volume Card
         let m_h = 62.0f32;
-        scene.quads.push(UiQuad::squircle(
-            pad * s,
-            y * s,
-            inner_w * s,
-            m_h * s,
-            8.0 * s,
-            srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a),
-            bdr,
-            1.0 * s,
-            0.0,
-        ));
+        draw_popover_card(scene, s, &style, pad, y, inner_w, m_h, 9.0, false, false);
         let mute_hit = AudioHit {
             x: pad + 10.0,
             y: y + 8.0,
@@ -224,7 +188,7 @@ impl AudioPopoverState {
             15.0 * s,
             if self.master_muted || self.master_vol < 0.01 { 18 } else { 17 },
             if self.master_muted {
-                srgb_rgba(0xF0, 0x71, 0x78, 0.95)
+                srgb_rgba(POP_TEXT_DANGER[0], POP_TEXT_DANGER[1], POP_TEXT_DANGER[2], 0.96)
             } else {
                 srgb_rgba(0xF4, 0xF4, 0xF5, 0.96)
             },
@@ -245,7 +209,7 @@ impl AudioPopoverState {
                 (inner_w - 102.0) * s,
                 12.0 * s,
                 16.0 * s,
-                TEXT_PRIMARY,
+                POP_TEXT_PRIMARY,
             )
             .bold(),
         );
@@ -261,25 +225,26 @@ impl AudioPopoverState {
                 52.0 * s,
                 11.8 * s,
                 16.0 * s,
-                TEXT_SECONDARY,
+                POP_TEXT_SECONDARY,
             )
             .right(),
         );
 
-        // Master slider track
         let tx = pad + 12.0;
         let ty = y + 40.0;
         let tw = inner_w - 24.0;
         let th = 6.0;
-        draw_slider_bar(
+        draw_popover_bar(
             scene,
             s,
-            pal,
+            &style,
             tx,
             ty,
             tw,
             th,
             if self.master_muted { 0.0 } else { self.master_vol },
+            false,
+            true,
         );
         self.master_track = [tx, ty, tw, th];
         self.hits.push(AudioHit {
@@ -290,6 +255,7 @@ impl AudioPopoverState {
             action: AudioAction::SetMasterSlider,
         });
         y += m_h + 12.0;
+        draw_monolith_sep(scene, s, &style, pad, y - 6.0, inner_w);
 
         // 2. Per-App Volume Mixer (`IAudioSessionManager2`)
         scene.texts.push(UiTextRun::single_line(
@@ -299,40 +265,27 @@ impl AudioPopoverState {
             200.0 * s,
             10.0 * s,
             13.0 * s,
-            TEXT_SECONDARY,
+            POP_TEXT_SECONDARY,
         ));
         y += 17.0;
 
-        let max_apps_y = AUDIO_H_LOGICAL - 56.0;
-        if self.sessions.is_empty() {
+        let max_sessions = self.sessions.len().min(6);
+        if max_sessions == 0 {
             scene.texts.push(UiTextRun::single_line(
                 "No active audio streams right now".to_owned(),
-                (pad + 6.0) * s,
-                (y + 8.0) * s,
-                inner_w * s,
+                (pad + 4.0) * s,
+                (y + 4.0) * s,
+                (inner_w - 8.0) * s,
                 11.8 * s,
                 16.0 * s,
-                TEXT_SECONDARY,
+                POP_TEXT_SECONDARY,
             ));
+            y += 28.0;
         } else {
-            for sess in self.sessions.iter().take(5) {
+            for (idx, sess) in self.sessions.iter().take(max_sessions).enumerate() {
                 let row_h = 54.0f32;
-                if y + row_h > max_apps_y {
-                    break;
-                }
-                scene.quads.push(UiQuad::squircle(
-                    pad * s,
-                    y * s,
-                    inner_w * s,
-                    row_h * s,
-                    8.0 * s,
-                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a * 0.90),
-                    bdr,
-                    1.0 * s,
-                    0.0,
-                ));
+                draw_popover_card(scene, s, &style, pad, y, inner_w, row_h, 9.0, false, false);
 
-                // Real 256x256 App Icon (or fallback vector glyph)
                 let ix = pad + 10.0;
                 let iy = y + 8.0;
                 let isz = 22.0f32;
@@ -371,10 +324,9 @@ impl AudioPopoverState {
                     (inner_w - 116.0) * s,
                     12.0 * s,
                     15.0 * s,
-                    TEXT_PRIMARY,
+                    POP_TEXT_PRIMARY,
                 ));
 
-                // Per-app mute toggle button
                 let amute = AudioHit {
                     x: pad + inner_w - 72.0,
                     y: y + 6.0,
@@ -388,9 +340,9 @@ impl AudioPopoverState {
                     13.0 * s,
                     if sess.muted || sess.volume < 0.01 { 18 } else { 17 },
                     if sess.muted {
-                        srgb_rgba(0xF0, 0x71, 0x78, 0.95)
+                        srgb_rgba(POP_TEXT_DANGER[0], POP_TEXT_DANGER[1], POP_TEXT_DANGER[2], 0.95)
                     } else {
-                        srgb_rgba(0xA1, 0xA1, 0xAA, 0.90)
+                        srgb_rgba(0x84, 0x84, 0x8E, 0.95)
                     },
                 ));
                 self.hits.push(amute);
@@ -407,25 +359,26 @@ impl AudioPopoverState {
                         38.0 * s,
                         11.0 * s,
                         15.0 * s,
-                        TEXT_SECONDARY,
+                        POP_TEXT_SECONDARY,
                     )
                     .right(),
                 );
 
-                // Per-app volume slider
                 let atx = pad + 12.0;
                 let aty = y + 36.0;
                 let atw = inner_w - 24.0;
                 let ath = 5.5;
-                draw_slider_bar(
+                draw_popover_bar(
                     scene,
                     s,
-                    pal,
+                    &style,
                     atx,
                     aty,
                     atw,
                     ath,
                     if sess.muted { 0.0 } else { sess.volume },
+                    false,
+                    true,
                 );
                 self.app_tracks.push((sess.pid, [atx, aty, atw, ath]));
                 self.hits.push(AudioHit {
@@ -436,12 +389,15 @@ impl AudioPopoverState {
                     action: AudioAction::SetAppSlider(sess.pid),
                 });
 
-                y += row_h + 6.0;
+                y += row_h;
+                if idx + 1 < max_sessions {
+                    y += 6.0;
+                }
             }
         }
 
-        // Bottom 2-column Native Windows Sound Shortcuts
-        let btn_y = AUDIO_H_LOGICAL - 42.0;
+        // Dynamic Bottom 2-column Native Windows Sound Shortcuts (flows strictly after content!)
+        y += 12.0;
         let btn_gap = 8.0f32;
         let btn_w = (inner_w - btn_gap) * 0.5;
         let btn_h = 28.0f32;
@@ -455,92 +411,14 @@ impl AudioPopoverState {
             let bx = pad + i as f32 * (btn_w + btn_gap);
             let hit = AudioHit {
                 x: bx,
-                y: btn_y,
+                y,
                 w: btn_w,
                 h: btn_h,
                 action: act,
             };
             let hov = self.hovered && hit.contains(self.cursor_log[0], self.cursor_log[1]);
-            scene.quads.push(UiQuad::squircle(
-                bx * s,
-                btn_y * s,
-                btn_w * s,
-                btn_h * s,
-                6.0 * s,
-                if hov {
-                    srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], (card_a + 0.16).min(1.0))
-                } else {
-                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a)
-                },
-                bdr,
-                1.0 * s,
-                0.0,
-            ));
-            scene.texts.push(
-                UiTextRun::single_line(
-                    label.to_owned(),
-                    bx * s,
-                    (btn_y + 6.5) * s,
-                    btn_w * s,
-                    11.5 * s,
-                    15.0 * s,
-                    TEXT_PRIMARY,
-                )
-                .centered(),
-            );
+            draw_popover_button(scene, s, &style, bx, y, btn_w, btn_h, label, 11.5, hov, false);
             self.hits.push(hit);
         }
     }
-}
-
-fn draw_slider_bar(
-    scene: &mut UiScene,
-    s: f32,
-    pal: crate::storage::ThemePalette,
-    tx: f32,
-    ty: f32,
-    tw: f32,
-    th: f32,
-    frac: f32,
-) {
-    scene.quads.push(UiQuad::squircle(
-        tx * s,
-        ty * s,
-        tw * s,
-        th * s,
-        3.0 * s,
-        srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 1.0),
-        srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
-        1.0 * s,
-        0.0,
-    ));
-    let f = frac.clamp(0.0, 1.0);
-    let fw = (tw * f).clamp(0.0, tw);
-    if fw > 1.0 {
-        scene.quads.push(UiQuad::squircle(
-            tx * s,
-            ty * s,
-            fw * s,
-            th * s,
-            3.0 * s,
-            srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.90),
-            [0.0; 4],
-            0.0,
-            0.0,
-        ));
-    }
-    let knob = 12.0f32;
-    let kx = tx + (tw - knob) * f;
-    let ky = ty + (th - knob) * 0.5;
-    scene.quads.push(UiQuad::squircle(
-        kx * s,
-        ky * s,
-        knob * s,
-        knob * s,
-        6.0 * s,
-        srgb_rgba(0xF4, 0xF4, 0xF8, 1.0),
-        srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.90),
-        1.2 * s,
-        0.0,
-    ));
 }

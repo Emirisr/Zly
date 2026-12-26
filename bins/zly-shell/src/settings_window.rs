@@ -12,9 +12,13 @@
 //!   preview (`Recording: LCtrl + LAlt — release keys to save`) and instant conflict detection!
 
 use zly_gpu::{UiQuad, UiScene, UiTextRun, srgb_rgba};
-use zly_win32::{HotkeyActionId, HotkeyBinding, KeyChord, PingMonitor, Win32Shell};
+use zly_win32::{HotkeyActionId, HotkeyBinding, KeyChord, PingMonitor};
 
-use crate::storage::{CustomAppSlot, DockStyle, SurfaceTheme, ThemePalette, UserSettings};
+use crate::storage::{
+    CustomAppSlot, DockStyle, PopoverStyleMode, RimOpticsPreset, RimOpticsScope, SurfaceTheme,
+    ThemePalette, UserSettings,
+};
+use crate::ui_kit::{HitBox, slider_frac as kit_slider_frac};
 
 pub const SETTINGS_W_LOGICAL: f32 = 856.0;
 pub const SETTINGS_H_LOGICAL: f32 = 636.0;
@@ -130,6 +134,7 @@ impl ShortcutCategory {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
     Appearance,
+    RimOptics,
     Dock,
     Notifications,
     ModulesHub,
@@ -151,6 +156,7 @@ impl SettingsSection {
     pub fn sidebar_matches(self, item: SettingsSection) -> bool {
         match (self, item) {
             (Self::ModuleDetail(_), Self::ModulesHub) => true,
+            (Self::RimOptics, Self::Appearance) => true,
             (a, b) => a == b,
         }
     }
@@ -158,6 +164,7 @@ impl SettingsSection {
     pub fn breadcrumb(self) -> String {
         match self {
             Self::Appearance => "Appearance & Theme".to_owned(),
+            Self::RimOptics => "Appearance  ›  Edge Reflection & Refraction".to_owned(),
             Self::Dock => "Dock & Taskbar".to_owned(),
             Self::Notifications => "Notifications & Banners".to_owned(),
             Self::ModulesHub => "Modules Hub".to_owned(),
@@ -175,6 +182,10 @@ pub enum SettingsSliderKind {
     PopoverGlass,
     TopBarGlass,
     NotifGlass,
+    RimRefract,
+    RimBevel,
+    RimSpecular,
+    RimDepth,
     DockCapsuleHeight,
     DockIconSize,
     DockIconSpacing,
@@ -194,6 +205,10 @@ pub enum SettingsWinAction {
     SelectSection(SettingsSection),
     SelectShortcutCategory(ShortcutCategory),
     SetUnifiedTheme(SurfaceTheme),
+    SetRimOpticsPreset(RimOpticsPreset),
+    SetRimOpticsScope(RimOpticsScope),
+    SetPopoverStyle(PopoverStyleMode),
+    ToggleSyncPopoverWithTopBar,
     StartSlider(SettingsSliderKind),
     SetDockStyle(DockStyle),
     ToggleDockAppHarmony,
@@ -300,26 +315,14 @@ pub enum SettingsWinAction {
     OpenNotificationCenter,
     ToggleDoNotDisturb,
     ToggleStartup,
+    SetGpuPreference(crate::storage::GpuPreference),
     ToggleKeepAwakeState,
     PreviewNotification,
     OpenWindowsSettings,
     QuitShell,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct SettingsHit {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub action: SettingsWinAction,
-}
-
-impl SettingsHit {
-    pub fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
-    }
-}
+pub type SettingsHit = HitBox<SettingsWinAction>;
 
 pub struct SettingsWindowState {
     pub section: SettingsSection,
@@ -333,6 +336,8 @@ pub struct SettingsWindowState {
     pub recording_hotkey: Option<HotkeyActionId>,
     pub recording_preview: Option<KeyChord>,
     pub hotkey_warning: Option<String>,
+    pub recycle_bin_hidden: bool,
+    pub launch_at_startup: bool,
     pub slider_tracks: Vec<(SettingsSliderKind, [f32; 4])>,
     pub hits: Vec<SettingsHit>,
 }
@@ -351,9 +356,16 @@ impl SettingsWindowState {
             recording_hotkey: None,
             recording_preview: None,
             hotkey_warning: None,
+            recycle_bin_hidden: false,
+            launch_at_startup: false,
             slider_tracks: Vec::with_capacity(10),
             hits: Vec::with_capacity(96),
         }
+    }
+
+    pub fn sync_os_flags(&mut self, recycle_bin_hidden: bool, launch_at_startup: bool) {
+        self.recycle_bin_hidden = recycle_bin_hidden;
+        self.launch_at_startup = launch_at_startup;
     }
 
     pub fn navigate_to(&mut self, target: SettingsSection) {
@@ -406,10 +418,7 @@ impl SettingsWindowState {
     }
 
     pub fn slider_frac(track: [f32; 4], lx: f32) -> f32 {
-        if track[2] <= 1.0 {
-            return 0.0;
-        }
-        ((lx - track[0]) / track[2]).clamp(0.0, 1.0)
+        kit_slider_frac(track, lx)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -453,6 +462,7 @@ impl SettingsWindowState {
         scene.cursor_px = [self.cursor_log[0] * s, self.cursor_log[1] * s];
         scene.win_anim = [anim_scale, anim_opacity, 0.0, 0.0];
         scene.win_rect_norm = win_rect_norm;
+        scene.rim_optics = settings.window_rim_optics();
         scene.glass_mode = if glass_mix > 0.005 { 1 } else { 0 };
         scene.glass_mix = glass_mix;
         scene.clear_color = if dcomp_active {
@@ -722,7 +732,7 @@ impl SettingsWindowState {
             SettingsSection::Appearance => {
                 let mut y = y0;
                 self.draw_theme_swatches(scene, s, pal, card_a, bdr, settings, cx, y, cw);
-                y += 84.0;
+                y += 82.0;
                 self.draw_slider_card(
                     scene, s, pal, card_a, bdr, cx, y, half,
                     "Global Liquid Glass",
@@ -737,12 +747,23 @@ impl SettingsWindowState {
                     settings.dock_liquid_percent as f32 / 100.0,
                     SettingsSliderKind::DockLiquid,
                 );
-                y += 66.0;
+                y += 62.0;
+                let pop_pct_val = if settings.sync_popover_with_topbar {
+                    format!("TopBar {}%", settings.topbar_glass_percent)
+                } else if settings.popover_glass_percent == 0 {
+                    "Matte".into()
+                } else {
+                    format!("{}%", settings.popover_glass_percent)
+                };
                 self.draw_slider_card(
                     scene, s, pal, card_a, bdr, cx, y, half,
                     "Popovers & Menus Glass",
-                    &if settings.popover_glass_percent == 0 { "Matte".into() } else { format!("{}%", settings.popover_glass_percent) },
-                    settings.popover_glass_percent as f32 / 100.0,
+                    &pop_pct_val,
+                    if settings.sync_popover_with_topbar {
+                        settings.topbar_glass_percent as f32 / 100.0
+                    } else {
+                        settings.popover_glass_percent as f32 / 100.0
+                    },
                     SettingsSliderKind::PopoverGlass,
                 );
                 self.draw_slider_card(
@@ -752,28 +773,292 @@ impl SettingsWindowState {
                     settings.topbar_glass_percent as f32 / 100.0,
                     SettingsSliderKind::TopBarGlass,
                 );
-                y += 72.0;
+                y += 64.0;
+
+                // Quick Rim Reflection / Refraction Preset Bar + Drill-Down to Custom Sliders & Scope
+                let rim_h = 62.0;
+                scene.quads.push(UiQuad::squircle(
+                    cx * s, y * s, cw * s, rim_h * s, 9.0 * s,
+                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a), bdr, 1.0 * s, 0.0,
+                ));
+                scene.texts.push(UiTextRun::single_line(
+                    format!(
+                        "Edge Reflection & Refraction  ·  {} ({})",
+                        settings.rim_optics_preset.label(),
+                        settings.rim_optics_scope.label()
+                    ),
+                    (cx + 12.0) * s, (y + 8.0) * s, (cw - 148.0) * s,
+                    11.5 * s, 15.0 * s, TEXT_SECONDARY,
+                ));
+                self.draw_action_btn(
+                    scene, s, pal, card_a, bdr,
+                    cx + cw - 134.0, y + 5.0, 122.0, 21.0,
+                    "Customize ›",
+                    SettingsWinAction::SelectSection(SettingsSection::RimOptics),
+                );
+                let p_gap = 7.0;
+                let p_w = (cw - 24.0 - p_gap * 3.0) / 4.0;
+                for (i, preset) in RimOpticsPreset::SELECTABLE.into_iter().enumerate() {
+                    let px = cx + 12.0 + i as f32 * (p_w + p_gap);
+                    let py = y + 31.0;
+                    let active = settings.rim_optics_preset == preset;
+                    let hr = SettingsHit {
+                        x: px, y: py, w: p_w, h: 24.0,
+                        action: SettingsWinAction::SetRimOpticsPreset(preset),
+                    };
+                    let hov = self.hovered && hr.contains(self.cursor_log[0], self.cursor_log[1]);
+                    scene.quads.push(UiQuad::squircle(
+                        px * s, py * s, p_w * s, 24.0 * s, 6.0 * s,
+                        if active {
+                            srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], 0.96)
+                        } else if hov {
+                            srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], 0.85)
+                        } else {
+                            srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 0.72)
+                        },
+                        if active {
+                            srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.85)
+                        } else {
+                            bdr
+                        },
+                        1.0 * s, 0.0,
+                    ));
+                    scene.texts.push(
+                        UiTextRun::single_line(
+                            preset.label().to_owned(), px * s, (py + 4.5) * s, p_w * s,
+                            11.2 * s, 15.0 * s, if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                        )
+                        .centered(),
+                    );
+                    self.hits.push(hr);
+                }
+                y += rim_h + 10.0;
+
                 self.draw_toggle_card(
                     scene, s, pal, card_a, bdr, cx, y, half,
+                    "Sync Popovers with Top Bar",
+                    "Matches Top Bar glass tone across all menus",
+                    settings.sync_popover_with_topbar,
+                    SettingsWinAction::ToggleSyncPopoverWithTopBar,
+                );
+                self.draw_toggle_card(
+                    scene, s, pal, card_a, bdr, cx + half + col_gap, y, half,
                     "Theme External App Frames",
                     "Applies unified Zly theme to app borders",
                     settings.style_external_windows,
                     SettingsWinAction::ToggleExternalWindowBorders,
                 );
+                y += 56.0;
                 self.draw_toggle_card(
-                    scene, s, pal, card_a, bdr, cx + half + col_gap, y, half,
+                    scene, s, pal, card_a, bdr, cx, y, half,
                     "macOS Squircle Icon Plates",
                     "Soft rounded tiles behind app icons",
                     settings.squircle_icons,
                     SettingsWinAction::ToggleSquircleIcons,
                 );
-                y += 56.0;
                 self.draw_toggle_card(
-                    scene, s, pal, card_a, bdr, cx, y, cw,
-                    "Show Control Center Footer Tiles",
-                    "Show or hide the bottom quick-layout tiles in Appearance & Shell popover",
+                    scene, s, pal, card_a, bdr, cx + half + col_gap, y, half,
+                    "Control Center Footer Tiles",
+                    "Bottom quick-layout buttons in popover",
                     settings.show_cc_footer,
                     SettingsWinAction::ToggleCcFooter,
+                );
+                y += 58.0;
+
+                // Popover Design Style Picker (Monolith vs Flat Cards — strictly flat, zero gradients)
+                let ps_h = 58.0;
+                scene.quads.push(UiQuad::squircle(
+                    cx * s, y * s, cw * s, ps_h * s, 9.0 * s,
+                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a), bdr, 1.0 * s, 0.0,
+                ));
+                scene.texts.push(UiTextRun::single_line(
+                    "Top Bar Popover Style  ·  Zero Gradients, Calm Top Bar Matte/Glass".to_owned(),
+                    (cx + 12.0) * s, (y + 7.5) * s, (cw - 24.0) * s,
+                    11.4 * s, 15.0 * s, TEXT_SECONDARY,
+                ));
+                let ps_gap = 8.0;
+                let ps_w = (cw - 24.0 - ps_gap) * 0.5;
+                for (i, mode) in PopoverStyleMode::ALL.into_iter().enumerate() {
+                    let px = cx + 12.0 + i as f32 * (ps_w + ps_gap);
+                    let py = y + 27.0;
+                    let active = settings.popover_style == mode;
+                    let hr = SettingsHit {
+                        x: px, y: py, w: ps_w, h: 24.0,
+                        action: SettingsWinAction::SetPopoverStyle(mode),
+                    };
+                    let hov = self.hovered && hr.contains(self.cursor_log[0], self.cursor_log[1]);
+                    scene.quads.push(UiQuad::squircle(
+                        px * s, py * s, ps_w * s, 24.0 * s, 6.0 * s,
+                        if active {
+                            srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], 0.96)
+                        } else if hov {
+                            srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], 0.85)
+                        } else {
+                            srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 0.72)
+                        },
+                        if active {
+                            srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.85)
+                        } else {
+                            bdr
+                        },
+                        1.0 * s, 0.0,
+                    ));
+                    scene.texts.push(
+                        UiTextRun::single_line(
+                            mode.label().to_owned(), px * s, (py + 4.5) * s, ps_w * s,
+                            11.4 * s, 15.0 * s, if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                        )
+                        .centered(),
+                    );
+                    self.hits.push(hr);
+                }
+            }
+            SettingsSection::RimOptics => {
+                let mut y = y0;
+                self.draw_section_lbl(scene, s, cx, y, "OPTICAL RIM PRESETS (LIVE PREVIEW ON DOCK & GLASS)");
+                y += 18.0;
+
+                let seg_h = 56.0;
+                scene.quads.push(UiQuad::squircle(
+                    cx * s, y * s, cw * s, seg_h * s, 9.0 * s,
+                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a), bdr, 1.0 * s, 0.0,
+                ));
+                scene.texts.push(UiTextRun::single_line(
+                    format!("Active Profile: {}", settings.rim_optics_preset.label()),
+                    (cx + 12.0) * s, (y + 7.0) * s, 260.0 * s,
+                    11.5 * s, 15.0 * s, TEXT_SECONDARY,
+                ));
+                let p_gap = 7.0;
+                let p_w = (cw - 24.0 - p_gap * 3.0) / 4.0;
+                for (i, preset) in RimOpticsPreset::SELECTABLE.into_iter().enumerate() {
+                    let px = cx + 12.0 + i as f32 * (p_w + p_gap);
+                    let py = y + 25.0;
+                    let active = settings.rim_optics_preset == preset;
+                    let hr = SettingsHit {
+                        x: px, y: py, w: p_w, h: 24.0,
+                        action: SettingsWinAction::SetRimOpticsPreset(preset),
+                    };
+                    let hov = self.hovered && hr.contains(self.cursor_log[0], self.cursor_log[1]);
+                    scene.quads.push(UiQuad::squircle(
+                        px * s, py * s, p_w * s, 24.0 * s, 6.0 * s,
+                        if active {
+                            srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], 0.96)
+                        } else if hov {
+                            srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], 0.85)
+                        } else {
+                            srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 0.72)
+                        },
+                        if active {
+                            srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.85)
+                        } else {
+                            bdr
+                        },
+                        1.0 * s, 0.0,
+                    ));
+                    scene.texts.push(
+                        UiTextRun::single_line(
+                            preset.label().to_owned(), px * s, (py + 4.5) * s, p_w * s,
+                            11.3 * s, 15.0 * s, if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                        )
+                        .centered(),
+                    );
+                    self.hits.push(hr);
+                }
+                y += seg_h + 14.0;
+
+                // Target Scope Picker (Customizable Application Area!)
+                self.draw_section_lbl(scene, s, cx, y, "APPLY REFLECTION & REFRACTION TO");
+                y += 18.0;
+                scene.quads.push(UiQuad::squircle(
+                    cx * s, y * s, cw * s, seg_h * s, 9.0 * s,
+                    srgb_rgba(pal.card[0], pal.card[1], pal.card[2], card_a), bdr, 1.0 * s, 0.0,
+                ));
+                scene.texts.push(UiTextRun::single_line(
+                    "Choose which glass surfaces receive the custom rim optics (others stay calm macOS Classic)".to_owned(),
+                    (cx + 12.0) * s, (y + 7.0) * s, (cw - 24.0) * s,
+                    11.0 * s, 14.5 * s, TEXT_SECONDARY,
+                ));
+                let sc_gap = 8.0;
+                let sc_w = (cw - 24.0 - sc_gap * 2.0) / 3.0;
+                for (i, scope) in RimOpticsScope::ALL.into_iter().enumerate() {
+                    let sx = cx + 12.0 + i as f32 * (sc_w + sc_gap);
+                    let sy = y + 25.0;
+                    let active = settings.rim_optics_scope == scope;
+                    let hr = SettingsHit {
+                        x: sx, y: sy, w: sc_w, h: 24.0,
+                        action: SettingsWinAction::SetRimOpticsScope(scope),
+                    };
+                    let hov = self.hovered && hr.contains(self.cursor_log[0], self.cursor_log[1]);
+                    scene.quads.push(UiQuad::squircle(
+                        sx * s, sy * s, sc_w * s, 24.0 * s, 6.0 * s,
+                        if active {
+                            srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], 0.96)
+                        } else if hov {
+                            srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], 0.85)
+                        } else {
+                            srgb_rgba(pal.canvas[0], pal.canvas[1], pal.canvas[2], 0.72)
+                        },
+                        if active {
+                            srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.85)
+                        } else {
+                            bdr
+                        },
+                        1.0 * s, 0.0,
+                    ));
+                    scene.texts.push(
+                        UiTextRun::single_line(
+                            scope.label().to_owned(), sx * s, (sy + 4.5) * s, sc_w * s,
+                            11.5 * s, 15.0 * s, if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                        )
+                        .centered(),
+                    );
+                    self.hits.push(hr);
+                }
+                y += seg_h + 16.0;
+
+                // 4 Live Optical Fine-Tuning Sliders
+                self.draw_section_lbl(scene, s, cx, y, "FINE-TUNE EDGE OPTICS (DRAGGING SWITCHES TO CUSTOM)");
+                y += 18.0;
+                self.draw_slider_card(
+                    scene, s, pal, card_a, bdr, cx, y, half,
+                    "Lens Refraction & Reflection",
+                    &if settings.rim_refract_pct == 0 { "Off".into() } else { format!("{}%", settings.rim_refract_pct) },
+                    settings.rim_refract_pct as f32 / 100.0,
+                    SettingsSliderKind::RimRefract,
+                );
+                self.draw_slider_card(
+                    scene, s, pal, card_a, bdr, cx + half + col_gap, y, half,
+                    "Curved Bevel Width",
+                    &if settings.rim_bevel_pct == 0 { "Flat".into() } else { format!("{}%", settings.rim_bevel_pct) },
+                    settings.rim_bevel_pct as f32 / 100.0,
+                    SettingsSliderKind::RimBevel,
+                );
+                y += 64.0;
+                self.draw_slider_card(
+                    scene, s, pal, card_a, bdr, cx, y, half,
+                    "Edge Specular & Rim Hairline",
+                    &format!("{}%", settings.rim_specular_pct),
+                    settings.rim_specular_pct as f32 / 100.0,
+                    SettingsSliderKind::RimSpecular,
+                );
+                self.draw_slider_card(
+                    scene, s, pal, card_a, bdr, cx + half + col_gap, y, half,
+                    "Chromatic Prism & Inner Depth",
+                    &if settings.rim_depth_pct == 0 { "Off".into() } else { format!("{}%", settings.rim_depth_pct) },
+                    settings.rim_depth_pct as f32 / 100.0,
+                    SettingsSliderKind::RimDepth,
+                );
+                y += 72.0;
+
+                self.draw_action_btn(
+                    scene, s, pal, card_a, bdr, cx, y, half, 34.0,
+                    "Use Authentic macOS Classic",
+                    SettingsWinAction::SetRimOpticsPreset(RimOpticsPreset::MacOsClassic),
+                );
+                self.draw_action_btn(
+                    scene, s, pal, card_a, bdr, cx + half + col_gap, y, half, 34.0,
+                    "Use macOS Tahoe Liquid",
+                    SettingsWinAction::SetRimOpticsPreset(RimOpticsPreset::MacOsTahoe),
                 );
             }
             SettingsSection::Dock => {
@@ -895,6 +1180,24 @@ impl SettingsWindowState {
                     let ty = y + row as f32 * 52.0;
                     self.draw_toggle_card(scene, s, pal, card_a, bdr, tx, ty, half, t, sub, on, act);
                 }
+                let opt_y = y + 3.0 * 52.0 + 6.0;
+                self.draw_action_btn(
+                    scene,
+                    s,
+                    pal,
+                    card_a,
+                    bdr,
+                    cx,
+                    opt_y,
+                    cw,
+                    32.0,
+                    &format!(
+                        "Customize Edge Reflection & Refraction ({} · {})  ›",
+                        settings.rim_optics_preset.label(),
+                        settings.rim_optics_scope.label()
+                    ),
+                    SettingsWinAction::SelectSection(SettingsSection::RimOptics),
+                );
             }
             SettingsSection::Notifications => {
                 let mut y = y0;
@@ -1026,8 +1329,8 @@ impl SettingsWindowState {
                     ("Do Not Disturb", "Silence popups (still logs to drawer)", dnd_active, SettingsWinAction::ToggleDoNotDisturb),
                     ("Keep Screen Awake", "Prevent display and system sleep", settings.keep_awake_enabled, SettingsWinAction::ToggleKeepAwakeState),
                     ("Block Windows Top Snap Bar", "Prevents snap bar hitting Top Bar", settings.block_windows_snap_bar, SettingsWinAction::ToggleBlockSnapBar),
-                    ("Hide Desktop Recycle Bin", "Instant HKCU override (reversible)", Win32Shell::is_recycle_bin_hidden(), SettingsWinAction::ToggleHideRecycleBin),
-                    ("Launch at Windows Startup", "Zero-Admin automatic logon start", Win32Shell::is_launch_at_startup_enabled(), SettingsWinAction::ToggleStartup),
+                    ("Hide Desktop Recycle Bin", "Instant HKCU override (reversible)", self.recycle_bin_hidden, SettingsWinAction::ToggleHideRecycleBin),
+                    ("Launch at Windows Startup", "Zero-Admin automatic logon start", self.launch_at_startup, SettingsWinAction::ToggleStartup),
                 ];
                 for (i, (t, sub, on, act)) in items.into_iter().enumerate() {
                     let col = i % 2;
@@ -1036,7 +1339,33 @@ impl SettingsWindowState {
                     let ty = y + row as f32 * 56.0;
                     self.draw_toggle_card(scene, s, pal, card_a, bdr, tx, ty, half, t, sub, on, act);
                 }
-                y += 4.0 * 56.0 + 16.0;
+                y += 4.0 * 56.0 + 14.0;
+                self.draw_section_lbl(scene, s, cx, y, "GRAPHICS ADAPTER (APPLIES ON NEXT LAUNCH)");
+                y += 18.0;
+                for (i, pref) in [
+                    crate::storage::GpuPreference::WindowsDefault,
+                    crate::storage::GpuPreference::HighPerformance,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let bx = cx + i as f32 * (half + col_gap);
+                    let active = settings.gpu_preference == pref;
+                    self.draw_small_pill(
+                        scene,
+                        s,
+                        pal,
+                        bdr,
+                        bx,
+                        y,
+                        half,
+                        32.0,
+                        pref.label(),
+                        active,
+                        SettingsWinAction::SetGpuPreference(pref),
+                    );
+                }
+                y += 44.0;
                 self.draw_action_btn(scene, s, pal, card_a, bdr, cx, y, half, 34.0, "Preview Liquid Glass Notification", SettingsWinAction::PreviewNotification);
                 self.draw_action_btn(scene, s, pal, card_a, bdr, cx + half + col_gap, y, half, 34.0, "Restore Removed Dock Apps", SettingsWinAction::RestoreDockItems);
                 y += 44.0;

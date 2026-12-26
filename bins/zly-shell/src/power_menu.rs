@@ -1,24 +1,18 @@
-//! Liquid Glass System & Power Dropdown Menu (`256 x 318` logical px).
+//! TopBar-Harmonized System & Power Dropdown Menu (`252px` wide, dynamic height).
 //!
-//! Opens when clicking/right-clicking the Top Bar `Z` logo, right-clicking Top Bar `Settings`,
-//! OR right-clicking Dock `Settings` (if shown):
-//! - Zly Settings...
-//! - Windows Settings (`ms-settings:`)
-//! - Task Manager
-//! - Lock Screen · Sleep · Restart · Shut Down
-//! - Quit Zly (Restore Windows Taskbar)
+//! Opens when clicking/right-clicking the Top Bar `Z` logo or right-clicking Top Bar `Settings`.
+//! Shares the exact TopBar gradient glass language and flows dynamically from top to bottom.
 
 use zly_gpu::{UiQuad, UiScene, UiTextRun, srgb_rgba};
 
 use crate::storage::UserSettings;
+use crate::ui_kit::{
+    HitBox, POP_TEXT_DANGER, POP_TEXT_PRIMARY, begin_topbar_popover, draw_popover_card,
+    draw_popover_divider,
+};
 
-pub const POWER_MENU_W_LOGICAL: f32 = 282.0;
-pub const POWER_MENU_H_LOGICAL: f32 = 344.0;
-const PAD_X: f32 = 16.0;
-const PAD_Y: f32 = 12.0;
-
-const TEXT_PRIMARY: [u8; 4] = [0xF4, 0xF4, 0xF5, 0xFF];
-const TEXT_DANGER: [u8; 4] = [0xF0, 0x71, 0x78, 0xFF];
+pub const POWER_MENU_W_LOGICAL: f32 = 252.0;
+pub const POWER_MENU_H_LOGICAL: f32 = 290.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerMenuAction {
@@ -32,20 +26,25 @@ pub enum PowerMenuAction {
     QuitZly,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct PowerMenuRow {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub action: PowerMenuAction,
+pub type PowerMenuRow = HitBox<PowerMenuAction>;
+
+enum PowerEntry {
+    Item(&'static str, u32, bool, PowerMenuAction),
+    Divider,
 }
 
-impl PowerMenuRow {
-    pub fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
-    }
-}
+const POWER_ENTRIES: [PowerEntry; 10] = [
+    PowerEntry::Item("Zly Settings...", 11, false, PowerMenuAction::OpenZlySettings),
+    PowerEntry::Item("Windows Settings", 3, false, PowerMenuAction::OpenWindowsSettings),
+    PowerEntry::Item("Task Manager", 25, false, PowerMenuAction::OpenTaskManager),
+    PowerEntry::Divider,
+    PowerEntry::Item("Lock Screen", 31, false, PowerMenuAction::LockScreen),
+    PowerEntry::Item("Sleep", 9, false, PowerMenuAction::Sleep),
+    PowerEntry::Item("Restart", 21, false, PowerMenuAction::Restart),
+    PowerEntry::Item("Shut Down", 26, true, PowerMenuAction::ShutDown),
+    PowerEntry::Divider,
+    PowerEntry::Item("Quit Zly (Restore Windows)", 8, true, PowerMenuAction::QuitZly),
+];
 
 pub struct PowerMenuState {
     pub cursor_log: [f32; 2],
@@ -69,6 +68,19 @@ impl PowerMenuState {
             .map(|r| r.action)
     }
 
+    pub fn preferred_height_log() -> f32 {
+        let row_h = 30.0f32;
+        POWER_ENTRIES
+            .iter()
+            .fold(16.0f32, |acc, e| {
+                acc + match e {
+                    PowerEntry::Divider => 9.0,
+                    PowerEntry::Item(..) => row_h + 1.0,
+                }
+            })
+            .ceil()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn build_scene(
         &mut self,
@@ -81,101 +93,37 @@ impl PowerMenuState {
         anim_opacity: f32,
         scene: &mut UiScene,
     ) {
-        scene.quads.clear();
-        scene.icon_sprites.clear();
-        scene.preview_sprite = None;
-        scene.genie_sprite = None;
-        scene.texts.clear();
-        scene.caret = None;
         self.rows.clear();
 
         let s = scale;
+        let total_h = Self::preferred_height_log();
         let glass_mix = settings.popover_glass_mix();
-        let pal = settings.palette();
-
-        scene.scale_factor = scale;
-        scene.time_sec = time_sec;
-        scene.cursor_px = [self.cursor_log[0] * s, self.cursor_log[1] * s];
-        scene.win_anim = [anim_scale, anim_opacity, 0.0, 0.0];
-        scene.win_rect_norm = win_rect_norm;
-        scene.glass_mode = if glass_mix > 0.005 { 1 } else { 0 };
-        scene.glass_mix = glass_mix;
-        scene.clear_color = if dcomp_active {
-            [0.0, 0.0, 0.0, 0.0]
-        } else {
-            [0.0056, 0.0056, 0.0070, 1.0]
-        };
-
-        if !dcomp_active {
-            scene.quads.push(UiQuad::backdrop_preview(
-                POWER_MENU_W_LOGICAL * s,
-                POWER_MENU_H_LOGICAL * s,
-            ));
-        }
-
-        enum Entry {
-            Item(&'static str, u32, bool, PowerMenuAction),
-            Divider,
-        }
-        let entries = [
-            Entry::Item("Zly Settings...", 11, false, PowerMenuAction::OpenZlySettings),
-            Entry::Item("Windows Settings", 3, false, PowerMenuAction::OpenWindowsSettings),
-            Entry::Item("Task Manager", 25, false, PowerMenuAction::OpenTaskManager),
-            Entry::Divider,
-            Entry::Item("Lock Screen", 31, false, PowerMenuAction::LockScreen),
-            Entry::Item("Sleep", 9, false, PowerMenuAction::Sleep),
-            Entry::Item("Restart", 21, false, PowerMenuAction::Restart),
-            Entry::Item("Shut Down", 26, true, PowerMenuAction::ShutDown),
-            Entry::Divider,
-            Entry::Item("Quit Zly (Restore Windows)", 8, true, PowerMenuAction::QuitZly),
-        ];
+        let style = begin_topbar_popover(
+            scene,
+            scale,
+            time_sec,
+            self.cursor_log,
+            [anim_scale, anim_opacity, 0.0, 0.0],
+            win_rect_norm,
+            settings,
+            glass_mix,
+            dcomp_active,
+            POWER_MENU_W_LOGICAL,
+            total_h,
+        );
 
         let row_h = 30.0f32;
-        let mw = POWER_MENU_W_LOGICAL - PAD_X * 2.0;
-        let mh = entries.iter().fold(16.0f32, |acc, e| {
-            acc + match e {
-                Entry::Divider => 9.0,
-                Entry::Item(..) => row_h + 1.0,
-            }
-        });
+        let rx = 7.0f32;
+        let rw = POWER_MENU_W_LOGICAL - 14.0;
+        let mut y = 8.0f32;
 
-        scene.quads.push(UiQuad::glass_capsule(
-            PAD_X * s,
-            PAD_Y * s,
-            mw * s,
-            mh * s,
-            12.0 * s,
-            srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
-            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
-            1.0 * s,
-            if glass_mix > 0.005 { 1.0 } else { 0.0 },
-        ));
-
-        let mut y = PAD_Y + 8.0;
-        let rx = PAD_X + 7.0;
-        let rw = mw - 14.0;
-
-        for e in entries {
-            match e {
-                Entry::Divider => {
-                    scene.quads.push(UiQuad::squircle(
-                        (PAD_X + 12.0) * s,
-                        (y + 4.0) * s,
-                        (mw - 24.0) * s,
-                        1.0 * s,
-                        0.0,
-                        if glass_mix > 0.12 {
-                            srgb_rgba(0xFF, 0xFF, 0xFF, 0.13)
-                        } else {
-                            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
-                        },
-                        [0.0; 4],
-                        0.0,
-                        0.0,
-                    ));
+        for e in &POWER_ENTRIES {
+            match *e {
+                PowerEntry::Divider => {
+                    draw_popover_divider(scene, s, &style, 12.0, y + 4.0, POWER_MENU_W_LOGICAL - 24.0);
                     y += 9.0;
                 }
-                Entry::Item(label, glyph, danger, action) => {
+                PowerEntry::Item(label, glyph, danger, action) => {
                     let row = PowerMenuRow {
                         x: rx,
                         y,
@@ -185,27 +133,7 @@ impl PowerMenuState {
                     };
                     let hov = self.hovered && row.contains(self.cursor_log[0], self.cursor_log[1]);
                     if hov {
-                        let ha = if glass_mix > 0.08 { 0.50 } else { 1.0 };
-                        scene.quads.push(UiQuad::squircle(
-                            row.x * s,
-                            row.y * s,
-                            row.w * s,
-                            row.h * s,
-                            6.0 * s,
-                            srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], ha),
-                            if glass_mix > 0.08 {
-                                srgb_rgba(0xFF, 0xFF, 0xFF, 0.18)
-                            } else {
-                                srgb_rgba(
-                                    pal.border_hover[0],
-                                    pal.border_hover[1],
-                                    pal.border_hover[2],
-                                    1.0,
-                                )
-                            },
-                            1.0 * s,
-                            0.0,
-                        ));
+                        draw_popover_card(scene, s, &style, row.x, row.y, row.w, row.h, 7.0, true, false);
                     }
                     scene.quads.push(UiQuad::glyph(
                         (row.x + 10.0) * s,
@@ -213,11 +141,11 @@ impl PowerMenuState {
                         14.0 * s,
                         glyph,
                         if danger {
-                            srgb_rgba(0xF0, 0x71, 0x78, 0.96)
+                            srgb_rgba(POP_TEXT_DANGER[0], POP_TEXT_DANGER[1], POP_TEXT_DANGER[2], 0.96)
                         } else if hov {
-                            srgb_rgba(0xFF, 0xFF, 0xFF, 1.0)
+                            srgb_rgba(0xF4, 0xF4, 0xF5, 1.0)
                         } else {
-                            srgb_rgba(0xD4, 0xD4, 0xDC, 0.90)
+                            srgb_rgba(0x84, 0x84, 0x8E, 0.95)
                         },
                     ));
                     scene.texts.push(UiTextRun::single_line(
@@ -227,7 +155,7 @@ impl PowerMenuState {
                         (row.w - 40.0) * s,
                         12.4 * s,
                         16.0 * s,
-                        if danger { TEXT_DANGER } else { TEXT_PRIMARY },
+                        if danger { POP_TEXT_DANGER } else { POP_TEXT_PRIMARY },
                     ));
                     self.rows.push(row);
                     y += row_h + 1.0;

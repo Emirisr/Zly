@@ -16,6 +16,7 @@ struct Globals {
     cursor: vec2<f32>,
     win_anim: vec4<f32>,      // scale, opacity, genie_progress, 0.0
     win_rect_norm: vec4<f32>, // (win_x/mon_w, win_y/mon_h, win_w/mon_w, win_h/mon_h)
+    rim_optics: vec4<f32>,    // (refract, bevel, specular, dispersion_depth) in 0..1
     time: f32,
     scale: f32,
     glass_mode: f32,          // 0 = Matte, 1+ = Liquid Glass
@@ -34,10 +35,11 @@ var backdrop_sampler: sampler;
 struct InstanceInput {
     @location(0) rect: vec4<f32>,
     @location(1) fill_color: vec4<f32>,
-    @location(2) border_color: vec4<f32>,
+    @location(2) fill_color_b: vec4<f32>,
+    @location(3) border_color: vec4<f32>,
     // corner_radius, border_width, kind, glass_strength
-    @location(3) params: vec4<f32>,
-    @location(4) clip_rect: vec4<f32>,
+    @location(4) params: vec4<f32>,
+    @location(5) clip_rect: vec4<f32>,
 };
 
 struct VertexOutput {
@@ -46,9 +48,10 @@ struct VertexOutput {
     @location(1) half_size: vec2<f32>,
     @location(2) screen_pos: vec2<f32>,
     @location(3) fill_color: vec4<f32>,
-    @location(4) border_color: vec4<f32>,
-    @location(5) params: vec4<f32>,
-    @location(6) clip_rect: vec4<f32>,
+    @location(4) fill_color_b: vec4<f32>,
+    @location(5) border_color: vec4<f32>,
+    @location(6) params: vec4<f32>,
+    @location(7) clip_rect: vec4<f32>,
 };
 
 fn lin_to_srgb_ch(c: f32) -> f32 {
@@ -134,6 +137,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstanceInput) -> VertexOutput
     out.half_size = half_size;
     out.screen_pos = raw_pos;
     out.fill_color = inst.fill_color;
+    out.fill_color_b = inst.fill_color_b;
     out.border_color = inst.border_color;
     out.params = inst.params;
     out.clip_rect = inst.clip_rect;
@@ -195,9 +199,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(lin_to_srgb(bg), 1.0);
     }
 
-    // --- Kind 0 (Squircle) & Kind 22 (3D Sculpted Floating Glass Capsule) ---
-    if (kind == 0 || kind == 22) {
+    // --- Kind 0 (Squircle), Kind 22 (3D Glass Capsule), Kind 44 (Horiz Grad), Kind 45 (Flat TopBar-Matched Panel) ---
+    if (kind == 0 || kind == 22 || kind == 44 || kind == 45) {
         let is_capsule = (kind == 22);
+        let is_horiz_grad = (kind == 44);
+        let is_flat_panel = (kind == 45);
         // Smooth organic rounded macOS capsule curvature (n = 3.0) vs crisp window squircle (n = 4.2)
         let n_exp = select(4.2, 3.0, is_capsule);
         let d = sd_squircle_n(in.local_pos, in.half_size, r, n_exp);
@@ -205,17 +211,46 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let shape_alpha = 1.0 - smoothstep(-aa, aa, d);
 
         // ZERO blurry outer drop-shadow halo outside the rounded capsule!
-        // Every single pixel outside the exact rounded Liquid Glass edge is 100.000% pure clear!
         if (shape_alpha <= 0.001) {
             discard;
         }
         let shadow_alpha = 0.0;
 
-        var col = in.fill_color.rgb;
-        var alpha = in.fill_color.a;
+        let nx_norm = clamp((in.local_pos.x + in.half_size.x) / max(in.half_size.x * 2.0, 1.0), 0.0, 1.0);
+        let ny_norm = clamp((in.local_pos.y + in.half_size.y) / max(in.half_size.y * 2.0, 1.0), 0.0, 1.0);
+        let grad_t = select(ny_norm, nx_norm, is_horiz_grad);
+        let fill_rgba = mix(in.fill_color, in.fill_color_b, grad_t);
+        var col = fill_rgba.rgb;
+        var alpha = fill_rgba.a;
 
         let mix_t = clamp(globals.glass_mix, 0.0, 1.0);
         let eff_mix = mix_t * clamp(glass_strength, 0.0, 1.0);
+
+        // Kind 45: Pure Flat TopBar-Matched Matte/Smoked Panel!
+        // Uses the EXACT same single-tone opacity & color formula as the Top Menu Bar:
+        // ZERO vertical brightening gradient (`top_sheen`), ZERO bottom darkening (`bot_depth`),
+        // ZERO wallpaper color bleed, ZERO gradient border — strictly 1 uniform calm tone!
+        if (is_flat_panel) {
+            if (eff_mix > 0.005) {
+                alpha = mix(alpha, alpha * 0.62, eff_mix);
+                col = col * (1.0 + 0.14 * eff_mix);
+            }
+            if (border_w > 0.01) {
+                let inner = smoothstep(-border_w - aa, -border_w, d);
+                let border_mask = inner * shape_alpha;
+                col = mix(col, in.border_color.rgb, border_mask * in.border_color.a);
+                alpha = max(alpha, in.border_color.a * border_mask);
+            }
+            let final_a = clamp(alpha * shape_alpha, 0.0, 1.0) * win_alpha;
+            return vec4<f32>(lin_to_srgb(col), final_a);
+        }
+
+        // User-customizable optical rim parameters (all 0.0..=1.0):
+        // x = refraction/reflection bend, y = bevel width, z = edge specular/hairline, w = chromatic+TIR depth
+        let rim_refract = clamp(globals.rim_optics.x, 0.0, 1.0);
+        let rim_bevel = clamp(globals.rim_optics.y, 0.0, 1.0);
+        let rim_spec = clamp(globals.rim_optics.z, 0.0, 1.0);
+        let rim_depth = clamp(globals.rim_optics.w, 0.0, 1.0);
 
         if (eff_mix > 0.005 || is_capsule) {
             let vp = max(globals.viewport, vec2<f32>(1.0, 1.0));
@@ -230,51 +265,60 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             let grad = vec2<f32>(dpdx(d), dpdy(d));
             let n2 = grad / max(length(grad), 1e-4);
 
-            // Real 3D Convex Glass Bevel Heightfield — RAZOR-THIN & CLOSE TO THE PERIMETER!
+            // Customizable 3D Convex Glass Bevel Heightfield:
             // - Flat full-width bars (`r < 1.0`, Top Menu Bar) stay optically flat.
-            // - Windows & Menus: crisp tight 4.5px crystal rim hugging the outer edge cleanly.
-            // - 3D Dock Capsule: crisp tight 6.5px curved crystal lip (NEVER chunky inner fog!).
-            let has_bevel = r >= 1.0;
-            let raw_bevel = select(4.5, 6.5, is_capsule) * globals.scale;
+            // - Rounded surfaces scale bevel smoothly from 0px (macOS Classic flat frosted)
+            //   up to 9.5px (deep 3D crystal capsule) based on user `rim_bevel`.
+            let has_rounded_edge = r >= 1.0;
+            let bevel_base_px = select(6.8, 9.6, is_capsule) * rim_bevel * globals.scale;
+            let has_bevel = has_rounded_edge && (bevel_base_px >= 0.45);
             let max_bevel = min(in.half_size.x, in.half_size.y) * 0.28;
-            let bevel_px = select(1.0, min(raw_bevel, max(max_bevel, 1.0)), has_bevel);
+            let bevel_px = select(1.0, min(bevel_base_px, max(max_bevel, 1.0)), has_bevel);
             let inset_t = select(1.0, clamp(-d / bevel_px, 0.0, 1.0), has_bevel);
-            let dome_slope = 1.0 - inset_t; // 1.0 at very edge -> 0.0 sharply within 4.5-6.5px!
+            let dome_slope = 1.0 - inset_t;
             let dome_curve = dome_slope * dome_slope;
             let nz = sqrt(max(1.0 - dome_curve * 0.92, 0.05));
             let n3 = normalize(vec3<f32>(n2 * (dome_slope * 0.96), nz));
 
-            // Sharp Physical Glass Schlick Fresnel hugging the tight curved edge!
+            // Physical Glass Schlick Fresnel scaled cleanly by bevel & refraction controls
             let fresnel = select(
-                0.04,
-                0.04 + 0.96 * pow(clamp(1.0 - n3.z, 0.0, 1.0), 4.8),
+                0.0,
+                (0.04 + 0.96 * pow(clamp(1.0 - n3.z, 0.0, 1.0), 4.8)) * smoothstep(0.02, 0.20, rim_bevel),
                 has_bevel,
             );
 
-            // Real Snell Lens Refraction + tight chromatic micro-glint STRICTLY on the outer rim
-            let refract_px = mix(6.0, 20.0, eff_mix) * globals.scale;
-            let disp_px = mix(0.5, 2.2, eff_mix) * globals.scale;
+            // Snell Lens Refraction + optional chromatic micro-dispersion strictly on curved rim
+            let refract_px = mix(4.0, 20.0, eff_mix) * rim_refract * globals.scale;
+            let disp_px = mix(0.4, 2.2, eff_mix) * rim_depth * rim_refract * globals.scale;
             let refract_uv = -n2 * (dome_curve * refract_px) / vp * globals.win_rect_norm.zw;
             let disp_uv = n2 * (dome_curve * dome_slope * disp_px) / vp * globals.win_rect_norm.zw;
 
             let uv_r = clamp(base_uv + refract_uv - disp_uv, vec2<f32>(0.001), vec2<f32>(0.999));
             let uv_g = clamp(base_uv + refract_uv, vec2<f32>(0.001), vec2<f32>(0.999));
             let uv_b = clamp(base_uv + refract_uv + disp_uv, vec2<f32>(0.001), vec2<f32>(0.999));
-            let env_refract = vec3<f32>(
+            let raw_refract = vec3<f32>(
                 textureSample(backdrop_tex, backdrop_sampler, uv_r).r,
                 textureSample(backdrop_tex, backdrop_sampler, uv_g).g,
                 textureSample(backdrop_tex, backdrop_sampler, uv_b).b,
             );
 
-            let refl_px = mix(12.0, 32.0, eff_mix) * globals.scale;
+            let refl_px = mix(8.0, 32.0, eff_mix) * rim_refract * globals.scale;
             let refl_uv = clamp(
                 base_uv + n2 * (dome_slope * refl_px) / vp * globals.win_rect_norm.zw,
                 vec2<f32>(0.001),
                 vec2<f32>(0.999),
             );
-            let env_reflect = textureSample(backdrop_tex, backdrop_sampler, refl_uv).rgb;
+            let raw_reflect = textureSample(backdrop_tex, backdrop_sampler, refl_uv).rgb;
 
-            // Razor-thin optical glass specular strictly on the outer 1-2px curved lip
+            // Desaturate refracted environment softly at low dispersion so smoked dark glass
+            // stays refined neutral carbon rather than picking up loud neon wallpaper bleed.
+            let sat_keep = mix(0.42, 0.92, rim_depth);
+            let lum_ref = dot(raw_refract, vec3<f32>(0.299, 0.587, 0.114));
+            let env_refract = mix(vec3<f32>(lum_ref), raw_refract, sat_keep);
+            let lum_rfl = dot(raw_reflect, vec3<f32>(0.299, 0.587, 0.114));
+            let env_reflect = mix(vec3<f32>(lum_rfl), raw_reflect, sat_keep);
+
+            // Optical glass specular strictly on the outer curved lip + razor-thin macOS hairline
             let view_dir = vec3<f32>(0.0, 0.0, 1.0);
             let l_top = normalize(vec3<f32>(-0.18, -0.92, 0.35));
             let l_bot = normalize(vec3<f32>(0.15, 0.92, 0.36));
@@ -287,53 +331,58 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             let cur_falloff = exp(-dot(cur_delta, cur_delta) * 1.8);
             let spec_cursor = select(0.0, cur_falloff * dome_curve * dome_slope * 0.22, has_bevel);
 
-            let rim_lip = select(0.0, smoothstep(1.4 * globals.scale, 0.0, -d), has_bevel);
+            // Crisp 1.15px outer specular rim lip (works in macOS Classic even when bevel == 0!)
+            let rim_lip = select(0.0, smoothstep(1.35 * globals.scale, 0.0, -d), has_rounded_edge);
             let tir_band = select(
                 0.0,
                 smoothstep(0.5 * globals.scale, 1.6 * globals.scale, -d)
-                    * (1.0 - smoothstep(1.6 * globals.scale, 3.8 * globals.scale, -d)),
+                    * (1.0 - smoothstep(1.6 * globals.scale, 3.8 * globals.scale, -d))
+                    * rim_depth,
                 has_bevel,
             );
 
-            let ny_norm = clamp((in.local_pos.y + in.half_size.y) / max(in.half_size.y * 2.0, 1.0), 0.0, 1.0);
-            let top_sheen = select(0.0, (1.0 - smoothstep(0.0, 0.25, ny_norm)) * 0.008, has_bevel);
-            let bot_depth = select(0.0, smoothstep(0.70, 1.0, ny_norm) * 0.010, has_bevel);
+            let top_sheen = select(0.0, (1.0 - smoothstep(0.0, 0.24, ny_norm)) * 0.008 * rim_spec, has_rounded_edge);
+            let bot_depth = select(0.0, smoothstep(0.70, 1.0, ny_norm) * 0.010 * (0.4 + 0.6 * rim_depth), has_rounded_edge);
 
             if (eff_mix > 0.005) {
-                if (!has_bevel) {
-                    // Full-width bars (Top Menu Bar & Full-Width Dock Bar): preserve unmistakable
-                    // unified theme tint while smoothly blending hardware glass translucency!
-                    alpha = mix(1.0, 0.62, eff_mix);
+                if (!has_rounded_edge) {
+                    // Full-width flat bars (Top Menu Bar & Full-Width Flat Dock): clean unified tint
+                    // with hardware glass translucency and zero edge bevel.
+                    alpha = mix(alpha, alpha * 0.62, eff_mix);
                     col = col * (1.0 + 0.14 * eff_mix);
                 } else {
-                    let rim_env = mix(env_refract, env_reflect * 1.18, 0.58);
-                    let refl_contrib = rim_env * fresnel * dome_curve * (0.88 + 0.78 * eff_mix);
+                    let rim_env = mix(env_refract, env_reflect * 1.16, 0.56);
+                    let refl_contrib = rim_env * fresnel * dome_curve * rim_refract * (0.84 + 0.78 * eff_mix);
 
-                    let spec_color = mix(vec3<f32>(0.94, 0.96, 1.0), env_reflect * 1.08 + vec3<f32>(0.38), 0.45);
-                    let spec_light = (spec_top * 0.52 + spec_bot * 0.34 + spec_cursor) * (0.30 + 0.70 * eff_mix);
-                    let edge_catch = rim_lip * (0.12 + 0.24 * max(0.0, -n2.y)) * (0.40 + 0.60 * eff_mix);
+                    let spec_color = mix(
+                        vec3<f32>(0.94, 0.96, 1.0),
+                        env_reflect * 1.06 + vec3<f32>(0.38),
+                        0.42 * rim_refract,
+                    );
+                    let spec_light = (spec_top * 0.52 + spec_bot * 0.34 + spec_cursor) * rim_spec * (0.30 + 0.70 * eff_mix);
+                    // Classic macOS top-weighted crisp hairline catch around the capsule/panel perimeter
+                    let top_bias = 0.28 + 0.72 * max(0.0, -n2.y);
+                    let edge_catch = rim_lip * (0.09 + 0.19 * top_bias) * rim_spec * (0.35 + 0.65 * eff_mix);
 
-                    // Preserve unified Theme Color / Adaptive App Harmony tint while keeping crystal-clear 3D Liquid Glass depth!
-                    col = col * (1.0 + 0.20 * eff_mix) + refl_contrib + spec_color * (spec_light + edge_catch) + vec3<f32>(top_sheen);
+                    col = col * (1.0 + 0.16 * eff_mix) + refl_contrib + spec_color * (spec_light + edge_catch) + vec3<f32>(top_sheen);
                     col *= (1.0 - tir_band * 0.22 * eff_mix);
                     col = max(col - vec3<f32>(bot_depth * 0.35), vec3<f32>(0.0));
 
-                    let min_body_a = select(0.28, 0.14, is_capsule);
-                    let body_alpha = mix(1.0, min_body_a, pow(eff_mix, 0.86));
-                    let rim_boost = (fresnel * dome_curve * 0.72 + (spec_light + edge_catch) * 0.76) * eff_mix;
+                    let min_body_a = select(0.28, 0.16, is_capsule);
+                    let body_alpha = mix(alpha, min_body_a * alpha, pow(eff_mix, 0.86));
+                    let rim_boost = (fresnel * dome_curve * 0.68 * rim_refract + (spec_light + edge_catch) * 0.72) * eff_mix;
                     alpha = clamp(body_alpha + rim_boost, body_alpha, 0.94);
                 }
             } else if (is_capsule) {
-                // 0% Matte 3D Dock Capsule: 100% SOLID OPAQUE (ZERO transparency bleed!) + subtle machined bevel!
-                let bevel_hi = spec_top * 0.04 + rim_lip * max(0.0, -n2.y) * 0.05 + top_sheen * 0.5;
-                let bevel_lo = rim_lip * max(0.0, n2.y) * 0.03 + bot_depth;
+                // 0% Matte 3D Dock Capsule: 100% SOLID OPAQUE (ZERO transparency bleed!) + subtle machined edge
+                let bevel_hi = (spec_top * 0.04 + rim_lip * max(0.0, -n2.y) * 0.05) * rim_spec + top_sheen * 0.5;
+                let bevel_lo = rim_lip * max(0.0, n2.y) * 0.03 * rim_spec + bot_depth;
                 col = max(col + vec3<f32>(bevel_hi) - vec3<f32>(bevel_lo), vec3<f32>(0.0));
                 alpha = 1.0;
             }
         }
 
-        // Border handling: on Matte surfaces draw crisp themed hairline; on Liquid Glass fade out dark
-        // opaque borders so they NEVER create ugly black rings around transparent crystal glass!
+        // Border handling: crisp themed hairline on Matte; top-lit optical hairline on Liquid Glass
         if (border_w > 0.01) {
             let inner = smoothstep(-border_w - aa, -border_w, d);
             let border_mask = inner * shape_alpha;
@@ -342,12 +391,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 col = mix(col, in.border_color.rgb, border_mask * in.border_color.a * dark_bdr_vis);
                 alpha = max(alpha, in.border_color.a * border_mask * dark_bdr_vis);
             }
-            // Delicate 1px optical glass rim highlight on high-liquid glass surfaces
             if (glass_strength > 0.01 && eff_mix > 0.05) {
-                let ny = clamp((in.local_pos.y + in.half_size.y) / max(in.half_size.y * 2.0, 1.0), 0.0, 1.0);
-                let glass_rim_lum = mix(0.42, 0.14, ny) * eff_mix;
-                col = mix(col, col + vec3<f32>(glass_rim_lum), border_mask * 0.65);
-                alpha = max(alpha, border_mask * (0.28 + 0.30 * (1.0 - ny)) * eff_mix);
+                let rim_vis = 0.25 + 0.75 * rim_spec;
+                let glass_rim_lum = mix(0.32, 0.09, ny_norm) * eff_mix * rim_vis;
+                col = mix(col, col + vec3<f32>(glass_rim_lum), border_mask * 0.62);
+                alpha = max(alpha, border_mask * (0.20 + 0.24 * (1.0 - ny_norm)) * eff_mix * rim_vis);
             }
         }
 
