@@ -1256,6 +1256,58 @@ impl ZlyApp {
                             }
                             self.mark_all_dirty();
                         }
+                        SettingsWinAction::SetMissionControlStyle(mode) => {
+                            self.state.settings.mission_control_style = mode;
+                            save_settings(&self.state.settings);
+                            self.switcher_thumbs.clear();
+                            self.switcher_state.live_thumb_ok.clear();
+                            self.snap_assist_thumbs.clear();
+                            self.snap_assist_state.live_thumb_ok.clear();
+                            if self.switcher.as_ref().is_some_and(|w| w.visible) {
+                                self.layout_switcher_window();
+                            }
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleTopBarSnapZone => {
+                            self.state.settings.enable_topbar_snap_zone =
+                                !self.state.settings.enable_topbar_snap_zone;
+                            self.window_drag_hook
+                                .set_enabled(self.state.settings.enable_topbar_snap_zone);
+                            if !self.state.settings.enable_topbar_snap_zone {
+                                let _ = self.snap_overlay_state.finish_drag();
+                                if let Some(so) = &mut self.snap_overlay {
+                                    so.set_shown_no_activate(false);
+                                }
+                            }
+                            save_settings(&self.state.settings);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleSnapAssist => {
+                            self.state.settings.enable_snap_assist =
+                                !self.state.settings.enable_snap_assist;
+                            if !self.state.settings.enable_snap_assist {
+                                self.close_snap_assist();
+                            }
+                            save_settings(&self.state.settings);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleTouchpadGestures => {
+                            self.state.settings.enable_touchpad_gestures =
+                                !self.state.settings.enable_touchpad_gestures;
+                            self.touchpad_watcher
+                                .set_enabled(self.state.settings.enable_touchpad_gestures);
+                            if self.state.settings.enable_touchpad_gestures {
+                                let tp_bak = self.guard.track_touchpad_slides();
+                                Win32Shell::set_native_touchpad_slides_disabled(true, tp_bak);
+                            } else {
+                                self.guard.restore_touchpad_slides_now();
+                            }
+                            save_settings(&self.state.settings);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::OpenMissionControl => {
+                            self.toggle_switcher();
+                        }
                         SettingsWinAction::ToggleHideRecycleBin => {
                             let cur = Win32Shell::is_recycle_bin_hidden();
                             Win32Shell::set_recycle_bin_hidden(!cur);

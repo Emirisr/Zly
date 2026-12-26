@@ -66,6 +66,7 @@ impl DockStyle {
         }
     }
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::FloatingPill => "Floating Pill",
@@ -113,6 +114,7 @@ impl RimOpticsPreset {
         self as u8
     }
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::MacOsClassic => "macOS Classic",
@@ -162,6 +164,7 @@ impl RimOpticsScope {
         self as u8
     }
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::DockOnly => "Dock Only",
@@ -204,6 +207,7 @@ impl PopoverStyleMode {
         self as u8
     }
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Monolith => "Monolith (Dividers)",
@@ -242,6 +246,7 @@ impl TopBarOverflowStyle {
         self as u8
     }
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::TrayGrid => "Tray Grid",
@@ -316,6 +321,7 @@ impl SurfaceTheme {
         self as u8
     }
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::VoidOled => "Void OLED",
@@ -465,6 +471,38 @@ impl SurfaceTheme {
     }
 }
 
+/// Mission Control (`Windows` tab & 3/4-finger touchpad swipe) visual presentation mode:
+/// - `LivePreview` (Default — Approach 3): Real-time 60-240Hz GPU-to-GPU DWM live window previews.
+/// - `IconCards` (Approach 1): Ultra-fast `<1ms` minimal-RAM 256x256 native icon cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissionControlStyle {
+    LivePreview = 0,
+    IconCards = 1,
+}
+
+impl MissionControlStyle {
+    pub const ALL: [MissionControlStyle; 2] = [Self::LivePreview, Self::IconCards];
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::IconCards,
+            _ => Self::LivePreview,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LivePreview => "Live Preview",
+            Self::IconCards => "Icon Cards",
+        }
+    }
+}
+
 /// GPU adapter preference for Zly's DirectComposition shell.
 /// - `WindowsDefault`: Matches Windows Desktop/DWM (`LowPower` — display-connected iGPU on hybrid
 ///   laptops so discrete gaming GPUs stay idle; automatically selects the dGPU on single-GPU PCs).
@@ -487,6 +525,7 @@ impl GpuPreference {
         self as u8
     }
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::WindowsDefault => "Windows Default (iGPU)",

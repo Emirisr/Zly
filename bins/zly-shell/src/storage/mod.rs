@@ -13,6 +13,6 @@ pub use settings::{
     SavedPlace, SettingsSaveScheduler, UserSettings, cycle_app_slot_preset, detect_web_url,
 };
 pub use theme::{
-    DockStyle, GlassMode, GpuPreference, PopoverStyleMode, RimOpticsPreset, RimOpticsScope,
-    SurfaceTheme, ThemePalette, TopBarOverflowStyle,
+    DockStyle, GlassMode, GpuPreference, MissionControlStyle, PopoverStyleMode, RimOpticsPreset,
+    RimOpticsScope, SurfaceTheme, ThemePalette, TopBarOverflowStyle,
 };

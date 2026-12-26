@@ -664,6 +664,64 @@ impl ZlyApp {
             [metrics.mon_x + 200, metrics.mon_y + tb_h_phys as i32 + 6],
         );
 
+        // 4p. Fullscreen Click-Through Liquid TopBar Morph Snap Bar + Ghost Preview Overlay (slot 18)
+        let so_attrs = Window::default_attributes()
+            .with_title("Zly Snap Overlay")
+            .with_inner_size(PhysicalSize::new(metrics.mon_w, metrics.mon_h))
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_visible(false)
+            .with_resizable(false)
+            .with_skip_taskbar(true)
+            .with_no_redirection_bitmap(true);
+        let so_win = Arc::new(
+            event_loop
+                .create_window(so_attrs)
+                .expect("create snap overlay window"),
+        );
+        so_win.set_outer_position(PhysicalPosition::new(metrics.mon_x, metrics.mon_y));
+        let so_hwnd = extract_hwnd(&so_win);
+        Win32Shell::configure_shell_overlay_window(so_hwnd, true);
+        Win32Shell::set_click_through(so_hwnd, true);
+        let mut so_bundle = create_window_surface(
+            &core,
+            WindowSlot::SnapOverlay.index(),
+            so_win,
+            so_hwnd,
+            [metrics.mon_x, metrics.mon_y],
+        );
+
+        // 4q. Interactive Quick Second-Window Picker / Zly Snap Assist Window (slot 19)
+        let sa_w_phys = align_up_4((520.0 * sf).round() as u32);
+        let sa_h_phys = align_up_4((380.0 * sf).round() as u32);
+        let sa_attrs = Window::default_attributes()
+            .with_title("Zly Snap Assist")
+            .with_inner_size(PhysicalSize::new(sa_w_phys, sa_h_phys))
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_visible(false)
+            .with_resizable(false)
+            .with_skip_taskbar(true)
+            .with_no_redirection_bitmap(true);
+        let sa_win = Arc::new(
+            event_loop
+                .create_window(sa_attrs)
+                .expect("create snap assist window"),
+        );
+        let sa_hwnd = extract_hwnd(&sa_win);
+        Win32Shell::configure_shell_overlay_window(sa_hwnd, false);
+        let sa_bundle = create_window_surface(
+            &core,
+            WindowSlot::SnapAssist.index(),
+            sa_win,
+            sa_hwnd,
+            [metrics.mon_x + 200, metrics.mon_y + 80],
+        );
+
+        // Bind live zero-copy DWM thumbnail hosts to Mission Control & Snap Assist HWNDs
+        self.switcher_thumbs.set_dest_hwnd(sw_hwnd);
+        self.snap_assist_thumbs.set_dest_hwnd(sa_hwnd);
+
         // 5. Seed initial live behind-monitor backdrop ONCE into the single shared `GlassRenderer`!
         let seed_backdrop = zly_win32::LiveBackdropCapturer::new()
             .and_then(|mut cap| {
@@ -683,6 +741,7 @@ impl ZlyApp {
         let zly_hwnds = [
             spot_hwnd, tb_hwnd, dock_hwnd, dm_hwnd, cc_hwnd, sw_hwnd, ctx_hwnd, wc_hwnd, go_hwnd,
             notif_hwnd, swin_hwnd, np_hwnd, ap_hwnd, hp_hwnd, pm_hwnd, fp_hwnd, cp_hwnd, ov_hwnd,
+            so_hwnd, sa_hwnd,
         ];
         self.topbar_state.active_app = Win32Shell::foreground_app_name(&zly_hwnds);
         self.topbar_state.status = Win32Shell::system_status();
@@ -773,6 +832,10 @@ impl ZlyApp {
             self.guard.track_min_animate();
             Win32Shell::set_min_animate(false);
         }
+        if self.state.settings.enable_touchpad_gestures {
+            let tp_bak = self.guard.track_touchpad_slides();
+            Win32Shell::set_native_touchpad_slides_disabled(true, tp_bak);
+        }
 
         crate::diag::log_desktop_checkpoint("STARTUP_BASELINE");
         // If a previous session was hard-killed (TerminateProcess), recover its saved icon layout first!
@@ -861,6 +924,14 @@ impl ZlyApp {
             metrics.mon_h,
         );
         go_bundle.pos_phys = [metrics.mon_x, metrics.mon_y];
+        Win32Shell::set_overlay_bounds(
+            so_hwnd,
+            metrics.mon_x,
+            metrics.mon_y,
+            metrics.mon_w,
+            metrics.mon_h,
+        );
+        so_bundle.pos_phys = [metrics.mon_x, metrics.mon_y];
 
         // Immediately shift any already-open window whose titlebar was at `y = 0` cleanly below Top Bar!
         if self.state.settings.show_topbar {
@@ -900,6 +971,8 @@ impl ZlyApp {
         self.fps_pop = Some(fp_bundle);
         self.clip_pop = Some(cp_bundle);
         self.overflow_pop = Some(ov_bundle);
+        self.snap_overlay = Some(so_bundle);
+        self.snap_assist = Some(sa_bundle);
         if self.start_with_settings_open {
             self.show_settings_window();
         }

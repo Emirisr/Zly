@@ -524,19 +524,84 @@ impl Win32Shell {
         }
     }
 
+    /// Computes the exact physical pixel rectangle `[x, y, w, h]` for a `WindowSnapMode`
+    /// inside `metrics` work area with `gap_px` macOS breathing margins.
+    /// Shared single source of truth for BOTH Zly Ghost Preview and actual `snap_window()`!
+    pub fn snap_zone_rect(mode: WindowSnapMode, metrics: MonitorMetrics, gap_px: i32) -> [i32; 4] {
+        let wx = metrics.work_x;
+        let wy = metrics.work_y;
+        let ww = metrics.work_w as i32;
+        let wh = metrics.work_h as i32;
+        let g = gap_px.max(0);
+        match mode {
+            WindowSnapMode::Maximize => [wx, wy, ww, wh],
+            WindowSnapMode::LeftHalf => [wx + g, wy + g, (ww - g * 3) / 2, wh - g * 2],
+            WindowSnapMode::RightHalf => {
+                let half = (ww - g * 3) / 2;
+                [wx + g * 2 + half, wy + g, ww - g * 3 - half, wh - g * 2]
+            }
+            WindowSnapMode::TopHalf => [wx + g, wy + g, ww - g * 2, (wh - g * 3) / 2],
+            WindowSnapMode::BottomHalf => {
+                let half = (wh - g * 3) / 2;
+                [wx + g, wy + g * 2 + half, ww - g * 2, wh - g * 3 - half]
+            }
+            WindowSnapMode::Left65 => {
+                let left_w = ((ww - g * 3) as f32 * 0.65).round() as i32;
+                [wx + g, wy + g, left_w, wh - g * 2]
+            }
+            WindowSnapMode::Right35 => {
+                let left_w = ((ww - g * 3) as f32 * 0.65).round() as i32;
+                [wx + g * 2 + left_w, wy + g, ww - g * 3 - left_w, wh - g * 2]
+            }
+            WindowSnapMode::ThirdLeft => {
+                let tw = (ww - g * 4) / 3;
+                [wx + g, wy + g, tw, wh - g * 2]
+            }
+            WindowSnapMode::ThirdCenter => {
+                let tw = (ww - g * 4) / 3;
+                [wx + g * 2 + tw, wy + g, tw, wh - g * 2]
+            }
+            WindowSnapMode::ThirdRight => {
+                let tw = (ww - g * 4) / 3;
+                [wx + g * 3 + tw * 2, wy + g, ww - g * 4 - tw * 2, wh - g * 2]
+            }
+            WindowSnapMode::TopLeft => {
+                let hw = (ww - g * 3) / 2;
+                let hh = (wh - g * 3) / 2;
+                [wx + g, wy + g, hw, hh]
+            }
+            WindowSnapMode::TopRight => {
+                let hw = (ww - g * 3) / 2;
+                let hh = (wh - g * 3) / 2;
+                [wx + g * 2 + hw, wy + g, ww - g * 3 - hw, hh]
+            }
+            WindowSnapMode::BottomLeft => {
+                let hw = (ww - g * 3) / 2;
+                let hh = (wh - g * 3) / 2;
+                [wx + g, wy + g * 2 + hh, hw, wh - g * 3 - hh]
+            }
+            WindowSnapMode::BottomRight => {
+                let hw = (ww - g * 3) / 2;
+                let hh = (wh - g * 3) / 2;
+                [wx + g * 2 + hw, wy + g * 2 + hh, ww - g * 3 - hw, wh - g * 3 - hh]
+            }
+            WindowSnapMode::Center75 => {
+                let cw = (ww * 3) / 4;
+                let ch = (wh * 4) / 5;
+                [wx + (ww - cw) / 2, wy + (wh - ch) / 2, cw, ch]
+            }
+        }
+    }
+
     /// Hybrid Window Manager (GlazeWM / Komorebi / Loop style):
-    /// Snaps a single window cleanly inside the live monitor work area with macOS breathing gaps!
+    /// Snaps a single window cleanly inside the live monitor work area with macOS breathing gaps
+    /// AND compensates for Windows 11's invisible 7px DWM resize shadow margin so edges align razor-flush!
     pub fn snap_window(hwnd_raw: isize, mode: WindowSnapMode, gap_px: i32) {
         if hwnd_raw == 0 {
             return;
         }
         let hwnd = HWND(hwnd_raw as *mut _);
         let m = Self::primary_monitor_metrics();
-        let wx = m.work_x;
-        let wy = m.work_y;
-        let ww = m.work_w as i32;
-        let wh = m.work_h as i32;
-        let g = gap_px.max(0);
 
         unsafe {
             if mode == WindowSnapMode::Maximize {
@@ -550,38 +615,57 @@ impl Win32Shell {
             if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
-            let (x, y, w, h) = match mode {
-                WindowSnapMode::LeftHalf => {
-                    (wx + g, wy + g, (ww - g * 3) / 2, wh - g * 2)
-                }
-                WindowSnapMode::RightHalf => {
-                    let half = (ww - g * 3) / 2;
-                    (wx + g * 2 + half, wy + g, ww - g * 3 - half, wh - g * 2)
-                }
-                WindowSnapMode::TopHalf => {
-                    (wx + g, wy + g, ww - g * 2, (wh - g * 3) / 2)
-                }
-                WindowSnapMode::BottomHalf => {
-                    let half = (wh - g * 3) / 2;
-                    (wx + g, wy + g * 2 + half, ww - g * 2, wh - g * 3 - half)
-                }
-                WindowSnapMode::Center75 => {
-                    let cw = (ww * 3) / 4;
-                    let ch = (wh * 4) / 5;
-                    (wx + (ww - cw) / 2, wy + (wh - ch) / 2, cw, ch)
-                }
-                WindowSnapMode::Maximize => unreachable!(),
+            let [tx, ty, tw, th] = Self::snap_zone_rect(mode, m, gap_px);
+            // Measure invisible DWM resize shadow padding (`GetWindowRect` vs `DWMWA_EXTENDED_FRAME_BOUNDS`)
+            let mut wr = RECT::default();
+            let mut ef = RECT::default();
+            let (pad_l, pad_t, pad_r, pad_b) = if GetWindowRect(hwnd, &mut wr).is_ok()
+                && DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    &mut ef as *mut _ as *mut _,
+                    std::mem::size_of::<RECT>() as u32,
+                )
+                .is_ok()
+            {
+                (
+                    (ef.left - wr.left).clamp(0, 16),
+                    (ef.top - wr.top).clamp(0, 16),
+                    (wr.right - ef.right).clamp(0, 16),
+                    (wr.bottom - ef.bottom).clamp(0, 16),
+                )
+            } else {
+                (0, 0, 0, 0)
             };
             let _ = SetWindowPos(
                 hwnd,
                 None,
-                x,
-                y,
-                w.max(320),
-                h.max(240),
+                tx - pad_l,
+                ty - pad_t,
+                (tw + pad_l + pad_r).max(320),
+                (th + pad_t + pad_b).max(240),
                 SWP_NOZORDER | SWP_FRAMECHANGED,
             );
             let _ = SetForegroundWindow(hwnd);
+        }
+    }
+
+    /// Cleanly dismisses Windows 11's native Task View (`XamlExplorerHostIslandWindow` / `MultitaskingViewFrame`)
+    /// if it popped up concurrently with Zly Mission Control on a 3/4-finger touchpad swipe.
+    pub fn dismiss_native_task_view() {
+        unsafe {
+            for cls in [w!("XamlExplorerHostIslandWindow"), w!("MultitaskingViewFrame")] {
+                let mut cur = HWND::default();
+                while let Ok(h) = FindWindowExW(None, Some(cur), cls, None) {
+                    if h.is_invalid() {
+                        break;
+                    }
+                    cur = h;
+                    if IsWindowVisible(h).as_bool() {
+                        let _ = ShowWindow(h, SW_HIDE);
+                    }
+                }
+            }
         }
     }
 

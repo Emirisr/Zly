@@ -27,7 +27,7 @@ use crate::notifications::{NOTIF_H_LOGICAL, NOTIF_W_LOGICAL, NotificationState};
 use crate::power_menu::{POWER_MENU_W_LOGICAL, PowerMenuState};
 use crate::settings_window::{SETTINGS_H_LOGICAL, SETTINGS_W_LOGICAL, SettingsWindowState};
 use crate::storage::{SavedPlace, UserSettings, load_app_slots, load_hotkeys};
-use crate::switcher::{SWITCHER_H_LOGICAL, SWITCHER_W_LOGICAL, SwitcherState};
+use crate::switcher::SwitcherState;
 use crate::topbar::{TOPBAR_H_LOGICAL, TopBarState};
 use crate::window_chrome::{CHROME_H_LOGICAL, CHROME_W_LOGICAL, WindowChromeState};
 use crate::spotlight::{AppState, DEFAULT_H, DEFAULT_W, LIST_PAD_Y, ROW_H, ViewMode};
@@ -554,6 +554,11 @@ pub fn try_run_screenshot_audit(
         };
         tb.hovered = true;
         tb.cursor_log = [log_w - 220.0, 14.0];
+        if opts.muted_preview {
+            tb.volume_muted = true;
+            tb.volume_pct = 0;
+            tb.hovered = false;
+        }
         let mut icon_loader = AsyncIconLoader::spawn();
         render_offscreen_png_with(w, h, out_png, |renderer, device, queue| {
             upload_wallpaper_backdrop(renderer, device, queue);
@@ -599,14 +604,17 @@ pub fn try_run_screenshot_audit(
         return true;
     }
 
-    // 11. Liquid Glass Window Switcher
+    // 11. Liquid Glass Window Switcher / Dual-Mode Mission Control
     if let Some(out_png) = &opts.screenshot_switcher {
         Win32Platform::init_com_thread();
         let scale = 2.0f32;
-        let w = (SWITCHER_W_LOGICAL * scale) as u32;
-        let h = (SWITCHER_H_LOGICAL * scale) as u32;
         let mut sw = SwitcherState::new();
         sw.refresh(Win32Shell::list_running_apps(&[]));
+        let (w_log, h_log) = sw.preferred_size_log(settings.mission_control_style, 1440.0, 900.0);
+        sw.width_log = w_log;
+        sw.height_log = h_log;
+        let w = (w_log * scale) as u32;
+        let h = (h_log * scale) as u32;
         let mut icon_loader = AsyncIconLoader::spawn();
         render_offscreen_png_with(w, h, out_png, |renderer, device, queue| {
             upload_wallpaper_backdrop(renderer, device, queue);
@@ -630,7 +638,7 @@ pub fn try_run_screenshot_audit(
                 &mut icon_loader,
                 scale,
                 &settings,
-                [0.25, 0.42, 0.50, 0.16],
+                [0.12, 0.14, 0.76, 0.72],
                 false,
                 0.0,
                 &mut scene,
@@ -638,6 +646,59 @@ pub fn try_run_screenshot_audit(
             scene
         })
         .expect("render switcher audit PNG");
+        return true;
+    }
+
+    // 11b. Liquid TopBar Morph Snap Bar + Ghost Preview Audit
+    if let Some(out_png) = &opts.screenshot_snap {
+        let scale = 1.5f32;
+        let mon_w_log = 1280.0f32;
+        let mon_h_log = 720.0f32;
+        let w = (mon_w_log * scale) as u32;
+        let h = (mon_h_log * scale) as u32;
+        let metrics = zly_win32::MonitorMetrics {
+            mon_x: 0,
+            mon_y: 0,
+            mon_w: w,
+            mon_h: h,
+            work_x: 0,
+            work_y: (TOPBAR_H_LOGICAL * scale) as i32,
+            work_w: w,
+            work_h: h - (TOPBAR_H_LOGICAL * scale) as u32,
+        };
+        let mut so = crate::snap_overlay::SnapOverlayState::new();
+        so.begin_drag(1, 560.0, mon_w_log);
+        so.expanded = true;
+        so.reveal.snap_to(1.0);
+        so.reveal.set_target(1.0);
+        // Hover over the Left Half sub-zone inside the first group card
+        so.update_cursor(560.0 - 248.0 + 30.0, TOPBAR_H_LOGICAL + 48.0, mon_w_log, metrics, scale);
+        so.ghost_alpha.snap_to(1.0);
+        let mut tb = TopBarState::new(mon_w_log);
+        tb.active_app = "Antigravity IDE".to_owned();
+        tb.status = Win32Shell::system_status();
+        tb.volume_muted = true;
+        let mut icon_loader = AsyncIconLoader::spawn();
+        render_offscreen_png_with(w, h, out_png, |renderer, device, queue| {
+            upload_wallpaper_backdrop(renderer, device, queue);
+            let mut scene = UiScene::default();
+            so.build_scene(mon_w_log, mon_h_log, scale, &settings, false, 0.0, &mut scene);
+            let mut tb_scene = UiScene::default();
+            tb.build_scene(
+                renderer,
+                &mut icon_loader,
+                scale,
+                &settings,
+                [0.0, 0.0, 1.0, 0.04],
+                true,
+                0.0,
+                &mut tb_scene,
+            );
+            scene.quads.extend(tb_scene.quads);
+            scene.texts.extend(tb_scene.texts);
+            scene
+        })
+        .expect("render snap overlay audit PNG");
         return true;
     }
 

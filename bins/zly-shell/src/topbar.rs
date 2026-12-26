@@ -682,12 +682,13 @@ impl TopBarState {
             rx -= 3.0;
         }
 
-        // 5. Audio Volume Icon
+        // 5. Audio Volume Icon (clean muted speaker glyph — ZERO persistent framed box when muted!)
         if settings.show_topbar_volume {
-            let glyph = if self.volume_muted || self.volume_pct == 0 { 18 } else { 17 };
+            let is_muted = self.volume_muted || self.volume_pct == 0;
+            let glyph = if is_muted { 18 } else { 17 };
             rx = self.push_icon_btn(
                 scene, s, pal, glass_mix, hov_fill_a, hov_bdr, rx, 26.0, glyph,
-                self.volume_muted, TopBarAction::ToggleAudioPopover, FULL_CLIP, 1.0,
+                false, TopBarAction::ToggleAudioPopover, FULL_CLIP, if is_muted { 0.72 } else { 1.0 },
             ) - 2.0;
         }
 

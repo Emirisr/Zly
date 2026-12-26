@@ -29,6 +29,7 @@ mod overflow_popover;
 mod power_menu;
 mod preview;
 mod settings_window;
+mod snap_overlay;
 mod spotlight;
 mod storage;
 mod switcher;
@@ -50,10 +51,10 @@ use zly_core::spring::{Spring, SpringParams};
 use zly_index::{load_snapshot, save_snapshot, scan_roots_parallel};
 use zly_pal::FsIndexBackend;
 use zly_win32::{
-    AsyncWpnWatcher, ChordHookEvent, ClipboardHistory, DesktopRightClickHook, FpsMonitor,
-    GlobalChordEngine, GlobalMinimizeHook, HotkeyBinding, NvmlSampler, PingMonitor,
-    SafeRecoveryGuard, ScreenRecorder, SingleInstanceLock, SystemHealthSampler, Win32Extras,
-    Win32Platform, Win32Shell,
+    AsyncWpnWatcher, ChordHookEvent, ClipboardHistory, DesktopRightClickHook, DwmThumbnailHost,
+    FpsMonitor, GlobalChordEngine, GlobalMinimizeHook, HotkeyBinding, NvmlSampler, PingMonitor,
+    SafeRecoveryGuard, ScreenRecorder, SingleInstanceLock, SystemHealthSampler,
+    TouchpadGestureWatcher, Win32Extras, Win32Platform, Win32Shell, WindowDragHook,
 };
 
 use crate::audio_popover::AudioPopoverState;
@@ -70,6 +71,7 @@ use crate::notifications::NotificationState;
 use crate::overflow_popover::TopBarOverflowState;
 use crate::power_menu::PowerMenuState;
 use crate::settings_window::SettingsWindowState;
+use crate::snap_overlay::{SnapAssistState, SnapOverlayState};
 use crate::spotlight::{AppState, ViewMode};
 use crate::storage::{
     CustomAppSlot, SettingsSaveScheduler, load_app_slots, load_hotkeys, load_places, load_settings,
@@ -118,6 +120,8 @@ pub(crate) struct ZlyApp {
     pub(crate) hotkeys: Vec<HotkeyBinding>,
     pub(crate) minimize_hook: GlobalMinimizeHook,
     pub(crate) desktop_rclick_hook: DesktopRightClickHook,
+    pub(crate) window_drag_hook: WindowDragHook,
+    pub(crate) touchpad_watcher: TouchpadGestureWatcher,
     pub(crate) nvml: Option<NvmlSampler>,
     pub(crate) fps_monitor: FpsMonitor,
     pub(crate) ping_monitor: PingMonitor,
@@ -154,7 +158,17 @@ pub(crate) struct ZlyApp {
     pub(crate) cc_dirty: bool,
     pub(crate) switcher: Option<WindowSurface>,
     pub(crate) switcher_state: SwitcherState,
+    pub(crate) switcher_thumbs: DwmThumbnailHost,
     pub(crate) switcher_dirty: bool,
+    pub(crate) snap_overlay: Option<WindowSurface>,
+    pub(crate) snap_overlay_state: SnapOverlayState,
+    pub(crate) snap_overlay_dirty: bool,
+    pub(crate) snap_assist: Option<WindowSurface>,
+    pub(crate) snap_assist_state: SnapAssistState,
+    pub(crate) snap_assist_thumbs: DwmThumbnailHost,
+    pub(crate) snap_assist_scale: Spring,
+    pub(crate) snap_assist_opacity: Spring,
+    pub(crate) snap_assist_dirty: bool,
     pub(crate) desktop_menu: Option<WindowSurface>,
     pub(crate) desktop_menu_state: DesktopContextMenuState,
     pub(crate) desktop_menu_scale: Spring,
@@ -315,6 +329,14 @@ impl ApplicationHandler<ZlyUserEvent> for ZlyApp {
             self.handle_switcher_event(event);
             return;
         }
+        if self.snap_overlay.as_ref().is_some_and(|w| w.window.id() == id) {
+            self.handle_snap_overlay_event(event);
+            return;
+        }
+        if self.snap_assist.as_ref().is_some_and(|w| w.window.id() == id) {
+            self.handle_snap_assist_event(event);
+            return;
+        }
         if self.topbar.as_ref().is_some_and(|w| w.window.id() == id) {
             self.handle_topbar_event(event_loop, event);
             return;
@@ -420,6 +442,20 @@ fn main() {
             let _ = proxy_rclick.send_event(ZlyUserEvent::DesktopRightClick(x, y));
         },
     );
+    let proxy_drag = event_loop.create_proxy();
+    let window_drag_hook = Win32Shell::spawn_window_drag_hook(
+        state.settings.enable_topbar_snap_zone,
+        move |ev| {
+            let _ = proxy_drag.send_event(ZlyUserEvent::ExternalDrag(ev));
+        },
+    );
+    let proxy_tp = event_loop.create_proxy();
+    let touchpad_watcher = Win32Shell::spawn_touchpad_gesture_watcher(
+        state.settings.enable_touchpad_gestures,
+        move |g| {
+            let _ = proxy_tp.send_event(ZlyUserEvent::Touchpad(g));
+        },
+    );
 
     if state.settings.keep_awake_enabled {
         Win32Extras::set_caffeine(true);
@@ -445,6 +481,8 @@ fn main() {
         hotkeys,
         minimize_hook,
         desktop_rclick_hook,
+        window_drag_hook,
+        touchpad_watcher,
         nvml: NvmlSampler::try_new(),
         fps_monitor: FpsMonitor::spawn(),
         ping_monitor: PingMonitor::spawn(init_ping_target),
@@ -481,7 +519,17 @@ fn main() {
         cc_dirty: true,
         switcher: None,
         switcher_state: SwitcherState::new(),
+        switcher_thumbs: DwmThumbnailHost::new(0),
         switcher_dirty: true,
+        snap_overlay: None,
+        snap_overlay_state: SnapOverlayState::new(),
+        snap_overlay_dirty: false,
+        snap_assist: None,
+        snap_assist_state: SnapAssistState::new(),
+        snap_assist_thumbs: DwmThumbnailHost::new(0),
+        snap_assist_scale: Spring::new(1.0, SpringParams::FLUID),
+        snap_assist_opacity: Spring::new(1.0, SpringParams::SNAPPY),
+        snap_assist_dirty: false,
         desktop_menu: None,
         desktop_menu_state: DesktopContextMenuState::new(),
         desktop_menu_scale: Spring::new(1.0, SpringParams::FLUID),

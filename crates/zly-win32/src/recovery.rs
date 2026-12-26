@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::core::BOOL;
 
-use crate::Win32Shell;
+use crate::{TouchpadSlideBackup, Win32Shell};
 
 struct RecoveryInner {
     restore_taskbar: AtomicBool,
@@ -20,6 +20,8 @@ struct RecoveryInner {
     toasts_saved: AtomicBool,
     orig_min_animate: AtomicBool,
     min_animate_saved: AtomicBool,
+    touchpad_saved: AtomicBool,
+    orig_touchpad_slides: Mutex<TouchpadSlideBackup>,
     appbar_hwnd: AtomicIsize,
     bottom_appbar_hwnd: AtomicIsize,
     orig_work_area: Mutex<Option<[i32; 4]>>,
@@ -64,6 +66,11 @@ impl RecoveryInner {
         if self.min_animate_saved.swap(false, Ordering::AcqRel) {
             Win32Shell::set_min_animate(self.orig_min_animate.load(Ordering::Acquire));
         }
+        if self.touchpad_saved.swap(false, Ordering::AcqRel)
+            && let Ok(tp) = self.orig_touchpad_slides.lock()
+        {
+            Win32Shell::set_native_touchpad_slides_disabled(false, *tp);
+        }
         if let Ok(mut ig) = self.desktop_icons.lock() {
             let saved = std::mem::take(&mut *ig);
             if !saved.is_empty() {
@@ -107,6 +114,8 @@ impl SafeRecoveryGuard {
             toasts_saved: AtomicBool::new(false),
             orig_min_animate: AtomicBool::new(true),
             min_animate_saved: AtomicBool::new(false),
+            touchpad_saved: AtomicBool::new(false),
+            orig_touchpad_slides: Mutex::new(TouchpadSlideBackup::default()),
             appbar_hwnd: AtomicIsize::new(0),
             bottom_appbar_hwnd: AtomicIsize::new(0),
             orig_work_area: Mutex::new(None),
@@ -206,6 +215,33 @@ impl SafeRecoveryGuard {
     pub fn restore_win_arranging_now(&self) {
         if self.inner.win_arranging_saved.swap(false, Ordering::AcqRel) {
             Win32Shell::set_win_arranging(self.inner.orig_win_arranging.load(Ordering::Acquire));
+        }
+    }
+
+    /// Snapshots original HKCU `PrecisionTouchPad` 3/4-finger slide policy once before Zly
+    /// takes over 3/4-finger gestures (always restored on exit/panic/toggle-off!).
+    pub fn track_touchpad_slides(&self) -> TouchpadSlideBackup {
+        if !self.inner.touchpad_saved.swap(true, Ordering::AcqRel) {
+            let orig = Win32Shell::get_touchpad_slide_backup();
+            if let Ok(mut g) = self.inner.orig_touchpad_slides.lock() {
+                *g = orig;
+            }
+            orig
+        } else {
+            self.inner
+                .orig_touchpad_slides
+                .lock()
+                .map(|g| *g)
+                .unwrap_or_default()
+        }
+    }
+
+    /// Restores original HKCU `PrecisionTouchPad` 3/4-finger slide policy immediately.
+    pub fn restore_touchpad_slides_now(&self) {
+        if self.inner.touchpad_saved.swap(false, Ordering::AcqRel)
+            && let Ok(tp) = self.inner.orig_touchpad_slides.lock()
+        {
+            Win32Shell::set_native_touchpad_slides_disabled(false, *tp);
         }
     }
 

@@ -16,7 +16,8 @@ flowchart TD
         DOCK["dock.rs\n3D Capsule / Full-Width + Raised-Cosine Magnification"]
         TOP["topbar.rs\n32px Modular Top Menu Bar"]
         POPS["8 Dynamic TopBar Popovers & Menus\nNotifications · ControlCenter · Audio · Network\nHealth · FPS · Clipboard · PowerMenu"]
-        SWIN["settings_window.rs\nAppearance · Dock · Notifications · Modules · Shortcuts · System"]
+        SWIN["settings_window.rs\nAppearance · Dock · Windows & Snap · Notifications · Modules · Shortcuts · System"]
+        SNAP["snap_overlay.rs & switcher.rs\nLiquid TopBar Morph Snap · Ghost Preview · Snap Assist · Dual-Mode Mission Control"]
         SPOT["spotlight.rs\nSearch · File Browser · Quick Look"]
         HAND["handlers/*\nEvent Loop · Sliders · Dynamic Bounds · 60-240Hz Scheduler"]
     end
@@ -30,7 +31,7 @@ flowchart TD
 
     subgraph OS["OS & Capture Layer (crates/zly-win32 + backdrop.rs)"]
         BG["backdrop.rs\nLive Screen Capture & Border Inpainting"]
-        WIN32["zly-win32\nDComp · AppBar · Telemetry · NVML · WPN · Hooks"]
+        WIN32["zly-win32\nDComp · AppBar · Telemetry · NVML · WPN · DwmThumbnailHost · RawInput PTP · Hooks"]
     end
 
     subgraph CORE["OS-Agnostic Core & Index"]
@@ -41,9 +42,9 @@ flowchart TD
 
     SET <--> PERS
     HAND --> SET
-    SET --> DOCK & TOP & POPS & SWIN & SPOT
+    SET --> DOCK & TOP & POPS & SWIN & SNAP & SPOT
     UIKIT --> POPS & TOP
-    DOCK & TOP & POPS & SWIN & SPOT --> SCENE
+    DOCK & TOP & POPS & SWIN & SNAP & SPOT --> SCENE
     SCENE --> REND
     REND --> SHAD & KAW
     BG --> KAW
@@ -63,6 +64,7 @@ flowchart TD
 | **Dock Full-Width Surface & Kernel Click-Through** | `bins/zly-shell/src/dock.rs` & `handlers/shell_ops.rs` | Dock window stays permanently full monitor width (`mon_w × dock_h`) across Floating Pill, Full-Width modes, and Adaptive App Harmony so minimize/restore NEVER resizes swapchains or desyncs Win32 `SetWindowRgn`. Empty side space is 100% transparent and kernel click-through. |
 | **Desktop Icon & Work-Area Preservation** | `crates/zly-win32/src/shell/desktop.rs` & `taskbar.rs` | Dock slider drags defer OS `ABE_BOTTOM` AppBar updates until mouse release and update in-place via `ABM_SETPOS` (no `ABM_REMOVE` flip-flop). Desktop icon `(x, y)` coordinates are snapshotted via `IFolderView::GetItemPosition` before AppBar/taskbar transitions and restored via `SVSI_POSITIONITEM`. |
 | **Dynamic Popover Sizing & Multi-DPI Placement** | `bins/zly-shell/src/handlers/shell_ops.rs` | Every popover computes its exact content-driven `preferred_height_log()` top-to-bottom (zero fixed bottom buttons or dead vertical gaps) and clamps to live `MonitorMetrics` + `scale_factor()`. |
+| **Liquid TopBar Snap, Snap Assist & Mission Control** | `bins/zly-shell/src/snap_overlay.rs`, `switcher.rs` & `crates/zly-win32/src/shell/{live_thumb,touchpad,hooks}.rs` | TopBar (`32px`, `ABE_TOP`) NEVER resizes during window drags; the Liquid Morph Snap Bar + Ghost Preview render on a separate fullscreen click-through `WS_EX_NOACTIVATE` overlay (`slot 18`), Snap Assist (`slot 19`) fills companion zones, and Mission Control supports customizable `LivePreview` (zero-copy 60–240Hz `DwmRegisterThumbnail`) and `IconCards` driven by TopBar, `Alt+\``, or 3/4-finger Precision Touchpad Raw Input (`UsagePage 0x0D / 0x05`). |
 | **Refresh-Rate-Independent Motion** | `crates/zly-core/src/spring.rs` & `handlers/scheduler.rs` | Closed-form analytical springs + exponential smoothing (`dt` clamped `0.0005..=0.05s`) run natively at 60Hz, 75Hz, 120Hz, 144Hz, 165Hz, 240Hz+ via DX12 Fifo VSync, entering Zero-Draw Idle when settled. |
 
 ## 3. Hot Paths & Performance Rules

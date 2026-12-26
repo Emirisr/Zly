@@ -278,6 +278,96 @@ impl ZlyApp {
                     self.push_zly_notification(captured);
                 }
             }
+            ZlyUserEvent::ExternalDrag(ev) => {
+                use zly_win32::WindowDragEvent;
+                if self.game_yield_active || !self.state.settings.enable_topbar_snap_zone {
+                    return;
+                }
+                match ev {
+                    WindowDragEvent::Started(hwnd) => {
+                        let zly_hwnds = self.all_zly_hwnds();
+                        if zly_hwnds.contains(&hwnd) {
+                            return;
+                        }
+                        if !Win32Shell::is_chrome_eligible_window(hwnd, &zly_hwnds) {
+                            return;
+                        }
+                        self.close_snap_assist();
+                        let metrics = Win32Shell::primary_monitor_metrics();
+                        let sf = self
+                            .snap_overlay
+                            .as_ref()
+                            .map(|w| w.window.scale_factor() as f32)
+                            .unwrap_or(1.0)
+                            .max(1.0);
+                        let mon_w_log = metrics.mon_w as f32 / sf;
+                        let cx_log = Win32Platform::cursor_screen_pos()
+                            .map(|(x, _)| (x - metrics.mon_x) as f32 / sf)
+                            .unwrap_or(mon_w_log * 0.5);
+                        self.snap_overlay_state.begin_drag(hwnd, cx_log, mon_w_log);
+                        self.snap_overlay_dirty = true;
+                    }
+                    WindowDragEvent::Ended(hwnd) => {
+                        if self.snap_overlay_state.active_drag_hwnd != 0
+                            && (self.snap_overlay_state.active_drag_hwnd == hwnd || hwnd == 0)
+                        {
+                            let (drag_hwnd, chosen_zone) = self.snap_overlay_state.finish_drag();
+                            if let Some(so) = &mut self.snap_overlay {
+                                so.set_shown_no_activate(false);
+                            }
+                            if let Some(zone) = chosen_zone {
+                                let sf = self
+                                    .snap_overlay
+                                    .as_ref()
+                                    .map(|w| w.window.scale_factor() as f32)
+                                    .unwrap_or(1.5);
+                                let gap_px = (10.0 * sf).round() as i32;
+                                Win32Shell::snap_window(drag_hwnd, zone, gap_px);
+                                if let Some(companion) = zone.companion_zone() {
+                                    self.open_snap_assist(companion, drag_hwnd);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ZlyUserEvent::Touchpad(gesture) => {
+                use zly_win32::TouchpadGesture;
+                if self.game_yield_active || !self.state.settings.enable_touchpad_gestures {
+                    return;
+                }
+                match gesture {
+                    TouchpadGesture::SwipeUp(_) => {
+                        Win32Shell::dismiss_native_task_view();
+                        self.toggle_switcher();
+                    }
+                    TouchpadGesture::SwipeDown(_) => {
+                        if self.switcher.as_ref().is_some_and(|w| w.visible) {
+                            self.close_switcher();
+                        } else {
+                            let hwnds = self.all_zly_hwnds();
+                            Win32Shell::minimize_all_user_windows(&hwnds);
+                        }
+                    }
+                    TouchpadGesture::SwipeLeft(_) | TouchpadGesture::SwipeRight(_) => {
+                        let hwnds = self.all_zly_hwnds();
+                        let apps = Win32Shell::list_running_apps(&hwnds);
+                        if apps.len() >= 2 {
+                            let cur_idx = apps
+                                .iter()
+                                .position(|a| a.hwnd == self.last_external_fg_hwnd || a.is_focused)
+                                .unwrap_or(0);
+                            let delta: isize = match gesture {
+                                TouchpadGesture::SwipeRight(_) => 1,
+                                _ => -1,
+                            };
+                            let next_idx =
+                                ((cur_idx as isize + delta).rem_euclid(apps.len() as isize)) as usize;
+                            Win32Shell::restore_and_focus_window(apps[next_idx].hwnd);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1024,6 +1114,56 @@ impl ZlyApp {
             false
         };
 
+        // 5a. Live 144Hz Liquid TopBar Morph Snap Bar & Ghost Preview while dragging an external window!
+        let mut snap_overlay_animating = false;
+        if self.snap_overlay_state.active_drag_hwnd != 0 {
+            if !Win32Platform::is_left_mouse_down() {
+                // Safety fallback if `EVENT_SYSTEM_MOVESIZEEND` was missed (e.g. target app hung/closed)
+                let (drag_hwnd, chosen_zone) = self.snap_overlay_state.finish_drag();
+                if let Some(so) = &mut self.snap_overlay {
+                    so.set_shown_no_activate(false);
+                }
+                if let Some(zone) = chosen_zone {
+                    let sf = self
+                        .snap_overlay
+                        .as_ref()
+                        .map(|w| w.window.scale_factor() as f32)
+                        .unwrap_or(1.5);
+                    let gap_px = (10.0 * sf).round() as i32;
+                    Win32Shell::snap_window(drag_hwnd, zone, gap_px);
+                    if let Some(companion) = zone.companion_zone() {
+                        self.open_snap_assist(companion, drag_hwnd);
+                    }
+                }
+            } else if let Some((cx, cy)) = Win32Platform::cursor_screen_pos() {
+                let metrics = Win32Shell::primary_monitor_metrics();
+                let sf = self
+                    .snap_overlay
+                    .as_ref()
+                    .map(|w| w.window.scale_factor() as f32)
+                    .unwrap_or(1.0)
+                    .max(1.0);
+                let mon_w_log = metrics.mon_w as f32 / sf;
+                let lx = (cx - metrics.mon_x) as f32 / sf;
+                let ly = (cy - metrics.mon_y) as f32 / sf;
+                let changed = self
+                    .snap_overlay_state
+                    .update_cursor(lx, ly, mon_w_log, metrics, sf);
+                let stepped = self.snap_overlay_state.tick(dock_dt);
+                let want_vis = self.snap_overlay_state.should_be_visible();
+                if let Some(so) = &mut self.snap_overlay {
+                    if want_vis != so.visible {
+                        so.set_shown_no_activate(want_vis);
+                    }
+                    if want_vis && (changed || stepped || self.snap_overlay_dirty) {
+                        self.snap_overlay_dirty = true;
+                        so.window.request_redraw();
+                    }
+                }
+                snap_overlay_animating = true;
+            }
+        }
+
         // 5b. Advance & PRESENT live 20x40 curved Pour-Into-Dock Quartz Genie DIRECTLY here!
         //     NEVER rely on low-priority Win32 `WM_PAINT` (`request_redraw()`), which gets starved
         //     by `ControlFlow::Poll` and Dock hover redraws and causes mid-air frame freezes!
@@ -1262,6 +1402,20 @@ impl ZlyApp {
                 w.window.request_redraw();
             }
         }
+        if self.snap_assist.as_ref().is_some_and(|w| w.visible) {
+            if self.snap_assist_scale.step(dock_dt) | self.snap_assist_opacity.step(dock_dt) {
+                self.snap_assist_dirty = true;
+                extra_anim = true;
+            }
+            if uploaded_icons {
+                self.snap_assist_dirty = true;
+            }
+            if self.snap_assist_dirty
+                && let Some(w) = &self.snap_assist
+            {
+                w.window.request_redraw();
+            }
+        }
         let now_sec_tb = self.state.start_time.elapsed().as_secs_f32();
         if self.topbar.as_ref().is_some_and(|w| w.visible)
             && self.topbar_state.is_animating(now_sec_tb)
@@ -1304,6 +1458,7 @@ impl ZlyApp {
             || cc_animating
             || desktop_menu_animating
             || notif_animating
+            || snap_overlay_animating
             || genie_animating
             || extra_anim
             || self.color_picking_active

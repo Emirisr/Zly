@@ -955,15 +955,45 @@ impl Win32Shell {
         any_ok
     }
 
-    /// Reads whether Windows Snap Bar flyout is enabled (NEVER touches `SPI_SETWINARRANGING`
-    /// because disabling `SPI_SETWINARRANGING` freezes dragging maximized windows!).
+    /// Reads whether Windows 11's top-of-screen Snap Bar (`EnableSnapBar`) is currently enabled.
+    /// NEVER disables `SPI_SETWINARRANGING` (which would freeze dragging maximized windows!).
     pub fn get_win_arranging() -> bool {
-        true
+        unsafe {
+            let mut hkey = windows::Win32::System::Registry::HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"),
+                Some(0),
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            )
+            .is_err()
+            {
+                return true;
+            }
+            let mut val: u32 = 1;
+            let mut sz: u32 = std::mem::size_of::<u32>() as u32;
+            let ok = RegQueryValueExW(
+                hkey,
+                w!("EnableSnapBar"),
+                None,
+                None,
+                Some(&mut val as *mut u32 as *mut u8),
+                Some(&mut sz),
+            )
+            .is_ok();
+            let _ = RegCloseKey(hkey);
+            if ok { val != 0 } else { true }
+        }
     }
 
-    /// Toggles ONLY the Windows 11 top-of-screen Snap Bar flyout (`HKCU\...\Advanced\EnableSnapBar`)
-    /// without EVER touching `SPI_SETWINARRANGING` (so dragging maximized windows ALWAYS works!).
+    /// Toggles ONLY Windows 11's top-of-screen Snap Bar flyout (`EnableSnapBar` + `SnapAssist`
+    /// top-bar refresh) while keeping `SPI_SETWINARRANGING = 1` intact so maximized-window drag
+    /// ALWAYS works! Broadcasts `WM_SETTINGCHANGE(NULL)` + `"WindowMetrics"` + `"Policy"` +
+    /// `SPI_SETWINARRANGING(1, SPIF_SENDCHANGE)` so Windows 11 24H2/26H2 `twinui.pcshell.dll`
+    /// reloads `EnableSnapBar` immediately without restarting Explorer!
     pub fn set_win_arranging(enabled: bool) {
+        use windows::Win32::UI::WindowsAndMessaging::SPI_SETWINARRANGING;
         unsafe {
             let mut hkey = windows::Win32::System::Registry::HKEY::default();
             if RegCreateKeyW(
@@ -982,15 +1012,29 @@ impl Win32Shell {
                     Some(&v.to_le_bytes()),
                 );
                 let _ = RegCloseKey(hkey);
-                let _ = SendMessageTimeoutW(
-                    HWND_BROADCAST,
-                    WM_SETTINGCHANGE,
-                    WPARAM(0),
-                    LPARAM(w!("TraySettings").as_ptr() as isize),
-                    SMTO_ABORTIFHUNG,
-                    150,
+                // Keep `SPI_SETWINARRANGING = TRUE` while firing `SPIF_SENDCHANGE` so Explorer's
+                // Snap Layout manager live-reloads `EnableSnapBar` without breaking maximized drag!
+                let _ = SystemParametersInfoW(
+                    SPI_SETWINARRANGING,
+                    1,
                     None,
+                    SPIF_SENDCHANGE,
                 );
+                for param in [
+                    LPARAM(0),
+                    LPARAM(w!("WindowMetrics").as_ptr() as isize),
+                    LPARAM(w!("TraySettings").as_ptr() as isize),
+                ] {
+                    let _ = SendMessageTimeoutW(
+                        HWND_BROADCAST,
+                        WM_SETTINGCHANGE,
+                        WPARAM(0),
+                        param,
+                        SMTO_ABORTIFHUNG,
+                        120,
+                        None,
+                    );
+                }
             }
         }
     }
