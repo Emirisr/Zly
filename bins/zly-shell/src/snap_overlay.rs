@@ -194,6 +194,24 @@ impl SnapOverlayState {
         self.active_drag_hwnd != 0 && (self.expanded || self.reveal.value > 0.01 || self.ghost_alpha.value > 0.01)
     }
 
+    /// Returns the horizontal `[x0_log, x1_log]` opening along `y = TOPBAR_H_LOGICAL` where the
+    /// seamless concave liquid droplet merges with the Top Bar (so TopBar skips its 1px bottom
+    /// hairline across this exact span with ZERO horizontal seam!).
+    pub fn active_top_notch_span(&self, mon_w_log: f32) -> Option<[f32; 2]> {
+        if !self.should_be_visible() {
+            return None;
+        }
+        let rev = self.reveal.value.clamp(0.0, 1.0);
+        if rev <= 0.01 {
+            return None;
+        }
+        let cx = clamp_morph_center(self.morph_x.value, mon_w_log);
+        let cur_w = BAR_W_LOG * (0.56 + 0.44 * rev);
+        let r_neck = (22.0 * rev).min(cur_w * 0.25);
+        let bx = cx - cur_w * 0.5;
+        Some([bx - r_neck, bx + cur_w + r_neck])
+    }
+
     pub fn finish_drag(&mut self) -> (isize, Option<WindowSnapMode>) {
         let hwnd = self.active_drag_hwnd;
         let zone = self.hovered_zone;
@@ -293,23 +311,55 @@ impl SnapOverlayState {
             scene.quads.push(UiQuad::backdrop_preview(mon_w_log * s, mon_h_log * s));
         }
 
-        // 1. Live Ghost Preview Frame (smoothly springs between layout zones!)
+        // Pre-compute liquid droplet bounds so Ghost Preview clips cleanly OUTSIDE the droplet
+        // (leaving pure transparent `(0,0,0,0)` behind the droplet so DirectComposition composites
+        // our translucent TopBar-matched liquid notch identically to the TopBar!).
+        let cx = clamp_morph_center(self.morph_x.value, mon_w_log);
+        let cur_w = BAR_W_LOG * (0.56 + 0.44 * rev);
+        let cur_h = BAR_H_LOG * rev;
+        let bx = cx - cur_w * 0.5;
+        let by = TOPBAR_H_LOGICAL;
+        let r_neck = (22.0 * rev).min(cur_w * 0.25);
+        let r_bot = 20.0 * rev;
+
+        // 1. Live Ghost Preview Frame (smoothly springs between layout zones, clipped outside droplet!)
         if ga > 0.01 && self.ghost_w.value > 16.0 && self.ghost_h.value > 16.0 {
             let gx = self.ghost_x.value;
             let gy = self.ghost_y.value;
             let gw = self.ghost_w.value;
             let gh = self.ghost_h.value;
-            scene.quads.push(UiQuad::squircle(
+            let ghost_quad = UiQuad::squircle(
                 gx * s,
                 gy * s,
                 gw * s,
                 gh * s,
                 14.0 * s,
-                srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], 0.28 * ga),
-                srgb_rgba(0xF4, 0xF4, 0xF5, 0.52 * ga),
-                1.5 * s,
+                srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], 0.26 * ga),
+                srgb_rgba(0xF4, 0xF4, 0xF5, 0.44 * ga),
+                1.25 * s,
                 0.0,
-            ));
+            );
+            if rev > 0.01 {
+                let mon_w_px = mon_w_log * s;
+                let mon_h_px = mon_h_log * s;
+                let nx0 = (bx - r_neck * 0.65).max(0.0) * s;
+                let nx1 = (bx + cur_w + r_neck * 0.65).min(mon_w_log) * s;
+                let ny1 = (by + cur_h) * s;
+                // Left of droplet
+                if nx0 > 0.5 {
+                    scene.quads.push(ghost_quad.with_clip([0.0, 0.0, nx0, mon_h_px]));
+                }
+                // Right of droplet
+                if nx1 < mon_w_px - 0.5 {
+                    scene.quads.push(ghost_quad.with_clip([nx1, 0.0, mon_w_px, mon_h_px]));
+                }
+                // Directly below droplet
+                if ny1 < mon_h_px - 0.5 && nx1 > nx0 {
+                    scene.quads.push(ghost_quad.with_clip([nx0, ny1, nx1, mon_h_px]));
+                }
+            } else {
+                scene.quads.push(ghost_quad);
+            }
             if let Some(zone) = self.hovered_zone {
                 let lbl = zone.label();
                 let pw = (lbl.len() as f32 * 7.2 + 24.0).clamp(84.0, 160.0);
@@ -344,63 +394,30 @@ impl SnapOverlayState {
             }
         }
 
-        // 2. TopBar-Attached Seamless Liquid Drop Snap Capsule (1B: emerges directly out of TopBar
-        //    surface with ZERO protruding side ears and ZERO top dividing seam!)
+        // 2. TopBar-Attached Seamless Concave-Shoulder Liquid Droplet (`kind = 47`)
+        //    Uses the EXACT TopBar surface color, glass formula, and 1px hairline border so
+        //    the droplet melts smoothly out of the TopBar with ZERO color delta and ZERO seam!
         if rev <= 0.01 {
             return;
         }
-        let cx = clamp_morph_center(self.morph_x.value, mon_w_log);
-        let cur_w = BAR_W_LOG * (0.56 + 0.44 * rev);
-        let cur_h = BAR_H_LOG * rev;
-        let bx = cx - cur_w * 0.5;
-        let by = TOPBAR_H_LOGICAL;
-        let drop_r = 18.0f32;
-        let top_clip_y = (TOPBAR_H_LOGICAL - 1.0) * s;
-        let drop_clip = [0.0, top_clip_y, mon_w_log * s, mon_h_log * s];
         let drop_bdr = if glass_mix > 0.12 {
-            srgb_rgba(0xFF, 0xFF, 0xFF, 0.14 * rev)
+            srgb_rgba(0xFF, 0xFF, 0xFF, 0.10 * rev)
         } else {
-            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 0.94 * rev)
+            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 0.90 * rev)
         };
+        let glass_flag = if glass_mix > 0.005 { 1.0 } else { 0.0 };
 
-        // Main capsule starts `drop_r` pixels above `TOPBAR_H_LOGICAL` and is clipped cleanly at
-        // `y = TOPBAR_H_LOGICAL - 1` so ONLY the left, right, and rounded bottom edges appear —
-        // melting straight out of the TopBar surface like a unified water droplet!
-        // Uses solid `pal.surface` (`glass = 0.0`, `alpha = 1.0 * rev`) so the Ghost Preview frame
-        // behind it NEVER bleeds a white line through the layout cards and its tone stays 100%
-        // unified with the TopBar surface even over bright wallpaper swirls.
-        scene.quads.push(
-            UiQuad::squircle(
-                bx * s,
-                (by - drop_r) * s,
-                cur_w * s,
-                (cur_h + drop_r) * s,
-                drop_r * s,
-                srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0 * rev),
-                drop_bdr,
-                1.0 * s,
-                0.0,
-            )
-            .with_clip(drop_clip),
-        );
-        // Erase the TopBar's 1px bottom hairline strictly INSIDE the droplet width so TopBar and
-        // Snap Layouts fuse into one continuous surface with zero horizontal seam!
-        if cur_w > 6.0 {
-            scene.quads.push(
-                UiQuad::squircle(
-                    (bx + 1.0) * s,
-                    (by - 1.5) * s,
-                    (cur_w - 2.0) * s,
-                    3.0 * s,
-                    0.0,
-                    srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0 * rev),
-                    [0.0; 4],
-                    0.0,
-                    0.0,
-                )
-                .with_clip(drop_clip),
-            );
-        }
+        scene.quads.push(UiQuad::topbar_liquid_notch(
+            (bx - r_neck) * s,
+            by * s,
+            (cur_w + r_neck * 2.0) * s,
+            cur_h * s,
+            r_bot * s,
+            r_neck * s,
+            srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0 * rev),
+            drop_bdr,
+            glass_flag,
+        ));
 
         if rev < 0.55 {
             return;
@@ -492,7 +509,7 @@ impl SnapOverlayState {
 
 #[inline]
 fn clamp_morph_center(cursor_x: f32, mon_w_log: f32) -> f32 {
-    let half = BAR_W_LOG * 0.5 + 16.0;
+    let half = BAR_W_LOG * 0.5 + 30.0;
     if mon_w_log <= half * 2.0 {
         mon_w_log * 0.5
     } else {

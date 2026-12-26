@@ -218,6 +218,66 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(lin_to_srgb(blended), final_a);
     }
 
+    // --- Kind 47: TopBar-Attached Seamless Concave-Shoulder Liquid Droplet ---
+    // Exact C1 tangent-continuous analytical SDF matching TopBar's surface & 1px hairline:
+    // left/right concave shoulder fillets melt horizontally (0 deg) straight into the TopBar
+    // bottom edge and vertically into the rounded bottom capsule with ZERO dividing seam!
+    if (kind == 47) {
+        let px = abs(in.local_pos.x);
+        let h_tot = max(in.half_size.y * 2.0, 1.0);
+        let py = in.local_pos.y + in.half_size.y;
+        let r_neck = clamp(in.params.y, 0.0, min(in.half_size.x * 0.42, h_tot * 0.48));
+        let hw = max(in.half_size.x - r_neck, 1.0);
+        let r_bot = clamp(in.params.x, 0.0, min(hw, max(h_tot - r_neck, 0.0)));
+
+        var d = 0.0;
+        if (py <= r_neck) {
+            var d_side = 0.0;
+            if (px <= hw + r_neck) {
+                d_side = r_neck - length(vec2<f32>(px - (hw + r_neck), py - r_neck));
+            } else {
+                d_side = length(vec2<f32>(px - (hw + r_neck), py));
+            }
+            d = max(d_side, py - h_tot);
+        } else {
+            let bx = px - (hw - r_bot);
+            let by = py - (h_tot - r_bot);
+            if (bx > 0.0 && by > 0.0) {
+                d = length(vec2<f32>(bx, by)) - r_bot;
+            } else {
+                d = max(px - hw, py - h_tot);
+            }
+        }
+
+        let aa = max(fwidth(d) * 0.55, 0.55);
+        let shape_alpha = 1.0 - smoothstep(-aa, aa, d);
+        if (shape_alpha <= 0.001) {
+            discard;
+        }
+
+        var col = in.fill_color.rgb;
+        var alpha = in.fill_color.a;
+        let mix_t = clamp(globals.glass_mix, 0.0, 1.0);
+        let eff_mix = mix_t * clamp(glass_strength, 0.0, 1.0);
+        if (eff_mix > 0.005) {
+            // Identical formula to the Top Menu Bar (`!has_rounded_edge` path below)
+            // so TopBar and the hanging liquid droplet have 0.00% color or opacity mismatch!
+            alpha = mix(alpha, alpha * 0.62, eff_mix);
+            col = col * (1.0 + 0.14 * eff_mix);
+        }
+
+        let bw = 1.0 * globals.scale;
+        if (in.border_color.a > 0.005) {
+            let inner = smoothstep(-bw - aa, -bw, d);
+            let border_mask = inner * shape_alpha;
+            col = mix(col, in.border_color.rgb, border_mask * in.border_color.a);
+            alpha = max(alpha, in.border_color.a * border_mask);
+        }
+
+        let final_a = clamp(alpha * shape_alpha, 0.0, 1.0) * win_alpha;
+        return vec4<f32>(lin_to_srgb(col), final_a);
+    }
+
     // --- Kind 0 (Squircle), Kind 22 (3D Glass Capsule), Kind 44 (Horiz Grad), Kind 45 (Flat TopBar-Matched Panel) ---
     if (kind == 0 || kind == 22 || kind == 44 || kind == 45) {
         let is_capsule = (kind == 22);

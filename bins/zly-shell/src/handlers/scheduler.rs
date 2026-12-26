@@ -315,6 +315,12 @@ impl ZlyApp {
                             if let Some(so) = &mut self.snap_overlay {
                                 so.set_shown_no_activate(false);
                             }
+                            if self.topbar_state.snap_notch_cutout.take().is_some() {
+                                self.topbar_dirty = true;
+                                if let Some(tb) = &self.topbar {
+                                    tb.window.request_redraw();
+                                }
+                            }
                             if let Some(zone) = chosen_zone {
                                 Win32Shell::snap_window(drag_hwnd, zone, 0);
                                 if let Some(companion) = zone.companion_zone() {
@@ -1127,6 +1133,12 @@ impl ZlyApp {
                 if let Some(so) = &mut self.snap_overlay {
                     so.set_shown_no_activate(false);
                 }
+                if self.topbar_state.snap_notch_cutout.take().is_some() {
+                    self.topbar_dirty = true;
+                    if let Some(tb) = &self.topbar {
+                        tb.window.request_redraw();
+                    }
+                }
                 if let Some(zone) = chosen_zone {
                     Win32Shell::snap_window(drag_hwnd, zone, 0);
                     if let Some(companion) = zone.companion_zone() {
@@ -1150,6 +1162,21 @@ impl ZlyApp {
                     .update_cursor(lx, ly, mon_w_log, metrics, sf);
                 let stepped = self.snap_overlay_state.tick(dock_dt);
                 let want_vis = self.snap_overlay_state.should_be_visible();
+                let next_cutout = self.snap_overlay_state.active_top_notch_span(mon_w_log);
+                let cutout_changed = match (self.topbar_state.snap_notch_cutout, next_cutout) {
+                    (None, None) => false,
+                    (Some(a), Some(b)) => (a[0] - b[0]).abs() > 0.25 || (a[1] - b[1]).abs() > 0.25,
+                    _ => true,
+                };
+                if cutout_changed {
+                    self.topbar_state.snap_notch_cutout = next_cutout;
+                    self.topbar_dirty = true;
+                    if let Some(tb) = &self.topbar
+                        && tb.visible
+                    {
+                        tb.window.request_redraw();
+                    }
+                }
                 if let Some(so) = &mut self.snap_overlay {
                     if want_vis != so.visible {
                         so.set_shown_no_activate(want_vis);
