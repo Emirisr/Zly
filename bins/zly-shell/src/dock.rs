@@ -15,7 +15,7 @@ use zly_win32::RunningAppInfo;
 
 use crate::icons::AsyncIconLoader;
 use crate::storage::{DockStyle, UserSettings};
-use crate::ui_kit::HitBox;
+use crate::ui_kit::{HitBox, PopoverStyle, draw_popover_shell_rect};
 
 const TOOLTIP_H: f32 = 24.0;
 const TOOLTIP_GAP: f32 = 10.0;
@@ -182,15 +182,15 @@ impl DockMenuState {
         self.rows.clear();
 
         let s = scale;
-        let mix = settings.dock_glass_mix();
-        let pal = settings.popover_palette();
+        let mix = settings.popover_glass_mix();
+        let style = PopoverStyle::from_settings(settings, mix);
 
         scene.scale_factor = scale;
         scene.time_sec = time_sec;
         scene.cursor_px = [self.cursor_log[0] * s, self.cursor_log[1] * s];
         scene.win_anim = [1.0, 1.0, 0.0, 0.0];
         scene.win_rect_norm = win_rect_norm;
-        scene.rim_optics = settings.dock_rim_optics();
+        scene.rim_optics = settings.popover_rim_optics();
         scene.glass_mode = if mix > 0.005 { 1 } else { 0 };
         scene.glass_mix = mix;
         scene.clear_color = if dcomp_active {
@@ -238,17 +238,8 @@ impl DockMenuState {
         let mx = DOCK_MENU_PAD_X;
         let my = (DOCK_MENU_H_LOGICAL - DOCK_MENU_PAD_BOT - mh).max(8.0);
 
-        scene.quads.push(UiQuad::glass_capsule(
-            mx * s,
-            my * s,
-            mw * s,
-            mh * s,
-            13.0 * s,
-            srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
-            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
-            1.0 * s,
-            if mix > 0.005 { 1.0 } else { 0.0 },
-        ));
+        // Pure calm flat TopBar/Popover shell (`UiQuad::flat_glass_panel` — ZERO vertical white gradient!)
+        draw_popover_shell_rect(scene, s, &style, mx, my, mw, mh, 12.0);
 
         let mut ry = my + 6.0;
         for (label, color, action) in entries {
@@ -261,20 +252,15 @@ impl DockMenuState {
             };
             let hov = self.hovered && row.contains(self.cursor_log[0], self.cursor_log[1]);
             if hov {
-                let ha = if mix > 0.05 { 0.48 } else { 1.0 };
                 scene.quads.push(UiQuad::squircle(
                     row.x * s,
                     row.y * s,
                     row.w * s,
                     row.h * s,
                     7.0 * s,
-                    srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], ha),
-                    if mix > 0.05 {
-                        srgb_rgba(0xFF, 0xFF, 0xFF, 0.16)
-                    } else {
-                        srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], 1.0)
-                    },
-                    1.0 * s,
+                    style.hover_fill,
+                    [0.0; 4],
+                    0.0,
                     0.0,
                 ));
             }

@@ -13,7 +13,7 @@ use zly_gpu::{UiQuad, UiScene, UiTextRun, srgb_rgba};
 use zly_win32::DesktopHitTarget;
 
 use crate::storage::UserSettings;
-use crate::ui_kit::HitBox;
+use crate::ui_kit::{HitBox, PopoverStyle, draw_popover_divider, draw_popover_shell_rect};
 
 pub const CTX_MENU_W_LOGICAL: f32 = 286.0; // 242px glass menu + 22px soft shadow each side
 pub const CTX_MENU_H_LOGICAL: f32 = 384.0; // Fits Empty Desktop, Recycle Bin, and File/Folder menus cleanly
@@ -419,7 +419,6 @@ impl DesktopContextMenuState {
 
         let s = scale;
         let glass_mix = settings.popover_glass_mix();
-        let pal = settings.popover_palette();
         let win_h_log = self.preferred_height_log(settings);
 
         scene.scale_factor = scale;
@@ -456,19 +455,10 @@ impl DesktopContextMenuState {
 
         let mw = CTX_MENU_W_LOGICAL - PAD_X * 2.0;
         let mh = content_h.min(win_h_log - PAD_Y * 2.0);
+        let style = PopoverStyle::from_settings(settings, glass_mix);
 
-        // 3D Sculpted Liquid Glass Menu Capsule (tight 4.5px optical rim + soft 3D shadow!)
-        scene.quads.push(UiQuad::glass_capsule(
-            PAD_X * s,
-            PAD_Y * s,
-            mw * s,
-            mh * s,
-            14.0 * s,
-            srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
-            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
-            1.0 * s,
-            if glass_mix > 0.005 { 1.0 } else { 0.0 },
-        ));
+        // Pure calm flat TopBar/Popover shell (`UiQuad::flat_glass_panel` — ZERO vertical white gradient!)
+        draw_popover_shell_rect(scene, s, &style, PAD_X, PAD_Y, mw, mh, 12.0);
 
         let mut y = PAD_Y + 8.0;
         let row_x = PAD_X + 7.0;
@@ -492,21 +482,7 @@ impl DesktopContextMenuState {
                     y += 26.0;
                 }
                 MenuEntry::Divider => {
-                    scene.quads.push(UiQuad::squircle(
-                        (PAD_X + 12.0) * s,
-                        (y + 4.0) * s,
-                        (mw - 24.0) * s,
-                        1.0 * s,
-                        0.0,
-                        if glass_mix > 0.10 {
-                            srgb_rgba(0xFF, 0xFF, 0xFF, 0.13)
-                        } else {
-                            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0)
-                        },
-                        [0.0; 4],
-                        0.0,
-                        0.0,
-                    ));
+                    draw_popover_divider(scene, s, &style, PAD_X + 12.0, y + 4.0, mw - 24.0);
                     y += 9.0;
                 }
                 MenuEntry::Item {
@@ -525,25 +501,15 @@ impl DesktopContextMenuState {
                     };
                     let hov = self.hovered && row.contains(self.cursor_log[0], self.cursor_log[1]);
                     if hov {
-                        let ha = if glass_mix > 0.08 { 0.44 } else { 1.0 };
                         scene.quads.push(UiQuad::squircle(
                             row.x * s,
                             row.y * s,
                             row.w * s,
                             row.h * s,
                             7.0 * s,
-                            srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], ha),
-                            if glass_mix > 0.08 {
-                                srgb_rgba(0xFF, 0xFF, 0xFF, 0.18)
-                            } else {
-                                srgb_rgba(
-                                    pal.border_hover[0],
-                                    pal.border_hover[1],
-                                    pal.border_hover[2],
-                                    1.0,
-                                )
-                            },
-                            1.0 * s,
+                            style.hover_fill,
+                            [0.0; 4],
+                            0.0,
                             0.0,
                         ));
                     }
