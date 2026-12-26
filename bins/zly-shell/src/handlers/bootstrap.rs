@@ -433,10 +433,14 @@ impl ZlyApp {
             create_window_surface(&core, WindowSlot::GenieOverlay.index(), go_win, go_hwnd, [metrics.mon_x, metrics.mon_y]);
 
         // 4g. Create Zly Liquid Glass macOS Notification Banner Overlay (slot 9, top-right under Top Bar!)
+        //     N1: Fixed full-ceiling swapchain (`NOTIF_W_LOGICAL x NOTIF_H_LOGICAL`) + permanent
+        //     `WS_EX_NOACTIVATE` for banners -> ZERO swapchain resizes, ZERO focus steals!
         let nw_phys = align_up_4((NOTIF_W_LOGICAL * sf).round() as u32);
         let nh_phys = align_up_4((NOTIF_H_LOGICAL * sf).round() as u32);
-        let nx = metrics.mon_x + metrics.mon_w as i32 - nw_phys as i32 + (8.0 * sf).round() as i32;
-        let ny = metrics.mon_y + tb_h_phys as i32 + (4.0 * sf).round() as i32;
+        let pad_edge = (8.0 * sf).round() as i32;
+        let nx = (metrics.mon_x + metrics.mon_w as i32 - nw_phys as i32)
+            .clamp(metrics.mon_x + pad_edge, (metrics.mon_x + metrics.mon_w as i32 - nw_phys as i32).max(metrics.mon_x + pad_edge));
+        let ny = metrics.mon_y + tb_h_phys as i32 + (6.0 * sf).round() as i32;
         let notif_attrs = Window::default_attributes()
             .with_title("Zly Notifications")
             .with_inner_size(PhysicalSize::new(nw_phys, nh_phys))
@@ -453,7 +457,7 @@ impl ZlyApp {
         );
         notif_win.set_outer_position(PhysicalPosition::new(nx, ny));
         let notif_hwnd = extract_hwnd(&notif_win);
-        Win32Shell::configure_shell_overlay_window(notif_hwnd, false);
+        Win32Shell::configure_shell_overlay_window(notif_hwnd, true);
         let notif_bundle = create_window_surface(&core, WindowSlot::Notifications.index(), notif_win, notif_hwnd, [nx, ny]);
 
         // 4h. Standalone Dedicated Zly Settings Window (slot 10 — completely separate from Spotlight!)
@@ -471,14 +475,13 @@ impl ZlyApp {
                         .with_transparent(true)
                         .with_visible(false)
                         .with_resizable(false)
-                        .with_skip_taskbar(true)
                         .with_no_redirection_bitmap(true),
                 )
                 .expect("create settings window"),
         );
         swin_win.set_outer_position(PhysicalPosition::new(swin_x, swin_y));
         let swin_hwnd = extract_hwnd(&swin_win);
-        Win32Shell::configure_shell_overlay_window(swin_hwnd, false);
+        Win32Shell::configure_normal_app_window(swin_hwnd);
         let swin_bundle = create_window_surface(&core, WindowSlot::Settings.index(), swin_win, swin_hwnd, [swin_x, swin_y]);
 
         // 4i. Dedicated Wi-Fi & Bluetooth Popover (slot 11)
@@ -633,6 +636,34 @@ impl ZlyApp {
         Win32Shell::configure_shell_overlay_window(cp_hwnd, false);
         let cp_bundle = create_window_surface(&core, WindowSlot::ClipboardPopover.index(), cp_win, cp_hwnd, [cp_x, cp_y]);
 
+        // 4o. Dedicated Dynamic TopBar Overflow Popover (slot 17 — Tray Grid O2 & List Menu O1)
+        let ov_w_phys = align_up_4((crate::overflow_popover::OVERFLOW_DEFAULT_W_LOGICAL * sf).round() as u32);
+        let ov_h_phys = align_up_4((crate::overflow_popover::OVERFLOW_DEFAULT_H_LOGICAL * sf).round() as u32);
+        let ov_win = Arc::new(
+            event_loop
+                .create_window(
+                    Window::default_attributes()
+                        .with_title("Zly Overflow")
+                        .with_inner_size(PhysicalSize::new(ov_w_phys, ov_h_phys))
+                        .with_decorations(false)
+                        .with_transparent(true)
+                        .with_visible(false)
+                        .with_resizable(false)
+                        .with_skip_taskbar(true)
+                        .with_no_redirection_bitmap(true),
+                )
+                .expect("create topbar overflow popover"),
+        );
+        let ov_hwnd = extract_hwnd(&ov_win);
+        Win32Shell::configure_shell_overlay_window(ov_hwnd, false);
+        let ov_bundle = create_window_surface(
+            &core,
+            WindowSlot::TopBarOverflow.index(),
+            ov_win,
+            ov_hwnd,
+            [metrics.mon_x + 200, metrics.mon_y + tb_h_phys as i32 + 6],
+        );
+
         // 5. Seed initial live behind-monitor backdrop ONCE into the single shared `GlassRenderer`!
         let seed_backdrop = zly_win32::LiveBackdropCapturer::new()
             .and_then(|mut cap| {
@@ -651,7 +682,7 @@ impl ZlyApp {
         // Initial running apps + system status + real Windows audio volume sync
         let zly_hwnds = [
             spot_hwnd, tb_hwnd, dock_hwnd, dm_hwnd, cc_hwnd, sw_hwnd, ctx_hwnd, wc_hwnd, go_hwnd,
-            notif_hwnd, swin_hwnd, np_hwnd, ap_hwnd, hp_hwnd, pm_hwnd, fp_hwnd, cp_hwnd,
+            notif_hwnd, swin_hwnd, np_hwnd, ap_hwnd, hp_hwnd, pm_hwnd, fp_hwnd, cp_hwnd, ov_hwnd,
         ];
         self.topbar_state.active_app = Win32Shell::foreground_app_name(&zly_hwnds);
         self.topbar_state.status = Win32Shell::system_status();
@@ -696,6 +727,8 @@ impl ZlyApp {
 
         let tb_norm = Self::win_rect_norm_for(tb_bundle.pos_phys, tb_bundle.size_phys, metrics);
         self.topbar_state.build_scene(
+            &core.renderer,
+            &mut self.state.icon_loader,
             sf,
             &self.state.settings,
             tb_norm,
@@ -866,6 +899,7 @@ impl ZlyApp {
         self.power_menu = Some(pm_bundle);
         self.fps_pop = Some(fp_bundle);
         self.clip_pop = Some(cp_bundle);
+        self.overflow_pop = Some(ov_bundle);
         if self.start_with_settings_open {
             self.show_settings_window();
         }

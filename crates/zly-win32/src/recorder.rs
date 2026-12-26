@@ -49,14 +49,21 @@ impl ScreenRecorder {
         self.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0)
     }
 
-    /// Toggles recording with user FPS (`30`/`60`), preset (`0=ultrafast,1=veryfast,2=medium`), and cursor capture!
-    pub fn toggle_with_config(&mut self, fps: u8, preset_idx: u8, capture_cursor: bool) -> (bool, String) {
+    /// Toggles recording with user FPS (`30`/`60`), preset (`0=ultrafast,1=veryfast,2=medium`),
+    /// and cursor capture. Returns `(is_now_recording, status_message, saved_file_path_if_stopped)`.
+    pub fn toggle_with_config(
+        &mut self,
+        fps: u8,
+        preset_idx: u8,
+        capture_cursor: bool,
+    ) -> (bool, String, Option<PathBuf>) {
         if self.is_recording() {
+            let saved = self.output_path.clone();
             let msg = self.stop();
-            (false, msg)
+            (false, msg, saved)
         } else {
             let msg = self.start_with_config(fps, preset_idx, capture_cursor);
-            (self.is_recording(), msg)
+            (self.is_recording(), msg, None)
         }
     }
 

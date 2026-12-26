@@ -57,7 +57,7 @@ use crate::power_menu::{POWER_MENU_H_LOGICAL, POWER_MENU_W_LOGICAL, PowerMenuAct
 #[allow(unused_imports)]
 use crate::settings_window::{
     ModuleSubPage, SETTINGS_H_LOGICAL, SETTINGS_W_LOGICAL, SettingsSection, SettingsSliderKind,
-    SettingsWinAction, SettingsWindowState,
+    SettingsWinAction, SettingsWindowState, SlotEditField,
 };
 #[allow(unused_imports)]
 use crate::spotlight::{
@@ -156,6 +156,10 @@ impl ZlyApp {
             SettingsSliderKind::DockMagSpread => {
                 self.state.settings.dock_mag_spread = (10.0 + f * 90.0).round() as u8;
                 self.dock_state.trigger_settings_preview();
+            }
+            SettingsSliderKind::DockHarmonyOpacity => {
+                self.state.settings.dock_harmony_opacity = (f * 100.0).round() as u8;
+                self.dock_hit_region = None;
             }
             SettingsSliderKind::DockMagLift => {
                 self.state.settings.dock_mag_lift = (f * 20.0).round() as u8;
@@ -262,6 +266,27 @@ impl ZlyApp {
                     self.sync_desktop_work_area();
                 }
             }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if self.settings_win_state.section
+                    == SettingsSection::ModuleDetail(ModuleSubPage::AppShortcuts)
+                {
+                    let dy = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y,
+                        MouseScrollDelta::PixelDelta(p) => p.y as f32 / 32.0,
+                    };
+                    let max_scroll = self.app_slots.len().saturating_sub(6);
+                    if dy < 0.0 && self.settings_win_state.app_slots_scroll < max_scroll {
+                        self.settings_win_state.app_slots_scroll += 1;
+                        self.settings_win_dirty = true;
+                    } else if dy > 0.0 && self.settings_win_state.app_slots_scroll > 0 {
+                        self.settings_win_state.app_slots_scroll -= 1;
+                        self.settings_win_dirty = true;
+                    }
+                    if let Some(sw) = &self.settings_win {
+                        sw.window.request_redraw();
+                    }
+                }
+            }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Right,
@@ -276,6 +301,19 @@ impl ZlyApp {
                         .or_else(|| self.settings_win_state.recording_preview.clone())
                         .unwrap_or_else(|| KeyChord::new(Vec::new()));
                     self.commit_recorded_hotkey(target_action, committed);
+                    return;
+                }
+                // Right-click directly on a slot logo resets custom logo back to auto-detected icon!
+                if let Some(SettingsWinAction::PickAppSlotLogo(idx)) =
+                    self.settings_win_state.hit_test(lx, ly)
+                {
+                    if let Some(sl) = self.app_slots.get_mut(idx)
+                        && sl.custom_icon.take().is_some()
+                    {
+                        save_app_slots(&self.app_slots);
+                        self.topbar_state.app_slots = self.app_slots.clone();
+                        self.mark_all_dirty();
+                    }
                     return;
                 }
                 // Right-click directly on any shortcut badge clears it to Unassigned!
@@ -305,6 +343,16 @@ impl ZlyApp {
             } => {
                 let [lx, ly] = self.settings_win_state.cursor_log;
                 let hit = self.settings_win_state.hit_test(lx, ly);
+                // Commit any active inline slot text edit cleanly when clicking elsewhere!
+                if let Some((eidx, efield)) = self.settings_win_state.editing_slot {
+                    let clicking_same = matches!(
+                        hit,
+                        Some(SettingsWinAction::EditAppSlotField(i, f)) if i == eidx && f == efield
+                    );
+                    if !clicking_same {
+                        self.commit_slot_inline_edit();
+                    }
+                }
                 if self.settings_win_state.recording_hotkey.is_some() {
                     let has_keys = self
                         .settings_win_state
@@ -338,9 +386,14 @@ impl ZlyApp {
                             self.settings_win_state.recording_hotkey = None;
                             self.settings_win_state.recording_preview = None;
                             self.chord_engine.set_recording(false);
+                            self.settings_win_state.dragging_slider = None;
+                            self.settings_win_state.dragging_window_offset = None;
                             if let Some(sw) = &mut self.settings_win {
                                 sw.set_shown(false);
                             }
+                            self.dock_state.settings_running = None;
+                            self.sync_settings_dock_presence();
+                            self.sync_backdrop_exclude_rects();
                         }
                         SettingsWinAction::NavBack => {
                             if self.settings_win_state.go_back() {
@@ -362,6 +415,143 @@ impl ZlyApp {
                         }
                         SettingsWinAction::SetUnifiedTheme(theme) => {
                             self.apply_unified_theme(theme);
+                        }
+                        SettingsWinAction::SetPopoverTheme(opt_theme) => {
+                            self.state.settings.popover_theme = opt_theme;
+                            save_settings(&self.state.settings);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleCtxNewFolder => {
+                            self.state.settings.desktop_menu.show_new_folder =
+                                !self.state.settings.desktop_menu.show_new_folder;
+                            crate::storage::save_desktop_menu_config(&self.state.settings.desktop_menu);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleCtxNewTextFile => {
+                            self.state.settings.desktop_menu.show_new_text_file =
+                                !self.state.settings.desktop_menu.show_new_text_file;
+                            crate::storage::save_desktop_menu_config(&self.state.settings.desktop_menu);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleCtxSpotlight => {
+                            self.state.settings.desktop_menu.show_spotlight =
+                                !self.state.settings.desktop_menu.show_spotlight;
+                            crate::storage::save_desktop_menu_config(&self.state.settings.desktop_menu);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleCtxTerminal => {
+                            self.state.settings.desktop_menu.show_terminal =
+                                !self.state.settings.desktop_menu.show_terminal;
+                            crate::storage::save_desktop_menu_config(&self.state.settings.desktop_menu);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleCtxDesktopFolder => {
+                            self.state.settings.desktop_menu.show_desktop_folder =
+                                !self.state.settings.desktop_menu.show_desktop_folder;
+                            crate::storage::save_desktop_menu_config(&self.state.settings.desktop_menu);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleCtxCycleGlass => {
+                            self.state.settings.desktop_menu.show_cycle_glass =
+                                !self.state.settings.desktop_menu.show_cycle_glass;
+                            crate::storage::save_desktop_menu_config(&self.state.settings.desktop_menu);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleCtxZlySettings => {
+                            self.state.settings.desktop_menu.show_zly_settings =
+                                !self.state.settings.desktop_menu.show_zly_settings;
+                            crate::storage::save_desktop_menu_config(&self.state.settings.desktop_menu);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleCtxPersonalize => {
+                            self.state.settings.desktop_menu.show_personalize =
+                                !self.state.settings.desktop_menu.show_personalize;
+                            crate::storage::save_desktop_menu_config(&self.state.settings.desktop_menu);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleCtxRefresh => {
+                            self.state.settings.desktop_menu.show_refresh =
+                                !self.state.settings.desktop_menu.show_refresh;
+                            crate::storage::save_desktop_menu_config(&self.state.settings.desktop_menu);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleCtxItemTerminal => {
+                            self.state.settings.desktop_menu.show_item_terminal =
+                                !self.state.settings.desktop_menu.show_item_terminal;
+                            crate::storage::save_desktop_menu_config(&self.state.settings.desktop_menu);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleCtxItemReveal => {
+                            self.state.settings.desktop_menu.show_item_reveal =
+                                !self.state.settings.desktop_menu.show_item_reveal;
+                            crate::storage::save_desktop_menu_config(&self.state.settings.desktop_menu);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleCtxItemCopyPath => {
+                            self.state.settings.desktop_menu.show_item_copy_path =
+                                !self.state.settings.desktop_menu.show_item_copy_path;
+                            crate::storage::save_desktop_menu_config(&self.state.settings.desktop_menu);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleCtxItemProperties => {
+                            self.state.settings.desktop_menu.show_item_properties =
+                                !self.state.settings.desktop_menu.show_item_properties;
+                            crate::storage::save_desktop_menu_config(&self.state.settings.desktop_menu);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::AddCtxCustomFile => {
+                            let proxy = self.event_proxy.clone();
+                            std::thread::spawn(move || {
+                                if let Some(path) = Win32Extras::pick_file_dialog(
+                                    "Select App, File, or Script for Right-Click Menu",
+                                ) {
+                                    let _ = proxy.send_event(ZlyUserEvent::FilePicked {
+                                        target: crate::window_host::FilePickerTarget::DesktopMenuCustomItem,
+                                        path,
+                                    });
+                                }
+                            });
+                        }
+                        SettingsWinAction::AddCtxCustomFolder => {
+                            let proxy = self.event_proxy.clone();
+                            std::thread::spawn(move || {
+                                if let Some(path) = Win32Extras::pick_folder_dialog(
+                                    "Select Folder for Right-Click Menu",
+                                ) {
+                                    let _ = proxy.send_event(ZlyUserEvent::FilePicked {
+                                        target: crate::window_host::FilePickerTarget::DesktopMenuCustomItem,
+                                        path,
+                                    });
+                                }
+                            });
+                        }
+                        SettingsWinAction::CycleCtxCustomScope(idx) => {
+                            if let Some(it) =
+                                self.state.settings.desktop_menu.custom_items.get_mut(idx)
+                            {
+                                it.scope = it.scope.cycle_next();
+                                crate::storage::save_desktop_menu_config(
+                                    &self.state.settings.desktop_menu,
+                                );
+                                self.mark_all_dirty();
+                            }
+                        }
+                        SettingsWinAction::RemoveCtxCustomItem(idx) => {
+                            if idx < self.state.settings.desktop_menu.custom_items.len() {
+                                self.state.settings.desktop_menu.custom_items.remove(idx);
+                                crate::storage::save_desktop_menu_config(
+                                    &self.state.settings.desktop_menu,
+                                );
+                                self.mark_all_dirty();
+                            }
+                        }
+                        SettingsWinAction::ResetDesktopMenuDefaults => {
+                            self.state.settings.desktop_menu =
+                                crate::storage::DesktopMenuConfig::default();
+                            crate::storage::save_desktop_menu_config(
+                                &self.state.settings.desktop_menu,
+                            );
+                            self.mark_all_dirty();
                         }
                         SettingsWinAction::SetRimOpticsPreset(preset) => {
                             self.state.settings.apply_rim_preset(preset);
@@ -409,6 +599,13 @@ impl ZlyApp {
                             save_settings(&self.state.settings);
                             self.sync_dock_window_bounds();
                             self.dock_hit_region = None;
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleDockHarmonyBlur => {
+                            self.state.settings.dock_harmony_blur =
+                                !self.state.settings.dock_harmony_blur;
+                            save_settings(&self.state.settings);
+                            self.state.sync_backdrop_worker();
                             self.mark_all_dirty();
                         }
                         SettingsWinAction::ToggleSquircleIcons => {
@@ -715,6 +912,62 @@ impl ZlyApp {
                             save_settings(&self.state.settings);
                             self.mark_all_dirty();
                         }
+                        SettingsWinAction::AddAppSlotFile => {
+                            let proxy = self.event_proxy.clone();
+                            std::thread::spawn(move || {
+                                if let Some(path) = Win32Extras::pick_file_dialog(
+                                    "Select Application, Executable, or Any File",
+                                ) {
+                                    let _ = proxy.send_event(ZlyUserEvent::FilePicked {
+                                        target: crate::window_host::FilePickerTarget::AddAppSlotFile,
+                                        path,
+                                    });
+                                }
+                            });
+                        }
+                        SettingsWinAction::AddAppSlotFolder => {
+                            let proxy = self.event_proxy.clone();
+                            std::thread::spawn(move || {
+                                if let Some(path) = Win32Extras::pick_folder_dialog(
+                                    "Select Any Folder for Shortcut Module",
+                                ) {
+                                    let _ = proxy.send_event(ZlyUserEvent::FilePicked {
+                                        target: crate::window_host::FilePickerTarget::AddAppSlotFolder,
+                                        path,
+                                    });
+                                }
+                            });
+                        }
+                        SettingsWinAction::AddAppSlotUrl => {
+                            let new_idx = self.app_slots.len();
+                            self.app_slots.push(crate::storage::CustomAppSlot {
+                                show_in_topbar: true,
+                                label: "New Shortcut".to_owned(),
+                                command: String::new(),
+                                custom_icon: None,
+                                icon_only: None,
+                            });
+                            save_app_slots(&self.app_slots);
+                            self.topbar_state.app_slots = self.app_slots.clone();
+                            self.settings_win_state.app_slots_scroll =
+                                self.app_slots.len().saturating_sub(6);
+                            self.settings_win_state.editing_slot =
+                                Some((new_idx, SlotEditField::Command));
+                            self.settings_win_state.editing_buffer.clear();
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::ToggleGlobalShortcutsIconOnly => {
+                            let next = !self.state.settings.topbar_shortcuts_icon_only;
+                            self.state.settings.topbar_shortcuts_icon_only = next;
+                            // Reset per-slot overrides so global toggle takes immediate effect on all shortcuts.
+                            for sl in &mut self.app_slots {
+                                sl.icon_only = None;
+                            }
+                            save_settings(&self.state.settings);
+                            save_app_slots(&self.app_slots);
+                            self.topbar_state.app_slots = self.app_slots.clone();
+                            self.mark_all_dirty();
+                        }
                         SettingsWinAction::ToggleAppSlotTopBar(idx) => {
                             if let Some(sl) = self.app_slots.get_mut(idx) {
                                 sl.show_in_topbar = !sl.show_in_topbar;
@@ -723,9 +976,90 @@ impl ZlyApp {
                                 self.mark_all_dirty();
                             }
                         }
+                        SettingsWinAction::ToggleAppSlotIconOnly(idx) => {
+                            let global_ico = self.state.settings.topbar_shortcuts_icon_only;
+                            if let Some(sl) = self.app_slots.get_mut(idx) {
+                                let cur = sl.effective_icon_only(global_ico);
+                                sl.icon_only = Some(!cur);
+                                save_app_slots(&self.app_slots);
+                                self.topbar_state.app_slots = self.app_slots.clone();
+                                self.mark_all_dirty();
+                            }
+                        }
                         SettingsWinAction::CycleAppSlotPreset(idx) => {
                             if let Some(sl) = self.app_slots.get_mut(idx) {
                                 cycle_app_slot_preset(sl);
+                                save_app_slots(&self.app_slots);
+                                self.topbar_state.app_slots = self.app_slots.clone();
+                                self.mark_all_dirty();
+                            }
+                        }
+                        SettingsWinAction::BrowseAppSlotTarget(idx) => {
+                            let proxy = self.event_proxy.clone();
+                            std::thread::spawn(move || {
+                                if let Some(path) = Win32Extras::pick_file_dialog(
+                                    "Select Target Application or File for Shortcut",
+                                ) {
+                                    let _ = proxy.send_event(ZlyUserEvent::FilePicked {
+                                        target: crate::window_host::FilePickerTarget::ReplaceAppSlotTarget(idx),
+                                        path,
+                                    });
+                                }
+                            });
+                        }
+                        SettingsWinAction::PickAppSlotLogo(idx) => {
+                            let proxy = self.event_proxy.clone();
+                            std::thread::spawn(move || {
+                                if let Some(path) = Win32Extras::pick_file_dialog(
+                                    "Select Custom Logo (PNG, JPG, WEBP, ICO, or EXE)",
+                                ) {
+                                    let _ = proxy.send_event(ZlyUserEvent::FilePicked {
+                                        target: crate::window_host::FilePickerTarget::PickAppSlotCustomLogo(idx),
+                                        path,
+                                    });
+                                }
+                            });
+                        }
+                        SettingsWinAction::ResetAppSlotLogo(idx) => {
+                            if let Some(sl) = self.app_slots.get_mut(idx) {
+                                sl.custom_icon = None;
+                                if let Some(key) = sl.effective_icon_key() {
+                                    self.state.icon_loader.invalidate_icon(&key);
+                                    self.state.icon_loader.request_icon(&key);
+                                }
+                                save_app_slots(&self.app_slots);
+                                self.topbar_state.app_slots = self.app_slots.clone();
+                                self.mark_all_dirty();
+                            }
+                        }
+                        SettingsWinAction::EditAppSlotField(idx, field) => {
+                            if let Some(sl) = self.app_slots.get(idx) {
+                                self.settings_win_state.editing_slot = Some((idx, field));
+                                self.settings_win_state.editing_buffer = match field {
+                                    SlotEditField::Label => sl.label.clone(),
+                                    SlotEditField::Command => sl.command.clone(),
+                                };
+                                self.settings_win_dirty = true;
+                            }
+                        }
+                        SettingsWinAction::DeleteAppSlot(idx) => {
+                            if idx < self.app_slots.len() {
+                                self.settings_win_state.editing_slot = None;
+                                self.app_slots.remove(idx);
+                                // Shift any higher slot hotkeys down by 1 so bindings stay attached to their apps!
+                                let del_u16 = idx as u16;
+                                self.hotkeys.retain(|b| {
+                                    !matches!(b.action, HotkeyActionId::LaunchAppSlot(i) if i == del_u16)
+                                });
+                                for b in &mut self.hotkeys {
+                                    if let HotkeyActionId::LaunchAppSlot(i) = b.action
+                                        && i > del_u16
+                                    {
+                                        b.action = HotkeyActionId::LaunchAppSlot(i - 1);
+                                    }
+                                }
+                                save_hotkeys(&self.hotkeys);
+                                self.chord_engine.update_bindings(self.hotkeys.clone());
                                 save_app_slots(&self.app_slots);
                                 self.topbar_state.app_slots = self.app_slots.clone();
                                 self.mark_all_dirty();
@@ -781,6 +1115,13 @@ impl ZlyApp {
                         }
                         SettingsWinAction::ToggleTopBarVolume => {
                             self.state.settings.show_topbar_volume = !self.state.settings.show_topbar_volume;
+                            save_settings(&self.state.settings);
+                            self.mark_all_dirty();
+                        }
+                        SettingsWinAction::SetTopBarOverflowStyle(mode) => {
+                            self.state.settings.topbar_overflow_style = mode;
+                            self.topbar_state.inline_page = 0;
+                            self.close_all_top_popovers();
                             save_settings(&self.state.settings);
                             self.mark_all_dirty();
                         }
@@ -926,13 +1267,18 @@ impl ZlyApp {
                             self.state.settings.enable_zly_notifications =
                                 !self.state.settings.enable_zly_notifications;
                             save_settings(&self.state.settings);
+                            self.wpn_watcher.set_enabled(
+                                !self.game_yield_active
+                                    && self.state.settings.enable_zly_notifications,
+                            );
                             if self.state.settings.enable_zly_notifications
                                 && self.state.settings.suppress_windows_native_toasts
                             {
                                 self.guard.track_windows_toasts();
                                 Win32Shell::set_windows_toasts_enabled(true);
-                                Win32Shell::suppress_native_windows_toast_host();
+                                self.wpn_watcher.set_suppress_native(true);
                             } else {
+                                self.wpn_watcher.set_suppress_native(false);
                                 self.guard.restore_windows_toasts_now();
                             }
                             self.mark_all_dirty();
@@ -946,8 +1292,9 @@ impl ZlyApp {
                             {
                                 self.guard.track_windows_toasts();
                                 Win32Shell::set_windows_toasts_enabled(true);
-                                Win32Shell::suppress_native_windows_toast_host();
+                                self.wpn_watcher.set_suppress_native(true);
                             } else {
+                                self.wpn_watcher.set_suppress_native(false);
                                 Win32Shell::restore_native_windows_toast_host();
                             }
                             self.mark_all_dirty();
@@ -1023,12 +1370,13 @@ impl ZlyApp {
                                 .or_else(|| Win32Shell::resolve_app_icon_key("Discord").map(|k| ("Discord", Some(k))))
                                 .or_else(|| Win32Shell::resolve_app_icon_key("Chrome").map(|k| ("Chrome", Some(k))))
                                 .unwrap_or(("Explorer", Win32Shell::resolve_app_icon_key("Explorer")));
-                            self.push_zly_notification(CapturedNotification {
-                                app_name: sample_app.to_owned(),
-                                title: "Sample Notification".to_owned(),
-                                body: "Calm Liquid Glass with native app icon.".to_owned(),
-                                icon_key: sample_icon,
-                            });
+                            self.push_zly_notification(CapturedNotification::local(
+                                sample_app,
+                                "Sample Notification",
+                                "Calm Liquid Glass with native app icon.",
+                                sample_icon,
+                                None,
+                            ));
                         }
                         SettingsWinAction::OpenWindowsSettings => {
                             Win32Extras::open_windows_settings("");
@@ -1068,12 +1416,54 @@ impl ZlyApp {
                     KeyEvent {
                         logical_key,
                         physical_key,
+                        text,
                         state: ElementState::Pressed,
                         ..
                     },
                 ..
             } => {
-                if logical_key == Key::Named(NamedKey::Escape) {
+                if self.settings_win_state.editing_slot.is_some() {
+                    if logical_key == Key::Named(NamedKey::Escape) {
+                        self.settings_win_state.editing_slot = None;
+                        self.settings_win_state.editing_buffer.clear();
+                        self.settings_win_dirty = true;
+                    } else if logical_key == Key::Named(NamedKey::Enter) {
+                        self.commit_slot_inline_edit();
+                    } else if logical_key == Key::Named(NamedKey::Backspace) {
+                        self.settings_win_state.editing_buffer.pop();
+                        self.settings_win_dirty = true;
+                    } else {
+                        let ctrl_down = Win32Platform::is_ctrl_down();
+                        if ctrl_down
+                            && matches!(physical_key, PhysicalKey::Code(winit::keyboard::KeyCode::KeyV))
+                        {
+                            if let Some(clip) = zly_win32::read_clipboard_text() {
+                                let clean: String = clip
+                                    .chars()
+                                    .filter(|c| !c.is_control() && *c != '|')
+                                    .take(260)
+                                    .collect();
+                                self.settings_win_state.editing_buffer.push_str(&clean);
+                                self.settings_win_dirty = true;
+                            }
+                        } else if !ctrl_down
+                            && let Some(t) = text
+                        {
+                            for ch in t.chars() {
+                                if !ch.is_control()
+                                    && ch != '|'
+                                    && self.settings_win_state.editing_buffer.len() < 260
+                                {
+                                    self.settings_win_state.editing_buffer.push(ch);
+                                }
+                            }
+                            self.settings_win_dirty = true;
+                        }
+                    }
+                    if let Some(sw) = &self.settings_win {
+                        sw.window.request_redraw();
+                    }
+                } else if logical_key == Key::Named(NamedKey::Escape) {
                     if self.settings_win_state.recording_hotkey.is_some() {
                         self.settings_win_state.recording_hotkey = None;
                         self.settings_win_state.recording_preview = None;
@@ -1081,6 +1471,11 @@ impl ZlyApp {
                         self.settings_win_dirty = true;
                     } else if let Some(sw) = &mut self.settings_win {
                         sw.set_shown(false);
+                        self.settings_win_state.dragging_slider = None;
+                        self.settings_win_state.dragging_window_offset = None;
+                        self.dock_state.settings_running = None;
+                        self.sync_settings_dock_presence();
+                        self.sync_backdrop_exclude_rects();
                     }
                 } else if self.settings_win_state.recording_hotkey.is_some() {
                     if let PhysicalKey::Code(code) = physical_key
@@ -1126,6 +1521,8 @@ impl ZlyApp {
                     let norm = Self::win_rect_norm_for(sw.pos_phys, sw.size_phys, metrics);
                     let t = self.state.start_time.elapsed().as_secs_f32();
                     self.settings_win_state.build_scene(
+                        &core.renderer,
+                        &mut self.state.icon_loader,
                         sf,
                         &self.state.settings,
                         &self.hotkeys,
@@ -1146,4 +1543,51 @@ impl ZlyApp {
         }
     }
 
+    pub(crate) fn commit_slot_inline_edit(&mut self) {
+        let Some((idx, field)) = self.settings_win_state.editing_slot.take() else {
+            return;
+        };
+        let val = self.settings_win_state.editing_buffer.trim().to_owned();
+        self.settings_win_state.editing_buffer.clear();
+        if let Some(sl) = self.app_slots.get_mut(idx) {
+            match field {
+                SlotEditField::Label => {
+                    if !val.is_empty() {
+                        sl.label = val;
+                    }
+                }
+                SlotEditField::Command => {
+                    sl.command = val.clone();
+                    // Auto-populate a clean label if still at default `"New Shortcut"`!
+                    if (sl.label == "New Shortcut" || sl.label.is_empty()) && !val.is_empty() {
+                        if let Some(url) = crate::storage::detect_web_url(&val)
+                            && let Some(host) = crate::icons::extract_url_host(&url)
+                        {
+                            let short = host.strip_prefix("www.").unwrap_or(&host);
+                            let name = short.split('.').next().unwrap_or(short);
+                            let mut ch = name.chars();
+                            sl.label = match ch.next() {
+                                Some(c) => c.to_uppercase().collect::<String>() + ch.as_str(),
+                                None => "Website".to_owned(),
+                            };
+                        } else if let Some(stem) = Path::new(&val)
+                            .file_stem()
+                            .or_else(|| Path::new(&val).file_name())
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .filter(|s| !s.is_empty())
+                        {
+                            sl.label = stem;
+                        }
+                    }
+                    if let Some(key) = sl.effective_icon_key() {
+                        self.state.icon_loader.invalidate_icon(&key);
+                        self.state.icon_loader.request_icon(&key);
+                    }
+                }
+            }
+            save_app_slots(&self.app_slots);
+            self.topbar_state.app_slots = self.app_slots.clone();
+            self.mark_all_dirty();
+        }
+    }
 }

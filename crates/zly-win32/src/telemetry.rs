@@ -579,6 +579,10 @@ impl ClipboardHistory {
     }
 }
 
+pub fn read_clipboard_text() -> Option<String> {
+    read_clipboard_unicode_text()
+}
+
 fn read_clipboard_unicode_text() -> Option<String> {
     const CF_UNICODETEXT: u32 = 13;
     unsafe {

@@ -128,7 +128,7 @@ pub struct PopoverStyle {
 
 impl PopoverStyle {
     pub fn from_settings(settings: &UserSettings, glass_mix: f32) -> Self {
-        let pal = settings.palette();
+        let pal = settings.popover_palette();
         let g = glass_mix.clamp(0.0, 1.0);
         let is_glass = g > 0.10;
 

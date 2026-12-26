@@ -11,6 +11,7 @@
 //!   and locks in the recorded chord the instant the user RIGHT-CLICKS anywhere (strictly excluding
 //!   right-click from the saved chord and swallowing the click so no stray menu pops up; `Esc` cancels!).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -120,53 +121,48 @@ impl KeyChord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HotkeyActionId {
     // Shell & Core
-    ToggleSpotlight = 0,
-    OpenSettings = 1,
-    ToggleSwitcher = 2,
-    EmergencyQuit = 3,
+    ToggleSpotlight,
+    OpenSettings,
+    ToggleSwitcher,
+    EmergencyQuit,
     // Hardware & FPS Telemetry
-    ToggleSystemMonitor = 4,
-    OpenTaskManager = 5,
-    ToggleFpsPopover = 6,
-    ToggleFpsHud = 7,
-    ResetFpsStats = 8,
+    ToggleSystemMonitor,
+    OpenTaskManager,
+    ToggleFpsPopover,
+    ToggleFpsHud,
+    ResetFpsStats,
     // Network & Ping
-    ToggleNetworkPopover = 9,
-    CopyLocalIp = 10,
+    ToggleNetworkPopover,
+    CopyLocalIp,
     // Media & Audio
-    ToggleAudioPopover = 11,
-    MediaPlayPause = 12,
-    MediaNextTrack = 13,
-    MediaPrevTrack = 14,
-    MediaSeekBack = 15,
-    MediaSeekForward = 16,
-    VolumeUp = 17,
-    VolumeDown = 18,
-    VolumeMute = 19,
+    ToggleAudioPopover,
+    MediaPlayPause,
+    MediaNextTrack,
+    MediaPrevTrack,
+    MediaSeekBack,
+    MediaSeekForward,
+    VolumeUp,
+    VolumeDown,
+    VolumeMute,
     // Capture Studio
-    TakeScreenshot = 20,
-    ToggleScreenRecord = 21,
-    OpenRecordingsFolder = 22,
+    TakeScreenshot,
+    ToggleScreenRecord,
+    OpenRecordingsFolder,
     // Developer & Analyst Utilities
-    ToggleClipboardHistory = 23,
-    PickScreenColor = 24,
-    ToggleFocusTimer = 25,
-    ToggleKeepAwake = 26,
-    ToggleDoNotDisturb = 27,
+    ToggleClipboardHistory,
+    PickScreenColor,
+    ToggleFocusTimer,
+    ToggleKeepAwake,
+    ToggleDoNotDisturb,
     // Window Management
-    CloseActiveTab = 28,
-    CloseActiveWindow = 29,
-    MinimizeAllWindows = 30,
-    SnapWindowLeft = 31,
-    SnapWindowRight = 32,
-    SnapWindowMax = 33,
-    // Custom App Shortcut Modules (6 user-configurable slots!)
-    LaunchAppSlot1 = 34,
-    LaunchAppSlot2 = 35,
-    LaunchAppSlot3 = 36,
-    LaunchAppSlot4 = 37,
-    LaunchAppSlot5 = 38,
-    LaunchAppSlot6 = 39,
+    CloseActiveTab,
+    CloseActiveWindow,
+    MinimizeAllWindows,
+    SnapWindowLeft,
+    SnapWindowRight,
+    SnapWindowMax,
+    // Unlimited Custom Shortcut Modules (`0`-indexed: `LaunchAppSlot(0)` = Slot 1, etc.)
+    LaunchAppSlot(u16),
 }
 
 impl HotkeyActionId {
@@ -205,102 +201,102 @@ impl HotkeyActionId {
         Self::SnapWindowLeft,
         Self::SnapWindowRight,
         Self::SnapWindowMax,
-        Self::LaunchAppSlot1,
-        Self::LaunchAppSlot2,
-        Self::LaunchAppSlot3,
-        Self::LaunchAppSlot4,
-        Self::LaunchAppSlot5,
-        Self::LaunchAppSlot6,
+        Self::LaunchAppSlot(0),
+        Self::LaunchAppSlot(1),
+        Self::LaunchAppSlot(2),
+        Self::LaunchAppSlot(3),
+        Self::LaunchAppSlot(4),
+        Self::LaunchAppSlot(5),
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> Cow<'static, str> {
         match self {
-            Self::ToggleSpotlight => "Spotlight Search",
-            Self::OpenSettings => "Zly Settings",
-            Self::ToggleSwitcher => "Window Switcher",
-            Self::EmergencyQuit => "Emergency Safe Quit",
-            Self::ToggleSystemMonitor => "Hardware Monitor",
-            Self::OpenTaskManager => "Task Manager",
-            Self::ToggleFpsPopover => "FPS & Frame Telemetry",
-            Self::ToggleFpsHud => "Floating FPS HUD",
-            Self::ResetFpsStats => "Reset FPS 1%/0.1%",
-            Self::ToggleNetworkPopover => "Network & Ping Panel",
-            Self::CopyLocalIp => "Copy Local IP",
-            Self::ToggleAudioPopover => "Audio & Volume Mixer",
-            Self::MediaPlayPause => "Media Play / Pause",
-            Self::MediaNextTrack => "Media Next Track",
-            Self::MediaPrevTrack => "Media Previous Track",
-            Self::MediaSeekBack => "Media Rewind Step",
-            Self::MediaSeekForward => "Media Forward Step",
-            Self::VolumeUp => "Volume Up Step",
-            Self::VolumeDown => "Volume Down Step",
-            Self::VolumeMute => "Mute / Unmute Audio",
-            Self::TakeScreenshot => "Take Screenshot",
-            Self::ToggleScreenRecord => "Screen Recorder",
-            Self::OpenRecordingsFolder => "Open Recordings Dir",
-            Self::ToggleClipboardHistory => "Clipboard History",
-            Self::PickScreenColor => "Color Picker (HEX)",
-            Self::ToggleFocusTimer => "Focus Timer Start/Pause",
-            Self::ToggleKeepAwake => "Keep Screen Awake",
-            Self::ToggleDoNotDisturb => "Do Not Disturb",
-            Self::CloseActiveTab => "Close Active Tab",
-            Self::CloseActiveWindow => "Close Active Window",
-            Self::MinimizeAllWindows => "Minimize All Windows",
-            Self::SnapWindowLeft => "Tile Window Left",
-            Self::SnapWindowRight => "Tile Window Right",
-            Self::SnapWindowMax => "Maximize Window",
-            Self::LaunchAppSlot1 => "App Launcher Slot 1",
-            Self::LaunchAppSlot2 => "App Launcher Slot 2",
-            Self::LaunchAppSlot3 => "App Launcher Slot 3",
-            Self::LaunchAppSlot4 => "App Launcher Slot 4",
-            Self::LaunchAppSlot5 => "App Launcher Slot 5",
-            Self::LaunchAppSlot6 => "App Launcher Slot 6",
+            Self::ToggleSpotlight => Cow::Borrowed("Spotlight Search"),
+            Self::OpenSettings => Cow::Borrowed("Zly Settings"),
+            Self::ToggleSwitcher => Cow::Borrowed("Window Switcher"),
+            Self::EmergencyQuit => Cow::Borrowed("Emergency Safe Quit"),
+            Self::ToggleSystemMonitor => Cow::Borrowed("Hardware Monitor"),
+            Self::OpenTaskManager => Cow::Borrowed("Task Manager"),
+            Self::ToggleFpsPopover => Cow::Borrowed("FPS & Frame Telemetry"),
+            Self::ToggleFpsHud => Cow::Borrowed("Floating FPS HUD"),
+            Self::ResetFpsStats => Cow::Borrowed("Reset FPS 1%/0.1%"),
+            Self::ToggleNetworkPopover => Cow::Borrowed("Network & Ping Panel"),
+            Self::CopyLocalIp => Cow::Borrowed("Copy Local IP"),
+            Self::ToggleAudioPopover => Cow::Borrowed("Audio & Volume Mixer"),
+            Self::MediaPlayPause => Cow::Borrowed("Media Play / Pause"),
+            Self::MediaNextTrack => Cow::Borrowed("Media Next Track"),
+            Self::MediaPrevTrack => Cow::Borrowed("Media Previous Track"),
+            Self::MediaSeekBack => Cow::Borrowed("Media Rewind Step"),
+            Self::MediaSeekForward => Cow::Borrowed("Media Forward Step"),
+            Self::VolumeUp => Cow::Borrowed("Volume Up Step"),
+            Self::VolumeDown => Cow::Borrowed("Volume Down Step"),
+            Self::VolumeMute => Cow::Borrowed("Mute / Unmute Audio"),
+            Self::TakeScreenshot => Cow::Borrowed("Take Screenshot"),
+            Self::ToggleScreenRecord => Cow::Borrowed("Screen Recorder"),
+            Self::OpenRecordingsFolder => Cow::Borrowed("Open Recordings Dir"),
+            Self::ToggleClipboardHistory => Cow::Borrowed("Clipboard History"),
+            Self::PickScreenColor => Cow::Borrowed("Color Picker (HEX)"),
+            Self::ToggleFocusTimer => Cow::Borrowed("Focus Timer Start/Pause"),
+            Self::ToggleKeepAwake => Cow::Borrowed("Keep Screen Awake"),
+            Self::ToggleDoNotDisturb => Cow::Borrowed("Do Not Disturb"),
+            Self::CloseActiveTab => Cow::Borrowed("Close Active Tab"),
+            Self::CloseActiveWindow => Cow::Borrowed("Close Active Window"),
+            Self::MinimizeAllWindows => Cow::Borrowed("Minimize All Windows"),
+            Self::SnapWindowLeft => Cow::Borrowed("Tile Window Left"),
+            Self::SnapWindowRight => Cow::Borrowed("Tile Window Right"),
+            Self::SnapWindowMax => Cow::Borrowed("Maximize Window"),
+            Self::LaunchAppSlot(idx) => Cow::Owned(format!("Shortcut Slot {}", idx as usize + 1)),
         }
     }
 
-    pub fn key_name(self) -> &'static str {
+    pub fn key_name(self) -> Cow<'static, str> {
         match self {
-            Self::ToggleSpotlight => "spotlight",
-            Self::OpenSettings => "settings",
-            Self::ToggleSwitcher => "switcher",
-            Self::EmergencyQuit => "emergency_quit",
-            Self::ToggleSystemMonitor => "system_monitor",
-            Self::OpenTaskManager => "task_manager",
-            Self::ToggleFpsPopover => "fps_popover",
-            Self::ToggleFpsHud => "fps_hud",
-            Self::ResetFpsStats => "fps_reset",
-            Self::ToggleNetworkPopover => "network_popover",
-            Self::CopyLocalIp => "copy_ip",
-            Self::ToggleAudioPopover => "audio_popover",
-            Self::MediaPlayPause => "media_play",
-            Self::MediaNextTrack => "media_next",
-            Self::MediaPrevTrack => "media_prev",
-            Self::MediaSeekBack => "media_seek_back",
-            Self::MediaSeekForward => "media_seek_fwd",
-            Self::VolumeUp => "vol_up",
-            Self::VolumeDown => "vol_down",
-            Self::VolumeMute => "vol_mute",
-            Self::TakeScreenshot => "screenshot",
-            Self::ToggleScreenRecord => "screen_record",
-            Self::OpenRecordingsFolder => "open_recordings",
-            Self::ToggleClipboardHistory => "clipboard",
-            Self::PickScreenColor => "color_picker",
-            Self::ToggleFocusTimer => "focus_timer",
-            Self::ToggleKeepAwake => "keep_awake",
-            Self::ToggleDoNotDisturb => "dnd",
-            Self::CloseActiveTab => "close_tab",
-            Self::CloseActiveWindow => "close_window",
-            Self::MinimizeAllWindows => "minimize_all",
-            Self::SnapWindowLeft => "snap_left",
-            Self::SnapWindowRight => "snap_right",
-            Self::SnapWindowMax => "snap_max",
-            Self::LaunchAppSlot1 => "app_slot_1",
-            Self::LaunchAppSlot2 => "app_slot_2",
-            Self::LaunchAppSlot3 => "app_slot_3",
-            Self::LaunchAppSlot4 => "app_slot_4",
-            Self::LaunchAppSlot5 => "app_slot_5",
-            Self::LaunchAppSlot6 => "app_slot_6",
+            Self::ToggleSpotlight => Cow::Borrowed("spotlight"),
+            Self::OpenSettings => Cow::Borrowed("settings"),
+            Self::ToggleSwitcher => Cow::Borrowed("switcher"),
+            Self::EmergencyQuit => Cow::Borrowed("emergency_quit"),
+            Self::ToggleSystemMonitor => Cow::Borrowed("system_monitor"),
+            Self::OpenTaskManager => Cow::Borrowed("task_manager"),
+            Self::ToggleFpsPopover => Cow::Borrowed("fps_popover"),
+            Self::ToggleFpsHud => Cow::Borrowed("fps_hud"),
+            Self::ResetFpsStats => Cow::Borrowed("fps_reset"),
+            Self::ToggleNetworkPopover => Cow::Borrowed("network_popover"),
+            Self::CopyLocalIp => Cow::Borrowed("copy_ip"),
+            Self::ToggleAudioPopover => Cow::Borrowed("audio_popover"),
+            Self::MediaPlayPause => Cow::Borrowed("media_play"),
+            Self::MediaNextTrack => Cow::Borrowed("media_next"),
+            Self::MediaPrevTrack => Cow::Borrowed("media_prev"),
+            Self::MediaSeekBack => Cow::Borrowed("media_seek_back"),
+            Self::MediaSeekForward => Cow::Borrowed("media_seek_fwd"),
+            Self::VolumeUp => Cow::Borrowed("vol_up"),
+            Self::VolumeDown => Cow::Borrowed("vol_down"),
+            Self::VolumeMute => Cow::Borrowed("vol_mute"),
+            Self::TakeScreenshot => Cow::Borrowed("screenshot"),
+            Self::ToggleScreenRecord => Cow::Borrowed("screen_record"),
+            Self::OpenRecordingsFolder => Cow::Borrowed("open_recordings"),
+            Self::ToggleClipboardHistory => Cow::Borrowed("clipboard"),
+            Self::PickScreenColor => Cow::Borrowed("color_picker"),
+            Self::ToggleFocusTimer => Cow::Borrowed("focus_timer"),
+            Self::ToggleKeepAwake => Cow::Borrowed("keep_awake"),
+            Self::ToggleDoNotDisturb => Cow::Borrowed("dnd"),
+            Self::CloseActiveTab => Cow::Borrowed("close_tab"),
+            Self::CloseActiveWindow => Cow::Borrowed("close_window"),
+            Self::MinimizeAllWindows => Cow::Borrowed("minimize_all"),
+            Self::SnapWindowLeft => Cow::Borrowed("snap_left"),
+            Self::SnapWindowRight => Cow::Borrowed("snap_right"),
+            Self::SnapWindowMax => Cow::Borrowed("snap_max"),
+            Self::LaunchAppSlot(idx) => Cow::Owned(format!("app_slot_{}", idx as usize + 1)),
         }
+    }
+
+    pub fn from_key_name(key: &str) -> Option<Self> {
+        if let Some(num) = key.strip_prefix("app_slot_")
+            && let Ok(one_based) = num.parse::<u16>()
+            && one_based >= 1
+        {
+            return Some(Self::LaunchAppSlot(one_based - 1));
+        }
+        Self::ALL.into_iter().find(|a| a.key_name().as_ref() == key)
     }
 
     pub fn default_chord(self) -> KeyChord {
@@ -768,5 +764,16 @@ mod tests {
         assert!(KeyChord::new(vec![0xA4, 0x09]).os_conflict_warning().is_some());
         assert!(KeyChord::new(vec![0xA0, 0x5A]).os_conflict_warning().is_none());
         assert!(KeyChord::new(vec![0xA2, 0xA0, 0x5A]).os_conflict_warning().is_none());
+    }
+
+    #[test]
+    fn dynamic_unlimited_app_slot_hotkeys_roundtrip() {
+        let act = HotkeyActionId::LaunchAppSlot(14);
+        assert_eq!(act.key_name().as_ref(), "app_slot_15");
+        assert_eq!(HotkeyActionId::from_key_name("app_slot_15"), Some(act));
+        assert_eq!(
+            HotkeyActionId::from_key_name("app_slot_1"),
+            Some(HotkeyActionId::LaunchAppSlot(0))
+        );
     }
 }

@@ -15,7 +15,7 @@ use zly_win32::RunningAppInfo;
 
 use crate::icons::AsyncIconLoader;
 use crate::storage::{DockStyle, UserSettings};
-use crate::ui_kit::HitBox;
+use crate::ui_kit::{HitBox, PopoverStyle, draw_popover_shell_rect};
 
 const TOOLTIP_H: f32 = 24.0;
 const TOOLTIP_GAP: f32 = 10.0;
@@ -85,7 +85,7 @@ pub struct DockItem {
 }
 
 impl DockItem {
-    fn stable_id(&self) -> String {
+    pub(crate) fn stable_id(&self) -> String {
         match &self.kind {
             DockItemKind::Spotlight => "__spotlight__".to_owned(),
             DockItemKind::Settings => "__settings__".to_owned(),
@@ -94,6 +94,19 @@ impl DockItem {
                 format!("run:{}", exe_path.to_ascii_lowercase())
             }
         }
+    }
+}
+
+/// Logical Dock reorder group:
+/// - Group 0: Pinned items (`Spotlight` + `PinnedApp`) — freely reorderable & persisted in `settings.txt`
+/// - Group 1: Active unpinned `RunningApp` items — freely reorderable live in `running_order`
+/// - Group 2: `Settings` (if enabled after separator)
+#[inline]
+fn dock_reorder_group(kind: &DockItemKind) -> u8 {
+    match kind {
+        DockItemKind::Spotlight | DockItemKind::PinnedApp { .. } => 0,
+        DockItemKind::RunningApp { .. } => 1,
+        DockItemKind::Settings => 2,
     }
 }
 
@@ -169,15 +182,15 @@ impl DockMenuState {
         self.rows.clear();
 
         let s = scale;
-        let mix = settings.dock_glass_mix();
-        let pal = settings.palette();
+        let mix = settings.popover_glass_mix();
+        let style = PopoverStyle::from_settings(settings, mix);
 
         scene.scale_factor = scale;
         scene.time_sec = time_sec;
         scene.cursor_px = [self.cursor_log[0] * s, self.cursor_log[1] * s];
         scene.win_anim = [1.0, 1.0, 0.0, 0.0];
         scene.win_rect_norm = win_rect_norm;
-        scene.rim_optics = settings.dock_rim_optics();
+        scene.rim_optics = settings.popover_rim_optics();
         scene.glass_mode = if mix > 0.005 { 1 } else { 0 };
         scene.glass_mix = mix;
         scene.clear_color = if dcomp_active {
@@ -225,17 +238,8 @@ impl DockMenuState {
         let mx = DOCK_MENU_PAD_X;
         let my = (DOCK_MENU_H_LOGICAL - DOCK_MENU_PAD_BOT - mh).max(8.0);
 
-        scene.quads.push(UiQuad::glass_capsule(
-            mx * s,
-            my * s,
-            mw * s,
-            mh * s,
-            13.0 * s,
-            srgb_rgba(pal.surface[0], pal.surface[1], pal.surface[2], 1.0),
-            srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
-            1.0 * s,
-            if mix > 0.005 { 1.0 } else { 0.0 },
-        ));
+        // Pure calm flat TopBar/Popover shell (`UiQuad::flat_glass_panel` — ZERO vertical white gradient!)
+        draw_popover_shell_rect(scene, s, &style, mx, my, mw, mh, 12.0);
 
         let mut ry = my + 6.0;
         for (label, color, action) in entries {
@@ -248,20 +252,15 @@ impl DockMenuState {
             };
             let hov = self.hovered && row.contains(self.cursor_log[0], self.cursor_log[1]);
             if hov {
-                let ha = if mix > 0.05 { 0.48 } else { 1.0 };
                 scene.quads.push(UiQuad::squircle(
                     row.x * s,
                     row.y * s,
                     row.w * s,
                     row.h * s,
                     7.0 * s,
-                    srgb_rgba(pal.hover[0], pal.hover[1], pal.hover[2], ha),
-                    if mix > 0.05 {
-                        srgb_rgba(0xFF, 0xFF, 0xFF, 0.16)
-                    } else {
-                        srgb_rgba(pal.border_hover[0], pal.border_hover[1], pal.border_hover[2], 1.0)
-                    },
-                    1.0 * s,
+                    style.hover_fill,
+                    [0.0; 4],
+                    0.0,
                     0.0,
                 ));
             }
@@ -307,10 +306,30 @@ pub struct DockState {
     pub bounce_durations: Vec<f32>,
     /// Currently pressed Dock icon index (`MouseInput::Pressed` -> `Released` tactile squish).
     pub pressed_idx: Option<usize>,
+    /// Logical cursor `(lx, ly)` when left mouse button was pressed (for 6px drag-to-reorder threshold).
+    pub press_start_log: [f32; 2],
+    /// Active dragged Dock icon index during live drag-to-reorder (`None` when not dragging).
+    pub dragging_idx: Option<usize>,
+    /// Horizontal offset between cursor `lx` and dragged icon center `cx` when drag activated.
+    pub drag_grab_offset_x: f32,
+    /// True if the current drag swapped at least one icon slot (triggers single disk save on drop).
+    pub drag_order_changed: bool,
+    /// Per-icon smooth horizontal slide offset (logical px) decaying exponentially to `0.0` on slot swaps.
+    pub visual_offset_x: Vec<f32>,
     /// Smooth tactile press depth (`0.0` = rest, `1.0` = fully pressed down).
     pub press_depths: Vec<f32>,
     /// Legacy click pop decay vector (kept synced for compatibility).
     pub press_pops: Vec<f32>,
+    /// Per-icon smooth enter/exit presence (`0.0` = collapsed, `1.0` = fully present) for D1 animation.
+    pub presence: Vec<f32>,
+    /// Marks items currently animating out (`presence -> 0.0`) before being pruned cleanly.
+    pub exiting: Vec<bool>,
+    /// Becomes `true` after Frame 1 renders so startup icons appear instantly while subsequent
+    /// app spawns/exits glide smoothly in and out!
+    has_rendered_once: bool,
+    /// Tracks Zly Settings window `(hwnd, is_focused)` while open so Settings appears cleanly in the
+    /// Dock (Z2) with smooth D1 spawn/exit and can be refocused from behind other apps!
+    pub settings_running: Option<(isize, bool)>,
     pub hit_rects: Vec<DockHitRect>,
     pinned_templates: Vec<(String, String)>,
     /// Preserves stable slot order for unpinned running apps across Z-order changes!
@@ -339,8 +358,17 @@ impl DockState {
             bounce_timers: Vec::with_capacity(24),
             bounce_durations: Vec::with_capacity(24),
             pressed_idx: None,
+            press_start_log: [0.0, 0.0],
+            dragging_idx: None,
+            drag_grab_offset_x: 0.0,
+            drag_order_changed: false,
+            visual_offset_x: Vec::with_capacity(24),
             press_depths: Vec::with_capacity(24),
             press_pops: Vec::with_capacity(24),
+            presence: Vec::with_capacity(24),
+            exiting: Vec::with_capacity(24),
+            has_rendered_once: false,
+            settings_running: None,
             hit_rects: Vec::with_capacity(24),
             pinned_templates,
             running_order: Vec::with_capacity(16),
@@ -362,6 +390,11 @@ impl DockState {
         }
     }
 
+    pub fn is_presence_animating(&self) -> bool {
+        self.exiting.iter().any(|&ex| ex)
+            || self.presence.iter().any(|&p| (1.0 - p).abs() > 0.004)
+    }
+
     /// Returns a `+4px` padded rectangular physical-pixel hit/clip region (`radius = 0` -> `CreateRectRgn`)
     /// so NOT A SINGLE PIXEL of the `n = 3.0` curved Liquid Glass bevel or corner reflection is EVER
     /// shaved off when idle (and ZERO dark shadow exists outside the pill -> 100% invisible margin!).
@@ -374,6 +407,7 @@ impl DockState {
         let has_reserved_strip =
             settings.dock_style.is_full_width() || settings.reserve_dock_work_area;
         let draw_harmony_strip = settings.dock_app_harmony
+            && settings.dock_harmony_opacity > 0
             && has_reserved_strip
             && (self.app_harmony_active || self.app_harmony_mix > 0.02);
         if settings.dock_style.is_full_width() || draw_harmony_strip {
@@ -397,16 +431,197 @@ impl DockState {
         ([l, t, r.max(l + 1), b.max(t + 1)], 0)
     }
 
+    #[inline]
+    pub fn is_dragging(&self) -> bool {
+        self.dragging_idx.is_some()
+    }
+
+    #[inline]
+    pub fn is_pressing_or_dragging(&self) -> bool {
+        self.pressed_idx.is_some() || self.dragging_idx.is_some()
+    }
+
     /// Immediate tactile press-down feedback (`2B` Phase 1 on `MouseInput::Pressed`).
-    /// Seeds `press_depths[idx] = 0.58` so the very first rendered frame shows crisp squish!
-    pub fn begin_press(&mut self, idx: usize) {
+    /// Also records press origin `(lx, ly)` so horizontal motion > 6px activates smooth drag-to-reorder.
+    pub fn begin_press(&mut self, idx: usize, lx: f32, ly: f32) {
         if self.press_depths.len() != self.items.len() {
             self.press_depths.resize(self.items.len(), 0.0);
         }
         if idx < self.items.len() {
             self.pressed_idx = Some(idx);
+            self.press_start_log = [lx, ly];
+            self.dragging_idx = None;
+            self.drag_order_changed = false;
             self.press_depths[idx] = self.press_depths[idx].max(0.58);
         }
+    }
+
+    /// Computes each Dock item's rest (unmagnified) horizontal center X in logical coordinates.
+    fn rest_slot_centers_x(&self, settings: &UserSettings) -> (Vec<f32>, f32) {
+        let count = self.items.len();
+        let base = (settings.dock_icon_size as f32).clamp(28.0, 64.0);
+        let icon_gap = dock_icon_spacing_log(settings);
+        let sep_count = self.items.iter().filter(|i| i.is_separator_before).count();
+        let rest_total_w = if count == 0 {
+            0.0
+        } else {
+            count as f32 * (base + icon_gap) - icon_gap + sep_count as f32 * 18.0
+        };
+        let mut x = (self.width_log - rest_total_w) * 0.5;
+        let mut centers = Vec::with_capacity(count);
+        for item in &self.items {
+            if item.is_separator_before {
+                x += 18.0;
+            }
+            centers.push(x + base * 0.5);
+            x += base + icon_gap;
+        }
+        (centers, base + icon_gap)
+    }
+
+    /// Advances live drag-to-reorder on cursor movement. Returns `true` when drag is active.
+    pub fn update_drag(&mut self, lx: f32, settings: &UserSettings) -> bool {
+        if self.visual_offset_x.len() != self.items.len() {
+            self.visual_offset_x.resize(self.items.len(), 0.0);
+        }
+        if self.dragging_idx.is_none() {
+            let Some(pidx) = self.pressed_idx else {
+                return false;
+            };
+            if pidx >= self.items.len() || dock_reorder_group(&self.items[pidx].kind) > 1 {
+                return false;
+            }
+            if (lx - self.press_start_log[0]).abs() <= 6.0 {
+                return false;
+            }
+            let cx = self.icon_center_x(pidx);
+            self.dragging_idx = Some(pidx);
+            self.drag_grab_offset_x = self.press_start_log[0] - cx;
+            if pidx < self.press_depths.len() {
+                self.press_depths[pidx] = 0.0;
+            }
+        }
+
+        let Some(mut idx) = self.dragging_idx else {
+            return false;
+        };
+        if idx >= self.items.len() {
+            self.dragging_idx = None;
+            return false;
+        }
+        self.cursor_log[0] = lx;
+        let group = dock_reorder_group(&self.items[idx].kind);
+        let (centers, slot_step) = self.rest_slot_centers_x(settings);
+        let drag_cx = lx - self.drag_grab_offset_x;
+
+        // Swap smoothly across one or more slots while staying strictly inside the item's logical group.
+        loop {
+            if idx > 0
+                && dock_reorder_group(&self.items[idx - 1].kind) == group
+                && drag_cx < centers[idx - 1]
+            {
+                self.swap_dock_slots(idx, idx - 1, -slot_step);
+                idx -= 1;
+                self.dragging_idx = Some(idx);
+                self.pressed_idx = Some(idx);
+                self.drag_order_changed = true;
+                continue;
+            }
+            if idx + 1 < self.items.len()
+                && dock_reorder_group(&self.items[idx + 1].kind) == group
+                && drag_cx > centers[idx + 1]
+            {
+                self.swap_dock_slots(idx, idx + 1, slot_step);
+                idx += 1;
+                self.dragging_idx = Some(idx);
+                self.pressed_idx = Some(idx);
+                self.drag_order_changed = true;
+                continue;
+            }
+            break;
+        }
+        true
+    }
+
+    fn swap_dock_slots(&mut self, from_idx: usize, to_idx: usize, displaced_offset_delta: f32) {
+        let sep_from = self.items[from_idx].is_separator_before;
+        let sep_to = self.items[to_idx].is_separator_before;
+        self.items.swap(from_idx, to_idx);
+        // Keep separator anchors locked to slot positions so separators never drift mid-group!
+        self.items[from_idx].is_separator_before = sep_from;
+        self.items[to_idx].is_separator_before = sep_to;
+
+        if from_idx < self.scales.len() && to_idx < self.scales.len() {
+            self.scales.swap(from_idx, to_idx);
+        }
+        if from_idx < self.bounce_timers.len() && to_idx < self.bounce_timers.len() {
+            self.bounce_timers.swap(from_idx, to_idx);
+        }
+        if from_idx < self.bounce_durations.len() && to_idx < self.bounce_durations.len() {
+            self.bounce_durations.swap(from_idx, to_idx);
+        }
+        if from_idx < self.press_depths.len() && to_idx < self.press_depths.len() {
+            self.press_depths.swap(from_idx, to_idx);
+        }
+        if from_idx < self.press_pops.len() && to_idx < self.press_pops.len() {
+            self.press_pops.swap(from_idx, to_idx);
+        }
+        if from_idx < self.visual_offset_x.len() && to_idx < self.visual_offset_x.len() {
+            self.visual_offset_x.swap(from_idx, to_idx);
+            // Compensate the displaced neighbor (now living at `from_idx`) so it glides smoothly!
+            self.visual_offset_x[from_idx] += displaced_offset_delta;
+        }
+        if from_idx < self.presence.len() && to_idx < self.presence.len() {
+            self.presence.swap(from_idx, to_idx);
+        }
+        if from_idx < self.exiting.len() && to_idx < self.exiting.len() {
+            self.exiting.swap(from_idx, to_idx);
+        }
+    }
+
+    /// Finalizes an active drag-to-reorder on mouse release.
+    /// Returns `(was_drag, order_changed)`. If `was_drag` is `true`, caller MUST NOT launch the app!
+    pub fn finish_drag(&mut self, settings: &mut UserSettings) -> (bool, bool) {
+        let Some(didx) = self.dragging_idx.take() else {
+            return (false, false);
+        };
+        self.pressed_idx = None;
+        if didx < self.items.len() {
+            let (centers, _) = self.rest_slot_centers_x(settings);
+            if didx < centers.len() && didx < self.visual_offset_x.len() {
+                let drag_cx = self.cursor_log[0] - self.drag_grab_offset_x;
+                self.visual_offset_x[didx] = (drag_cx - centers[didx]).clamp(-160.0, 160.0);
+            }
+        }
+        let changed = std::mem::take(&mut self.drag_order_changed);
+        if changed {
+            // Persist Group 0 (Pinned + Spotlight) custom order into `settings.dock_pinned_order`
+            let mut next_pinned: Vec<String> = self
+                .items
+                .iter()
+                .filter(|it| dock_reorder_group(&it.kind) == 0)
+                .map(|it| it.stable_id())
+                .collect();
+            for old_id in &settings.dock_pinned_order {
+                if !next_pinned.contains(old_id) {
+                    next_pinned.push(old_id.clone());
+                }
+            }
+            settings.dock_pinned_order = next_pinned;
+
+            // Update live Group 1 (`running_order`) order in-place
+            self.running_order = self
+                .items
+                .iter()
+                .filter_map(|it| match &it.kind {
+                    DockItemKind::RunningApp { exe_path, .. } => {
+                        Some(exe_path.to_ascii_lowercase())
+                    }
+                    _ => None,
+                })
+                .collect();
+        }
+        (true, changed)
     }
 
     /// Releases the currently pressed Dock icon (`2B` Phase 2 on `MouseInput::Released`).
@@ -519,23 +734,30 @@ impl DockState {
     }
 
     /// Synchronizes running Windows apps while preserving STABLE icon slot order and respecting
-    /// removable Spotlight / Settings / Pinned items in `settings`!
+    /// custom drag-reordered positions (`settings.dock_pinned_order`) & hidden items!
     pub fn sync_running_apps(&mut self, running: &[RunningAppInfo], settings: &UserSettings) {
-        let mut prev_state: HashMap<String, (f32, f32, f32, f32)> =
+        let mut prev_state: HashMap<String, (f32, f32, f32, f32, f32, f32)> =
             HashMap::with_capacity(self.items.len());
-        for (i, it) in self.items.iter().enumerate() {
-            let sc = self.scales.get(i).copied().unwrap_or(0.0);
-            let bt = self.bounce_timers.get(i).copied().unwrap_or(0.0);
-            let bd = self.bounce_durations.get(i).copied().unwrap_or(0.56);
-            let pd = self.press_depths.get(i).copied().unwrap_or(0.0);
-            prev_state.insert(it.stable_id(), (sc, bt, bd, pd));
-        }
+        let prev_items_snapshot: Vec<(usize, DockItem, f32)> = self
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| {
+                let sc = self.scales.get(i).copied().unwrap_or(0.0);
+                let bt = self.bounce_timers.get(i).copied().unwrap_or(0.0);
+                let bd = self.bounce_durations.get(i).copied().unwrap_or(0.56);
+                let pd = self.press_depths.get(i).copied().unwrap_or(0.0);
+                let vx = self.visual_offset_x.get(i).copied().unwrap_or(0.0);
+                let pr = self.presence.get(i).copied().unwrap_or(1.0);
+                prev_state.insert(it.stable_id(), (sc, bt, bd, pd, vx, pr));
+                (i, it.clone(), pr)
+            })
+            .collect();
 
-        let mut next: Vec<DockItem> =
-            Vec::with_capacity(self.pinned_templates.len() + running.len() + 2);
+        let mut pinned_group: Vec<DockItem> = Vec::with_capacity(self.pinned_templates.len() + 1);
 
         if settings.show_dock_spotlight {
-            next.push(DockItem {
+            pinned_group.push(DockItem {
                 label: "Spotlight".to_owned(),
                 kind: DockItemKind::Spotlight,
                 running_hwnd: None,
@@ -568,7 +790,7 @@ impl DockState {
                     break;
                 }
             }
-            next.push(DockItem {
+            pinned_group.push(DockItem {
                 label: label.clone(),
                 kind: DockItemKind::PinnedApp {
                     exe_path: launch_path.clone(),
@@ -580,6 +802,31 @@ impl DockState {
                 is_separator_before: false,
             });
         }
+
+        // Apply custom user drag-reorder sequence (`settings.dock_pinned_order`) stably!
+        if !settings.dock_pinned_order.is_empty() {
+            let order_map: HashMap<&str, usize> = settings
+                .dock_pinned_order
+                .iter()
+                .enumerate()
+                .map(|(idx, id)| (id.as_str(), idx))
+                .collect();
+            let mut indexed: Vec<(usize, usize, DockItem)> = pinned_group
+                .into_iter()
+                .enumerate()
+                .map(|(orig_idx, item)| {
+                    let key = item.stable_id();
+                    let rank = order_map.get(key.as_str()).copied().unwrap_or(usize::MAX);
+                    (rank, orig_idx, item)
+                })
+                .collect();
+            indexed.sort_by_key(|(rank, orig_idx, _)| (*rank, *orig_idx));
+            pinned_group = indexed.into_iter().map(|(_, _, it)| it).collect();
+        }
+
+        let mut next: Vec<DockItem> =
+            Vec::with_capacity(pinned_group.len() + running.len() + 2);
+        next.extend(pinned_group);
 
         // Collect unmatched running apps and preserve their existing slot order (never shuffle on focus!)
         let mut live_unpinned: HashMap<String, &RunningAppInfo> = HashMap::new();
@@ -621,44 +868,114 @@ impl DockState {
         }
 
         if settings.show_dock_settings {
+            let (sw_hwnd, sw_focused) = match self.settings_running {
+                Some((h, f)) => (Some(h), f),
+                None => (None, false),
+            };
             next.push(DockItem {
-                label: "Settings".to_owned(),
+                label: "Zly Settings".to_owned(),
                 kind: DockItemKind::Settings,
-                running_hwnd: None,
-                is_focused: false,
+                running_hwnd: sw_hwnd,
+                is_focused: sw_focused,
                 icon_key: None,
                 glyph_kind: 11,
                 is_separator_before: !next.is_empty(),
             });
+        } else if let Some((sw_hwnd, sw_focused)) = self.settings_running {
+            // Z2: When Settings is open as a normal app window, show it cleanly in the Dock
+            // (with running dot + smooth D1 enter/exit!) so users can bring it back from behind Chrome!
+            next.push(DockItem {
+                label: "Zly Settings".to_owned(),
+                kind: DockItemKind::Settings,
+                running_hwnd: Some(sw_hwnd),
+                is_focused: sw_focused,
+                icon_key: None,
+                glyph_kind: 11,
+                is_separator_before: !added_sep && !next.is_empty(),
+            });
         }
 
-        let mut new_scales = Vec::with_capacity(next.len());
-        let mut new_bounces = Vec::with_capacity(next.len());
-        let mut new_durs = Vec::with_capacity(next.len());
-        let mut new_press = Vec::with_capacity(next.len());
+        let live_ids: std::collections::HashSet<String> =
+            next.iter().map(|it| it.stable_id()).collect();
+
+        let mut new_scales = Vec::with_capacity(next.len() + 2);
+        let mut new_bounces = Vec::with_capacity(next.len() + 2);
+        let mut new_durs = Vec::with_capacity(next.len() + 2);
+        let mut new_press = Vec::with_capacity(next.len() + 2);
+        let mut new_offsets = Vec::with_capacity(next.len() + 2);
+        let mut new_presence = Vec::with_capacity(next.len() + 2);
+        let mut new_exiting = Vec::with_capacity(next.len() + 2);
         for it in &next {
-            let (sc, bt, bd, pd) = prev_state
-                .get(&it.stable_id())
-                .copied()
-                .unwrap_or((0.0, 0.0, 0.56, 0.0));
-            new_scales.push(sc);
-            new_bounces.push(bt);
-            new_durs.push(bd);
-            new_press.push(pd);
+            let id = it.stable_id();
+            if let Some(&(sc, bt, bd, pd, vx, pr)) = prev_state.get(&id) {
+                new_scales.push(sc);
+                new_bounces.push(bt);
+                new_durs.push(bd);
+                new_press.push(pd);
+                new_offsets.push(vx);
+                new_presence.push(pr.max(0.02));
+                new_exiting.push(false);
+            } else {
+                // Brand-new item after initial render glides in smoothly (`0.02 -> 1.0`)!
+                let init_pr = if self.has_rendered_once { 0.02 } else { 1.0 };
+                new_scales.push(0.0);
+                new_bounces.push(0.0);
+                new_durs.push(0.56);
+                new_press.push(0.0);
+                new_offsets.push(0.0);
+                new_presence.push(init_pr);
+                new_exiting.push(false);
+            }
+        }
+
+        // D1 Smooth Exit: retain removed items briefly as non-interactive exiting ghosts (`presence -> 0.0`)
+        // so the Dock capsule & neighboring icons contract smoothly without a sudden 1-frame jump!
+        if self.has_rendered_once && self.dragging_idx.is_none() {
+            for (old_idx, mut old_item, old_pr) in prev_items_snapshot {
+                let id = old_item.stable_id();
+                if !live_ids.contains(&id) && old_pr > 0.02 {
+                    old_item.running_hwnd = None;
+                    old_item.is_focused = false;
+                    // Avoid duplicate separator if another RunningApp already holds one
+                    if matches!(old_item.kind, DockItemKind::RunningApp { .. })
+                        && next.iter().any(|it| {
+                            matches!(it.kind, DockItemKind::RunningApp { .. }) && it.is_separator_before
+                        })
+                    {
+                        old_item.is_separator_before = false;
+                    }
+                    let ins = old_idx.min(next.len());
+                    next.insert(ins, old_item);
+                    new_scales.insert(ins, 0.0);
+                    new_bounces.insert(ins, 0.0);
+                    new_durs.insert(ins, 0.56);
+                    new_press.insert(ins, 0.0);
+                    new_offsets.insert(ins, 0.0);
+                    new_presence.insert(ins, old_pr);
+                    new_exiting.insert(ins, true);
+                }
+            }
         }
 
         self.scales = new_scales;
         self.bounce_timers = new_bounces;
         self.bounce_durations = new_durs;
         self.press_depths = new_press;
+        self.visual_offset_x = new_offsets;
+        self.presence = new_presence;
+        self.exiting = new_exiting;
         self.press_pops.resize(next.len(), 0.0);
         if self.pressed_idx.is_some_and(|idx| idx >= next.len()) {
             self.pressed_idx = None;
         }
+        if self.dragging_idx.is_some_and(|idx| idx >= next.len()) {
+            self.dragging_idx = None;
+        }
         self.items = next;
     }
 
-    /// Advances smooth raised-cosine macOS magnification, tactile press squish & launch bounce.
+    /// Advances smooth raised-cosine macOS magnification, tactile press squish, launch bounce,
+    /// AND bidirectional D1 enter/exit slot presence animations.
     /// Crisp 144Hz exponential smoothing (`k = 28` / `48`) for instant zero-lag Apple feel!
     pub fn tick_animation(&mut self, dt: f32, settings: &UserSettings) -> bool {
         if self.scales.len() != self.items.len() {
@@ -667,6 +984,18 @@ impl DockState {
             self.bounce_durations.resize(self.items.len(), 0.56);
             self.press_depths.resize(self.items.len(), 0.0);
             self.press_pops.resize(self.items.len(), 0.0);
+            self.visual_offset_x.resize(self.items.len(), 0.0);
+            self.presence.resize(self.items.len(), 1.0);
+            self.exiting.resize(self.items.len(), false);
+        }
+        if self.visual_offset_x.len() != self.items.len() {
+            self.visual_offset_x.resize(self.items.len(), 0.0);
+        }
+        if self.presence.len() != self.items.len() {
+            self.presence.resize(self.items.len(), 1.0);
+        }
+        if self.exiting.len() != self.items.len() {
+            self.exiting.resize(self.items.len(), false);
         }
         let count = self.items.len();
         if count == 0 {
@@ -677,6 +1006,9 @@ impl DockState {
         let smooth_alpha = 1.0 - (-28.0 * dt).exp();
         let cursor_alpha = 1.0 - (-48.0 * dt).exp();
         let press_alpha = 1.0 - (-45.0 * dt).exp();
+        let slide_alpha = 1.0 - (-24.0 * dt).exp();
+        let enter_alpha = 1.0 - (-18.0 * dt).exp();
+        let exit_alpha = 1.0 - (-22.0 * dt).exp();
         // 1A: Asymmetric Adaptive Harmony — smooth fade-in (~200ms), snappy animated fade-out (~150ms)!
         let target_hmix = if settings.dock_app_harmony && self.app_harmony_active {
             1.0
@@ -740,7 +1072,10 @@ impl DockState {
             count as f32 * (base + icon_gap) - icon_gap + sep_count as f32 * 18.0;
         let start_x = (self.width_log - rest_total_w) * 0.5;
 
-        let mag_active = (self.hovered || preview_active)
+        // Pause hover magnification wave during drag-to-reorder so slots stay uniform and slide smoothly!
+        let is_dragging = self.dragging_idx.is_some();
+        let mag_active = !is_dragging
+            && (self.hovered || preview_active)
             && settings.dock_mag_enabled
             && settings.dock_magnification > 0
             && (preview_active
@@ -751,14 +1086,27 @@ impl DockState {
         let spread_norm = (settings.dock_mag_spread as f32 / 100.0).clamp(0.10, 1.0);
         let radius = base * (1.15 + spread_norm * 1.95);
         let mut x = start_x;
-        let mut animating = preview_active || harmony_animating;
+        let mut animating = preview_active || harmony_animating || is_dragging;
 
         for i in 0..count {
-            if self.items[i].is_separator_before {
-                x += 18.0;
+            let is_ex = self.exiting.get(i).copied().unwrap_or(false);
+            let pr = self.presence.get(i).copied().unwrap_or(1.0);
+            if is_ex {
+                let next_pr = pr * (1.0 - exit_alpha);
+                self.presence[i] = next_pr;
+                animating = true;
+            } else if (1.0 - pr).abs() > 0.004 {
+                self.presence[i] = pr + (1.0 - pr) * enter_alpha;
+                animating = true;
+            } else if i < self.presence.len() {
+                self.presence[i] = 1.0;
             }
-            let cx = x + base * 0.5;
-            let target = if mag_active {
+
+            if self.items[i].is_separator_before {
+                x += 18.0 * self.presence[i];
+            }
+            let cx = x + base * 0.5 * self.presence[i];
+            let target = if mag_active && !is_ex {
                 let dist = (self.smooth_cursor_x - cx).abs();
                 if dist < radius {
                     let norm = dist / radius;
@@ -798,7 +1146,64 @@ impl DockState {
                 self.press_pops[i] = (self.press_pops[i] - dt * 7.5).max(0.0);
                 animating = true;
             }
-            x += base + icon_gap;
+            if i < self.visual_offset_x.len() {
+                let vx = self.visual_offset_x[i];
+                if vx.abs() > 0.12 {
+                    self.visual_offset_x[i] = vx * (1.0 - slide_alpha);
+                    animating = true;
+                } else {
+                    self.visual_offset_x[i] = 0.0;
+                }
+            }
+            x += (base + icon_gap) * self.presence[i];
+        }
+
+        // Prune fully collapsed exiting ghosts in reverse order so indices stay consistent!
+        let mut pruned_any = false;
+        for i in (0..self.items.len()).rev() {
+            if self.exiting.get(i).copied().unwrap_or(false)
+                && self.presence.get(i).copied().unwrap_or(0.0) <= 0.015
+            {
+                let had_sep = self.items[i].is_separator_before;
+                self.items.remove(i);
+                if i < self.scales.len() {
+                    self.scales.remove(i);
+                }
+                if i < self.bounce_timers.len() {
+                    self.bounce_timers.remove(i);
+                }
+                if i < self.bounce_durations.len() {
+                    self.bounce_durations.remove(i);
+                }
+                if i < self.press_depths.len() {
+                    self.press_depths.remove(i);
+                }
+                if i < self.press_pops.len() {
+                    self.press_pops.remove(i);
+                }
+                if i < self.visual_offset_x.len() {
+                    self.visual_offset_x.remove(i);
+                }
+                if i < self.presence.len() {
+                    self.presence.remove(i);
+                }
+                if i < self.exiting.len() {
+                    self.exiting.remove(i);
+                }
+                if had_sep && i < self.items.len() && matches!(self.items[i].kind, DockItemKind::RunningApp { .. }) {
+                    self.items[i].is_separator_before = true;
+                }
+                pruned_any = true;
+            }
+        }
+        if pruned_any {
+            if self.pressed_idx.is_some_and(|idx| idx >= self.items.len()) {
+                self.pressed_idx = None;
+            }
+            if self.dragging_idx.is_some_and(|idx| idx >= self.items.len()) {
+                self.dragging_idx = None;
+            }
+            animating = true;
         }
 
         animating
@@ -865,12 +1270,19 @@ impl DockState {
             ));
         }
 
+        self.has_rendered_once = true;
         if self.items.is_empty() {
             return;
         }
         if self.scales.len() != self.items.len() {
             self.scales.resize(self.items.len(), 0.0);
             self.bounce_timers.resize(self.items.len(), 0.0);
+        }
+        if self.presence.len() != self.items.len() {
+            self.presence.resize(self.items.len(), 1.0);
+        }
+        if self.exiting.len() != self.items.len() {
+            self.exiting.resize(self.items.len(), false);
         }
 
         let base = (settings.dock_icon_size as f32).clamp(28.0, 64.0);
@@ -881,15 +1293,21 @@ impl DockState {
         let bottom_margin = dock_bottom_margin_log(settings);
         let pill_y = self.height_log - pill_h - bottom_margin;
 
+        let ease_presence = |idx: usize| -> f32 {
+            let p = self.presence.get(idx).copied().unwrap_or(1.0).clamp(0.0, 1.0);
+            1.0 - (1.0 - p).powi(3)
+        };
+
         let mut total_icons_w = 0.0f32;
         for (i, item) in self.items.iter().enumerate() {
+            let pe = ease_presence(i);
             if item.is_separator_before {
-                total_icons_w += 18.0;
+                total_icons_w += 18.0 * pe;
             }
-            let sz = base + max_boost * self.scales[i];
+            let sz = (base + max_boost * self.scales[i]) * pe;
             total_icons_w += sz;
             if i + 1 < self.items.len() {
-                total_icons_w += icon_gap;
+                total_icons_w += icon_gap * pe;
             }
         }
         let (pill_x, pill_w) = match settings.dock_style {
@@ -932,28 +1350,42 @@ impl DockState {
         //    way to `mon_h` (0px bottom gap) and the pill floats cleanly above the app with zero strip!
         let has_reserved_strip =
             settings.dock_style.is_full_width() || settings.reserve_dock_work_area;
-        if hmix > 0.01 && has_reserved_strip {
+        let harmony_opacity = (settings.dock_harmony_opacity as f32 / 100.0).clamp(0.0, 1.0);
+        if hmix > 0.01 && has_reserved_strip && harmony_opacity > 0.005 {
             let shelf_y = (pill_y - 2.0).max(0.0);
             let shelf_h = (self.height_log - shelf_y).max(pill_h + 2.0);
-            let shelf_alpha = 0.94 * hmix;
-            scene.quads.push(UiQuad::squircle(
-                0.0,
-                shelf_y * s,
-                self.width_log * s,
-                shelf_h * s,
-                0.0,
-                srgb_rgba(dock_rgb[0], dock_rgb[1], dock_rgb[2], shelf_alpha),
-                [0.0; 4],
-                0.0,
-                0.0,
-            ));
+            if settings.dock_harmony_blur && harmony_opacity < 0.995 {
+                // H2 Customizable Live-Blur Mode: smooth Dual-Kawase frosted glass shelf!
+                scene.quads.push(UiQuad::frosted_harmony_shelf(
+                    0.0,
+                    shelf_y * s,
+                    self.width_log * s,
+                    shelf_h * s,
+                    srgb_rgba(dock_rgb[0], dock_rgb[1], dock_rgb[2], hmix),
+                    harmony_opacity,
+                ));
+            } else {
+                // H1 Default Clean Opacity Mode: exact user-controlled opacity (`100%` = pure solid matte)
+                let shelf_alpha = harmony_opacity * hmix;
+                scene.quads.push(UiQuad::squircle(
+                    0.0,
+                    shelf_y * s,
+                    self.width_log * s,
+                    shelf_h * s,
+                    0.0,
+                    srgb_rgba(dock_rgb[0], dock_rgb[1], dock_rgb[2], shelf_alpha),
+                    [0.0; 4],
+                    0.0,
+                    0.0,
+                ));
+            }
             scene.quads.push(UiQuad::squircle(
                 0.0,
                 shelf_y * s,
                 self.width_log * s,
                 1.0 * s,
                 0.0,
-                srgb_rgba(0xFF, 0xFF, 0xFF, 0.09 * hmix),
+                srgb_rgba(0xFF, 0xFF, 0xFF, 0.09 * hmix * harmony_opacity.max(0.25)),
                 [0.0; 4],
                 0.0,
                 0.0,
@@ -1023,49 +1455,78 @@ impl DockState {
             }
         }
 
-        // 2. Render icons, separators & macOS running dots
+        // 2. Render icons, separators & macOS running dots (defer active dragged icon to draw on top!)
         let mut cur_x = pill_x + (pill_w - total_icons_w) * 0.5;
         let base_bottom_y = pill_y + pill_h - ((pill_h - base) * 0.5).max(6.0);
         let mut hovered_tip: Option<(usize, f32, f32)> = None;
+        let mut deferred_drag: Option<(usize, f32, f32, f32)> = None;
 
         for (i, item) in self.items.iter().enumerate() {
+            let pe = ease_presence(i);
+            let is_exiting = self.exiting.get(i).copied().unwrap_or(false);
             if item.is_separator_before {
-                let sep_x = cur_x + 5.0;
-                scene.quads.push(UiQuad::squircle(
-                    sep_x * s,
-                    (pill_y + 13.0) * s,
-                    1.0 * s,
-                    (pill_h - 26.0) * s,
-                    0.5 * s,
-                    srgb_rgba(0xFF, 0xFF, 0xFF, if dock_mix > 0.25 { 0.22 } else { 0.14 }),
-                    [0.0; 4],
-                    0.0,
-                    0.0,
-                ));
-                cur_x += 18.0;
+                let sep_x = cur_x + 5.0 * pe;
+                if pe > 0.05 {
+                    scene.quads.push(UiQuad::squircle(
+                        sep_x * s,
+                        (pill_y + 13.0) * s,
+                        1.0 * s,
+                        (pill_h - 26.0) * s,
+                        0.5 * s,
+                        srgb_rgba(0xFF, 0xFF, 0xFF, (if dock_mix > 0.25 { 0.22 } else { 0.14 }) * pe),
+                        [0.0; 4],
+                        0.0,
+                        0.0,
+                    ));
+                }
+                cur_x += 18.0 * pe;
             }
 
             let mag = self.scales[i];
             let press_mul = self.compute_press_mul(i);
-            let sz_slot = base + max_boost * mag;
-            let sz = sz_slot * press_mul;
+            let full_slot = base + max_boost * mag;
+            let sz_slot = full_slot * pe;
+            let vis_scale = 0.35 + 0.65 * pe;
+            let sz = full_slot * press_mul * vis_scale;
             let bounce_y = self.compute_bounce_y(i);
-            let lift = (settings.dock_mag_lift as f32) * mag * mag_factor + bounce_y;
-            let ix = cur_x + (sz_slot - sz) * 0.5;
+            let spawn_drop = (1.0 - pe) * 10.0;
+            let lift = (settings.dock_mag_lift as f32) * mag * mag_factor + bounce_y - spawn_drop;
+            let slide_x = self.visual_offset_x.get(i).copied().unwrap_or(0.0);
+            let ix = cur_x + (sz_slot - sz) * 0.5 + slide_x;
             let iy = base_bottom_y - sz - lift;
 
-            // Tight per-icon hit rect strictly wrapping the visible icon (ZERO invisible top bleed!)
-            let hit = DockHitRect {
-                x: ix - 3.0,
-                y: iy - 2.0,
-                w: sz + 6.0,
-                h: (pill_y + pill_h - iy) + 2.0,
-                item_idx: i,
-            };
-            if self.hovered && hit.contains(self.cursor_log[0], self.cursor_log[1]) {
-                hovered_tip = Some((i, ix + sz * 0.5, iy));
+            // Tight per-icon hit rect strictly wrapping live visible icons (never exiting ghosts!)
+            if !is_exiting && pe > 0.35 {
+                let hit = DockHitRect {
+                    x: ix - 3.0,
+                    y: iy - 2.0,
+                    w: sz + 6.0,
+                    h: (pill_y + pill_h - iy) + 2.0,
+                    item_idx: i,
+                };
+                if self.hovered
+                    && self.dragging_idx.is_none()
+                    && hit.contains(self.cursor_log[0], self.cursor_log[1])
+                {
+                    hovered_tip = Some((i, ix + sz * 0.5, iy));
+                }
+                self.hit_rects.push(hit);
             }
-            self.hit_rects.push(hit);
+
+            if self.dragging_idx == Some(i) {
+                let drag_sz = (base * 1.08).min(base + 6.0);
+                let drag_x = (self.cursor_log[0] - self.drag_grab_offset_x - drag_sz * 0.5)
+                    .clamp(pill_x + 4.0, (pill_x + pill_w - drag_sz - 4.0).max(pill_x + 4.0));
+                let drag_y = (base_bottom_y - drag_sz - 6.0).max(4.0);
+                deferred_drag = Some((i, drag_x, drag_y, drag_sz));
+                cur_x += sz_slot + icon_gap * pe;
+                continue;
+            }
+
+            if pe <= 0.02 {
+                cur_x += sz_slot + icon_gap * pe;
+                continue;
+            }
 
             // Subtle grounded ambient shadow under each icon on the glass tray
             let sh_w = sz * 0.72;
@@ -1077,7 +1538,7 @@ impl DockState {
                 sh_w * s,
                 4.0 * s,
                 2.0 * s,
-                srgb_rgba(0x00, 0x00, 0x00, (0.20 * (1.0 - mag * 0.45)).max(0.06)),
+                srgb_rgba(0x00, 0x00, 0x00, (0.20 * (1.0 - mag * 0.45)).max(0.06) * pe),
                 [0.0; 4],
                 0.0,
                 0.0,
@@ -1088,7 +1549,7 @@ impl DockState {
                 if let Some(slot) = renderer.get_icon(key) {
                     let uv = slot.uv_rect;
                     if settings.squircle_icons {
-                        let tile_a = if dock_mix > 0.2 { 0.62 } else { 0.94 };
+                        let tile_a = (if dock_mix > 0.2 { 0.62 } else { 0.94 }) * pe;
                         scene.quads.push(UiQuad::squircle(
                             ix * s,
                             iy * s,
@@ -1096,7 +1557,134 @@ impl DockState {
                             sz * s,
                             tile_rad * s,
                             srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], tile_a),
-                            srgb_rgba(0xFF, 0xFF, 0xFF, 0.14),
+                            srgb_rgba(0xFF, 0xFF, 0xFF, 0.14 * pe),
+                            1.0 * s,
+                            0.0,
+                        ));
+                        let pad = sz * 0.14;
+                        scene.icon_sprites.push(UiSprite {
+                            rect: [
+                                (ix + pad) * s,
+                                (iy + pad) * s,
+                                (sz - pad * 2.0) * s,
+                                (sz - pad * 2.0) * s,
+                            ],
+                            uv_rect: uv,
+                            clip_rect: FULL_CLIP,
+                            params: [tile_rad * 0.65 * s, pe, 0.0, 0.0],
+                        });
+                    } else {
+                        // Crisp full-size Retina 256x256 icon floating directly over 3D glass
+                        // (`params.x = 0.0` avoids squircle-shaving circular icons like Chrome!).
+                        scene.icon_sprites.push(UiSprite {
+                            rect: [ix * s, iy * s, sz * s, sz * s],
+                            uv_rect: uv,
+                            clip_rect: FULL_CLIP,
+                            params: [0.0, pe, 0.0, 0.0],
+                        });
+                    }
+                } else {
+                    icon_loader.request_icon(key);
+                    scene.quads.push(UiQuad::squircle(
+                        ix * s,
+                        iy * s,
+                        sz * s,
+                        sz * s,
+                        tile_rad * s,
+                        srgb_rgba(0x28, 0x28, 0x30, 0.68 * pe),
+                        srgb_rgba(0xFF, 0xFF, 0xFF, 0.16 * pe),
+                        1.0 * s,
+                        0.0,
+                    ));
+                    scene.quads.push(UiQuad::glyph(
+                        (ix + sz * 0.28) * s,
+                        (iy + sz * 0.28) * s,
+                        sz * 0.44 * s,
+                        item.glyph_kind,
+                        srgb_rgba(0xD4, 0xD4, 0xDC, 0.95 * pe),
+                    ));
+                }
+            } else {
+                // Sleek macOS-style brushed glass squircle icons for Spotlight & Settings
+                // (clean translucent tile + subtle crisp glass rim, ZERO pillowy bevel crease!)
+                let tile_alpha = (if dock_mix > 0.15 { 0.72 } else { 0.96 }) * pe;
+                scene.quads.push(UiQuad::squircle(
+                    ix * s,
+                    iy * s,
+                    sz * s,
+                    sz * s,
+                    tile_rad * s,
+                    srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], tile_alpha),
+                    srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.34 * pe),
+                    1.0 * s,
+                    0.0,
+                ));
+                scene.quads.push(UiQuad::glyph(
+                    (ix + sz * 0.24) * s,
+                    (iy + sz * 0.24) * s,
+                    sz * 0.52 * s,
+                    item.glyph_kind,
+                    srgb_rgba(0xF4, 0xF4, 0xF5, 0.98 * pe),
+                ));
+            }
+
+            // Authentic macOS Running Indicator Dot right beneath open apps
+            if item.running_hwnd.is_some() {
+                let dot_w = if item.is_focused { 8.0 } else { 4.2 };
+                let dot_x = ix + (sz - dot_w) * 0.5;
+                let dot_y = pill_y + pill_h - 6.0;
+                scene.quads.push(UiQuad::squircle(
+                    dot_x * s,
+                    dot_y * s,
+                    dot_w * s,
+                    3.2 * s,
+                    1.6 * s,
+                    if item.is_focused {
+                        srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], pe)
+                    } else {
+                        srgb_rgba(0xC4, 0xC4, 0xCC, 0.85 * pe)
+                    },
+                    [0.0; 4],
+                    0.0,
+                    0.0,
+                ));
+            }
+
+            cur_x += sz_slot + icon_gap * pe;
+        }
+
+        // 2b. Render actively dragged Dock icon ON TOP of all neighbors for clean z-order!
+        if let Some((didx, ix, iy, sz)) = deferred_drag
+            && let Some(item) = self.items.get(didx)
+        {
+            let sh_w = sz * 0.76;
+            let sh_x = ix + (sz - sh_w) * 0.5;
+            let sh_y = pill_y + pill_h - 11.5;
+            scene.quads.push(UiQuad::squircle(
+                sh_x * s,
+                sh_y * s,
+                sh_w * s,
+                4.5 * s,
+                2.2 * s,
+                srgb_rgba(0x00, 0x00, 0x00, 0.28),
+                [0.0; 4],
+                0.0,
+                0.0,
+            ));
+            let tile_rad = sz * 0.23;
+            if let Some(ref key) = item.icon_key {
+                if let Some(slot) = renderer.get_icon(key) {
+                    let uv = slot.uv_rect;
+                    if settings.squircle_icons {
+                        let tile_a = if dock_mix > 0.2 { 0.68 } else { 0.96 };
+                        scene.quads.push(UiQuad::squircle(
+                            ix * s,
+                            iy * s,
+                            sz * s,
+                            sz * s,
+                            tile_rad * s,
+                            srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], tile_a),
+                            srgb_rgba(0xFF, 0xFF, 0xFF, 0.22),
                             1.0 * s,
                             0.0,
                         ));
@@ -1113,8 +1701,6 @@ impl DockState {
                             params: [tile_rad * 0.65 * s, 1.0, 0.0, 0.0],
                         });
                     } else {
-                        // Crisp full-size Retina 256x256 icon floating directly over 3D glass
-                        // (`params.x = 0.0` avoids squircle-shaving circular icons like Chrome!).
                         scene.icon_sprites.push(UiSprite {
                             rect: [ix * s, iy * s, sz * s, sz * s],
                             uv_rect: uv,
@@ -1123,15 +1709,14 @@ impl DockState {
                         });
                     }
                 } else {
-                    icon_loader.request_icon(key);
                     scene.quads.push(UiQuad::squircle(
                         ix * s,
                         iy * s,
                         sz * s,
                         sz * s,
                         tile_rad * s,
-                        srgb_rgba(0x28, 0x28, 0x30, 0.68),
-                        srgb_rgba(0xFF, 0xFF, 0xFF, 0.16),
+                        srgb_rgba(0x28, 0x28, 0x30, 0.78),
+                        srgb_rgba(0xFF, 0xFF, 0xFF, 0.22),
                         1.0 * s,
                         0.0,
                     ));
@@ -1140,13 +1725,11 @@ impl DockState {
                         (iy + sz * 0.28) * s,
                         sz * 0.44 * s,
                         item.glyph_kind,
-                        srgb_rgba(0xD4, 0xD4, 0xDC, 0.95),
+                        srgb_rgba(0xD4, 0xD4, 0xDC, 0.98),
                     ));
                 }
             } else {
-                // Sleek macOS-style brushed glass squircle icons for Spotlight & Settings
-                // (clean translucent tile + subtle crisp glass rim, ZERO pillowy bevel crease!)
-                let tile_alpha = if dock_mix > 0.15 { 0.72 } else { 0.96 };
+                let tile_alpha = if dock_mix > 0.15 { 0.78 } else { 0.98 };
                 scene.quads.push(UiQuad::squircle(
                     ix * s,
                     iy * s,
@@ -1154,7 +1737,7 @@ impl DockState {
                     sz * s,
                     tile_rad * s,
                     srgb_rgba(pal.elevated[0], pal.elevated[1], pal.elevated[2], tile_alpha),
-                    srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.34),
+                    srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 0.45),
                     1.0 * s,
                     0.0,
                 ));
@@ -1163,33 +1746,9 @@ impl DockState {
                     (iy + sz * 0.24) * s,
                     sz * 0.52 * s,
                     item.glyph_kind,
-                    srgb_rgba(0xF4, 0xF4, 0xF5, 0.98),
+                    srgb_rgba(0xF4, 0xF4, 0xF5, 1.0),
                 ));
             }
-
-            // Authentic macOS Running Indicator Dot right beneath open apps
-            if item.running_hwnd.is_some() {
-                let dot_w = if item.is_focused { 8.0 } else { 4.2 };
-                let dot_x = ix + (sz - dot_w) * 0.5;
-                let dot_y = pill_y + pill_h - 6.0;
-                scene.quads.push(UiQuad::squircle(
-                    dot_x * s,
-                    dot_y * s,
-                    dot_w * s,
-                    3.2 * s,
-                    1.6 * s,
-                    if item.is_focused {
-                        srgb_rgba(pal.accent[0], pal.accent[1], pal.accent[2], 1.0)
-                    } else {
-                        srgb_rgba(0xC4, 0xC4, 0xCC, 0.85)
-                    },
-                    [0.0; 4],
-                    0.0,
-                    0.0,
-                ));
-            }
-
-            cur_x += sz_slot + icon_gap;
         }
 
         // 3. Floating macOS Dock Label Pill (respects `settings.show_dock_tooltips` toggle!)
@@ -1357,4 +1916,191 @@ fn discover_default_pinned_apps() -> Vec<(String, String)> {
         out.push(("Terminal".to_owned(), ps.to_owned()));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_dock() -> (DockState, UserSettings) {
+        let mut settings = UserSettings::default();
+        settings.show_dock_spotlight = true;
+        settings.show_dock_settings = false;
+        let mut dk = DockState::new(1280.0, 140.0);
+        dk.pinned_templates = vec![
+            ("Alpha".into(), r"C:\Apps\alpha.exe".into()),
+            ("Beta".into(), r"C:\Apps\beta.exe".into()),
+        ];
+        dk.sync_running_apps(
+            &[
+                RunningAppInfo {
+                    hwnd: 101,
+                    title: "RunOne".into(),
+                    exe_path: r"C:\Run\one.exe".into(),
+                    icon_key: r"C:\Run\one.exe".into(),
+                    app_name: "RunOne".into(),
+                    is_minimized: false,
+                    is_focused: false,
+                },
+                RunningAppInfo {
+                    hwnd: 102,
+                    title: "RunTwo".into(),
+                    exe_path: r"C:\Run\two.exe".into(),
+                    icon_key: r"C:\Run\two.exe".into(),
+                    app_name: "RunTwo".into(),
+                    is_minimized: false,
+                    is_focused: true,
+                },
+            ],
+            &settings,
+        );
+        (dk, settings)
+    }
+
+    #[test]
+    fn small_press_jitter_does_not_trigger_drag() {
+        let (mut dk, mut settings) = test_dock();
+        let (centers, _) = dk.rest_slot_centers_x(&settings);
+        dk.begin_press(0, centers[0], 100.0);
+        assert!(!dk.update_drag(centers[0] + 4.0, &settings));
+        assert_eq!(dk.finish_drag(&mut settings), (false, false));
+        assert_eq!(dk.items[0].label, "Spotlight");
+    }
+
+    #[test]
+    fn drag_reorders_pinned_icons_persists_and_survives_sync() {
+        let (mut dk, mut settings) = test_dock();
+        let (centers, _) = dk.rest_slot_centers_x(&settings);
+        // Drag Alpha (index 1) right past Beta (index 2)
+        dk.begin_press(1, centers[1], 100.0);
+        assert!(dk.update_drag(centers[2] + 10.0, &settings));
+        assert_eq!(dk.items[1].label, "Beta");
+        assert_eq!(dk.items[2].label, "Alpha");
+        // Displaced neighbor received smooth slide compensation
+        assert!(dk.visual_offset_x[1].abs() > 10.0);
+
+        let (was_drag, changed) = dk.finish_drag(&mut settings);
+        assert!(was_drag && changed);
+        assert_eq!(
+            settings.dock_pinned_order,
+            vec![
+                "__spotlight__".to_owned(),
+                r"pin:c:\apps\beta.exe".to_owned(),
+                r"pin:c:\apps\alpha.exe".to_owned(),
+            ]
+        );
+
+        // Subsequent 450ms OS sync MUST preserve custom order!
+        dk.sync_running_apps(&[], &settings);
+        assert_eq!(dk.items[0].label, "Spotlight");
+        assert_eq!(dk.items[1].label, "Beta");
+        assert_eq!(dk.items[2].label, "Alpha");
+    }
+
+    #[test]
+    fn running_apps_reorder_without_moving_separator_or_crossing_groups() {
+        let (mut dk, mut settings) = test_dock();
+        let (centers, _) = dk.rest_slot_centers_x(&settings);
+        // Index 3 = RunOne (separator before), Index 4 = RunTwo
+        assert!(dk.items[3].is_separator_before);
+        assert!(!dk.items[4].is_separator_before);
+
+        // Drag RunTwo left across RunOne AND try to drag into pinned group
+        dk.begin_press(4, centers[4], 100.0);
+        assert!(dk.update_drag(centers[0], &settings));
+        // Must stop at index 3 (cannot cross into pinned group) and keep separator on slot 3!
+        assert_eq!(dk.items[3].label, "RunTwo");
+        assert_eq!(dk.items[4].label, "RunOne");
+        assert!(dk.items[3].is_separator_before);
+        assert!(!dk.items[4].is_separator_before);
+
+        let (was_drag, changed) = dk.finish_drag(&mut settings);
+        assert!(was_drag && changed);
+    }
+
+    #[test]
+    fn dock_items_animate_smoothly_on_spawn_and_exit() {
+        let (mut dk, settings) = test_dock();
+        // Mark initial frame rendered so subsequent spawns/exits animate smoothly (D1)
+        dk.has_rendered_once = true;
+        assert!(!dk.is_presence_animating());
+
+        // Spawn a 3rd running app -> enters at presence ~0.02 and glides smoothly to 1.0
+        dk.sync_running_apps(
+            &[
+                RunningAppInfo {
+                    hwnd: 101,
+                    title: "RunOne".into(),
+                    exe_path: r"C:\Run\one.exe".into(),
+                    icon_key: r"C:\Run\one.exe".into(),
+                    app_name: "RunOne".into(),
+                    is_minimized: false,
+                    is_focused: false,
+                },
+                RunningAppInfo {
+                    hwnd: 102,
+                    title: "RunTwo".into(),
+                    exe_path: r"C:\Run\two.exe".into(),
+                    icon_key: r"C:\Run\two.exe".into(),
+                    app_name: "RunTwo".into(),
+                    is_minimized: false,
+                    is_focused: false,
+                },
+                RunningAppInfo {
+                    hwnd: 103,
+                    title: "RunThree".into(),
+                    exe_path: r"C:\Run\three.exe".into(),
+                    icon_key: r"C:\Run\three.exe".into(),
+                    app_name: "RunThree".into(),
+                    is_minimized: false,
+                    is_focused: true,
+                },
+            ],
+            &settings,
+        );
+        assert_eq!(dk.items.len(), 6);
+        assert!(dk.presence[5] < 0.1);
+        assert!(dk.is_presence_animating());
+
+        // Advance ~400ms -> settles cleanly to 1.0
+        for _ in 0..25 {
+            dk.tick_animation(0.016, &settings);
+        }
+        assert!((dk.presence[5] - 1.0).abs() < 0.01);
+        assert!(!dk.is_presence_animating());
+
+        // Close RunThree -> stays as exiting ghost briefly, then prunes cleanly!
+        dk.sync_running_apps(
+            &[
+                RunningAppInfo {
+                    hwnd: 101,
+                    title: "RunOne".into(),
+                    exe_path: r"C:\Run\one.exe".into(),
+                    icon_key: r"C:\Run\one.exe".into(),
+                    app_name: "RunOne".into(),
+                    is_minimized: false,
+                    is_focused: false,
+                },
+                RunningAppInfo {
+                    hwnd: 102,
+                    title: "RunTwo".into(),
+                    exe_path: r"C:\Run\two.exe".into(),
+                    icon_key: r"C:\Run\two.exe".into(),
+                    app_name: "RunTwo".into(),
+                    is_minimized: false,
+                    is_focused: true,
+                },
+            ],
+            &settings,
+        );
+        assert_eq!(dk.items.len(), 6);
+        assert!(dk.exiting[5]);
+        assert!(dk.is_presence_animating());
+
+        for _ in 0..30 {
+            dk.tick_animation(0.016, &settings);
+        }
+        assert_eq!(dk.items.len(), 5);
+        assert!(!dk.is_presence_animating());
+    }
 }

@@ -213,45 +213,7 @@ impl ZlyApp {
             } => {
                 let [lx, ly] = self.topbar_state.cursor_log;
                 if let Some(act) = self.topbar_state.hit_test(lx, ly) {
-                    match act {
-                        TopBarAction::TogglePowerMenu(ax) => self.toggle_power_menu(ax),
-                        TopBarAction::OpenSettings => self.toggle_settings_window(),
-                        TopBarAction::ToggleSpotlight => self.toggle_spotlight(),
-                        TopBarAction::ToggleControlCenter => self.toggle_control_center(),
-                        TopBarAction::ToggleNotificationCenter => {
-                            self.toggle_notification_center()
-                        }
-                        TopBarAction::ToggleNetworkPopover => self.toggle_network_popover(),
-                        TopBarAction::ToggleAudioPopover => self.toggle_audio_popover(),
-                        TopBarAction::ToggleHealthPopover => self.toggle_health_popover(),
-                        TopBarAction::ToggleFpsPopover => self.toggle_fps_popover(),
-                        TopBarAction::ToggleClipboardPopover => self.toggle_clipboard_popover(),
-                        TopBarAction::PickScreenColor => self.begin_color_picker(true),
-                        TopBarAction::ToggleFocusTimer => self.toggle_focus_timer(),
-                        TopBarAction::ToggleSwitcher => self.toggle_switcher(),
-                        TopBarAction::TakeScreenshot => self.take_screenshot_action(),
-                        TopBarAction::ToggleScreenRecord => self.toggle_screen_recorder(),
-                        TopBarAction::ToggleKeepAwake => self.toggle_keep_awake(),
-                        TopBarAction::OpenTerminal => Self::open_terminal_action(),
-                        TopBarAction::MediaPrev => Win32Extras::send_media_key(0),
-                        TopBarAction::MediaSeekBack => GlobalChordEngine::send_media_seek(
-                            false,
-                            self.state.settings.media_seek_seconds,
-                        ),
-                        TopBarAction::MediaPlayPause => Win32Extras::send_media_key(1),
-                        TopBarAction::MediaSeekForward => GlobalChordEngine::send_media_seek(
-                            true,
-                            self.state.settings.media_seek_seconds,
-                        ),
-                        TopBarAction::MediaNext => Win32Extras::send_media_key(2),
-                        TopBarAction::LaunchAppSlot(idx) => self.launch_app_slot(idx),
-                        TopBarAction::ToggleDock => {
-                            self.state.settings.show_dock = !self.state.settings.show_dock;
-                            save_settings(&self.state.settings);
-                            self.sync_shell_visibility();
-                        }
-                        TopBarAction::QuitShell => self.quit_shell(event_loop),
-                    }
+                    self.dispatch_topbar_action(event_loop, act);
                 }
             }
             WindowEvent::Moved(pos) => {
@@ -297,6 +259,8 @@ impl ZlyApp {
                     let norm = Self::win_rect_norm_for(tb.pos_phys, tb.size_phys, metrics);
                     let t = self.state.start_time.elapsed().as_secs_f32();
                     self.topbar_state.build_scene(
+                        &core.renderer,
+                        &mut self.state.icon_loader,
                         sf,
                         &self.state.settings,
                         norm,
@@ -496,8 +460,13 @@ impl ZlyApp {
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some(dk) = &self.dock {
                     let sf = dk.window.scale_factor() as f32;
-                    self.dock_state.cursor_log = [position.x as f32 / sf, position.y as f32 / sf];
+                    let lx = position.x as f32 / sf;
+                    let ly = position.y as f32 / sf;
+                    self.dock_state.cursor_log = [lx, ly];
                     self.dock_state.hovered = true;
+                    if self.dock_state.is_pressing_or_dragging() {
+                        self.dock_state.update_drag(lx, &self.state.settings);
+                    }
                     self.dock_dirty = true;
                     dk.window.request_redraw();
                 }
@@ -543,8 +512,8 @@ impl ZlyApp {
                 if let Some(idx) = self.dock_state.hit_test(lx, ly)
                     && idx < self.dock_state.items.len()
                 {
-                    // 2B Phase 1: Instant tactile press-down squish presented directly!
-                    self.dock_state.begin_press(idx);
+                    // 2B Phase 1: Instant tactile press-down squish + arm drag-to-reorder origin!
+                    self.dock_state.begin_press(idx, lx, ly);
                     self.dock_dirty = true;
                     self.present_dock_now();
                     self.last_dock_frame = Instant::now();
@@ -555,6 +524,18 @@ impl ZlyApp {
                 button: MouseButton::Left,
                 ..
             } => {
+                // If user dragged to reorder Dock icons, finalize & persist without launching!
+                let (was_drag, order_changed) =
+                    self.dock_state.finish_drag(&mut self.state.settings);
+                if was_drag {
+                    if order_changed {
+                        save_settings(&self.state.settings);
+                    }
+                    self.dock_dirty = true;
+                    self.present_dock_now();
+                    self.last_dock_frame = Instant::now();
+                    return;
+                }
                 let Some(pressed_idx) = self.dock_state.release_press() else {
                     return;
                 };

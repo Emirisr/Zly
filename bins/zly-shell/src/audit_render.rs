@@ -167,10 +167,13 @@ pub fn try_run_screenshot_audit(
         }
         let audit_hotkeys = load_hotkeys();
         let audit_slots = load_app_slots();
+        let mut icon_loader = AsyncIconLoader::spawn();
         render_offscreen_png_with(w, h, out_png, |renderer, device, queue| {
             upload_wallpaper_backdrop(renderer, device, queue);
             let mut scene = UiScene::default();
             sw.build_scene(
+                renderer,
+                &mut icon_loader,
                 scale,
                 &settings,
                 &audit_hotkeys,
@@ -436,6 +439,91 @@ pub fn try_run_screenshot_audit(
         return true;
     }
 
+    // 8b. TopBar Overflow Popover (Tray Grid O2 & List Menu O1)
+    if let Some(out_png) = &opts.screenshot_overflow {
+        let mut settings = settings.clone();
+        if let Some(st) = opts.overflow_style_override {
+            settings.topbar_overflow_style = st;
+        }
+        let scale = 2.0f32;
+        let mut ov = crate::overflow_popover::TopBarOverflowState::new();
+        ov.items = vec![
+            crate::topbar::TopBarOverflowItem {
+                label: "GitHub".into(),
+                value_hint: String::new(),
+                glyph: 42,
+                icon_key: Some("https://github.com".into()),
+                active: false,
+                action: crate::topbar::TopBarAction::LaunchAppSlot(0),
+            },
+            crate::topbar::TopBarOverflowItem {
+                label: "Screenshot".into(),
+                value_hint: String::new(),
+                glyph: 33,
+                icon_key: None,
+                active: false,
+                action: crate::topbar::TopBarAction::TakeScreenshot,
+            },
+            crate::topbar::TopBarOverflowItem {
+                label: "Clipboard History".into(),
+                value_hint: String::new(),
+                glyph: 37,
+                icon_key: None,
+                active: false,
+                action: crate::topbar::TopBarAction::ToggleClipboardPopover,
+            },
+            crate::topbar::TopBarOverflowItem {
+                label: "Focus Timer".into(),
+                value_hint: "24:15".into(),
+                glyph: 39,
+                icon_key: None,
+                active: true,
+                action: crate::topbar::TopBarAction::ToggleFocusTimer,
+            },
+            crate::topbar::TopBarOverflowItem {
+                label: "FPS Telemetry".into(),
+                value_hint: "165 FPS".into(),
+                glyph: 36,
+                icon_key: None,
+                active: false,
+                action: crate::topbar::TopBarAction::ToggleFpsPopover,
+            },
+            crate::topbar::TopBarOverflowItem {
+                label: "Hardware Monitor".into(),
+                value_hint: "CPU 18% · RAM 52%".into(),
+                glyph: 25,
+                icon_key: None,
+                active: false,
+                action: crate::topbar::TopBarAction::ToggleHealthPopover,
+            },
+        ];
+        ov.hovered = true;
+        ov.cursor_log = [32.0, 32.0];
+        let (lw, lh) = ov.preferred_size_log(settings.topbar_overflow_style);
+        let w = (lw * scale) as u32;
+        let h = (lh * scale) as u32;
+        let mut icon_loader = AsyncIconLoader::spawn();
+        render_offscreen_png_with(w, h, out_png, |renderer, device, queue| {
+            upload_wallpaper_backdrop(renderer, device, queue);
+            let mut scene = UiScene::default();
+            ov.build_scene(
+                renderer,
+                &mut icon_loader,
+                scale,
+                &settings,
+                [0.40, 0.04, 0.22, 0.28],
+                false,
+                0.0,
+                1.0,
+                1.0,
+                &mut scene,
+            );
+            scene
+        })
+        .expect("render overflow popover audit PNG");
+        return true;
+    }
+
     // 9. Top Menu Bar
     if let Some(out_png) = &opts.screenshot_topbar {
         let scale = 2.0f32;
@@ -466,10 +554,13 @@ pub fn try_run_screenshot_audit(
         };
         tb.hovered = true;
         tb.cursor_log = [log_w - 220.0, 14.0];
+        let mut icon_loader = AsyncIconLoader::spawn();
         render_offscreen_png_with(w, h, out_png, |renderer, device, queue| {
             upload_wallpaper_backdrop(renderer, device, queue);
             let mut scene = UiScene::default();
             tb.build_scene(
+                renderer,
+                &mut icon_loader,
                 scale,
                 &settings,
                 [0.0, 0.0, 1.0, 0.04],
@@ -587,23 +678,25 @@ pub fn try_run_screenshot_audit(
         let disc_key = Win32Shell::resolve_app_icon_key("Discord");
         let chrome_key = Win32Shell::resolve_app_icon_key("Chrome");
         ns.push(
-            CapturedNotification {
-                app_name: "Discord".to_owned(),
-                title: "Design Review".to_owned(),
-                body: "New notification cards look ultra clean!".to_owned(),
-                icon_key: disc_key.clone(),
-            },
+            CapturedNotification::local(
+                "Discord",
+                "Design Review",
+                "New notification cards look ultra clean!",
+                disc_key.clone(),
+                None,
+            ),
             &settings,
             "18:30".to_owned(),
             disc_key.clone(),
         );
         ns.push(
-            CapturedNotification {
-                app_name: "WhatsApp".to_owned(),
-                title: "Umut".to_owned(),
-                body: "Aksama bulusuyor muyuz?".to_owned(),
-                icon_key: wa_key.clone(),
-            },
+            CapturedNotification::local(
+                "WhatsApp",
+                "Umut",
+                "Aksama bulusuyor muyuz?",
+                wa_key.clone(),
+                None,
+            ),
             &settings,
             "18:31".to_owned(),
             wa_key.clone(),
@@ -658,34 +751,37 @@ pub fn try_run_screenshot_audit(
         let disc_key = Win32Shell::resolve_app_icon_key("Discord");
         let chrome_key = Win32Shell::resolve_app_icon_key("Chrome");
         ns.push(
-            CapturedNotification {
-                app_name: "Chrome".to_owned(),
-                title: "GitHub".to_owned(),
-                body: "Pull request #42 merged cleanly.".to_owned(),
-                icon_key: chrome_key.clone(),
-            },
+            CapturedNotification::local(
+                "Chrome",
+                "GitHub",
+                "Pull request #42 merged cleanly.",
+                chrome_key.clone(),
+                None,
+            ),
             &settings,
             "18:25".to_owned(),
             chrome_key.clone(),
         );
         ns.push(
-            CapturedNotification {
-                app_name: "Discord".to_owned(),
-                title: "Emir".to_owned(),
-                body: "Liquid Glass drawer matches Top Bar tone!".to_owned(),
-                icon_key: disc_key.clone(),
-            },
+            CapturedNotification::local(
+                "Discord",
+                "Emir",
+                "Liquid Glass drawer matches Top Bar tone!",
+                disc_key.clone(),
+                None,
+            ),
             &settings,
             "18:28".to_owned(),
             disc_key.clone(),
         );
         ns.push(
-            CapturedNotification {
-                app_name: "WhatsApp".to_owned(),
-                title: "Umut".to_owned(),
-                body: "Aksama bulusuyor muyuz?".to_owned(),
-                icon_key: wa_key.clone(),
-            },
+            CapturedNotification::local(
+                "WhatsApp",
+                "Umut",
+                "Aksama bulusuyor muyuz?",
+                wa_key.clone(),
+                None,
+            ),
             &settings,
             "18:31".to_owned(),
             wa_key.clone(),

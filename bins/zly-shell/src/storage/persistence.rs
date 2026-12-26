@@ -5,9 +5,13 @@ use std::path::PathBuf;
 
 use zly_win32::{HotkeyActionId, HotkeyBinding, KeyChord, Win32Platform};
 
-use super::settings::{CustomAppSlot, PlaceKind, SavedPlace, UserSettings, default_app_slots};
+use super::settings::{
+    ContextMenuScope, CustomAppSlot, CustomContextMenuItem, DesktopMenuConfig, PlaceKind,
+    SavedPlace, UserSettings, default_app_slots,
+};
 use super::theme::{
     DockStyle, GlassMode, PopoverStyleMode, RimOpticsPreset, RimOpticsScope, SurfaceTheme,
+    TopBarOverflowStyle,
 };
 
 fn config_dir() -> PathBuf {
@@ -75,10 +79,22 @@ pub fn load_settings() -> UserSettings {
                     s.surface_theme = th;
                     s.dock_theme = th;
                 }
+                "popover_theme" => {
+                    let vt = v.trim();
+                    if vt.eq_ignore_ascii_case("match") || vt.eq_ignore_ascii_case("none") || vt.is_empty() {
+                        s.popover_theme = None;
+                    } else if let Ok(n) = vt.parse::<u8>() {
+                        s.popover_theme = Some(SurfaceTheme::from_u8(n));
+                    }
+                }
                 "dock_style" => {
                     s.dock_style = DockStyle::from_u8(v.trim().parse().unwrap_or(0))
                 }
                 "dock_app_harmony" => s.dock_app_harmony = b,
+                "dock_harmony_opacity" => {
+                    s.dock_harmony_opacity = v.trim().parse::<u8>().unwrap_or(94).min(100)
+                }
+                "dock_harmony_blur" => s.dock_harmony_blur = b,
                 "dock_full_width" if version < 10 => {
                     if b {
                         s.dock_style = DockStyle::FullWidthFlat;
@@ -117,9 +133,21 @@ pub fn load_settings() -> UserSettings {
                         .filter(|x| !x.is_empty())
                         .collect();
                 }
+                "dock_pinned_order" => {
+                    s.dock_pinned_order = v
+                        .split('|')
+                        .map(|x| x.trim().to_ascii_lowercase())
+                        .filter(|x| !x.is_empty())
+                        .collect();
+                }
                 "topbar_glass_percent" => {
                     s.topbar_glass_percent = v.trim().parse::<u8>().unwrap_or(24).min(100)
                 }
+                "topbar_overflow_style" => {
+                    s.topbar_overflow_style =
+                        TopBarOverflowStyle::from_u8(v.trim().parse::<u8>().unwrap_or(0));
+                }
+                "topbar_shortcuts_icon_only" => s.topbar_shortcuts_icon_only = b,
                 "show_topbar_battery" => s.show_topbar_battery = b,
                 "show_topbar_date" => s.show_topbar_date = b,
                 "show_topbar_health" => s.show_topbar_health = b,
@@ -225,7 +253,95 @@ pub fn load_settings() -> UserSettings {
             }
         }
     }
+    s.desktop_menu = load_desktop_menu_config();
     s
+}
+
+pub fn load_desktop_menu_config() -> DesktopMenuConfig {
+    let mut cfg = DesktopMenuConfig::default();
+    let path = config_dir().join("context_menu.txt");
+    let Ok(content) = fs::read_to_string(path) else {
+        return cfg;
+    };
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("custom=") {
+            let parts: Vec<&str> = rest.split('|').collect();
+            if parts.len() >= 3 {
+                let scope = ContextMenuScope::from_u8(parts[0].trim().parse().unwrap_or(2));
+                let label = parts[1].trim().to_owned();
+                let command = parts[2].trim().to_owned();
+                let args = parts.get(3).map(|s| s.trim().to_owned()).unwrap_or_default();
+                if !label.is_empty() && !command.is_empty() {
+                    cfg.custom_items.push(CustomContextMenuItem {
+                        label,
+                        command,
+                        args,
+                        scope,
+                    });
+                }
+            }
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let b = v.trim() == "1" || v.trim().eq_ignore_ascii_case("true");
+            match k.trim() {
+                "show_new_folder" => cfg.show_new_folder = b,
+                "show_new_text_file" => cfg.show_new_text_file = b,
+                "show_spotlight" => cfg.show_spotlight = b,
+                "show_terminal" => cfg.show_terminal = b,
+                "show_desktop_folder" => cfg.show_desktop_folder = b,
+                "show_cycle_glass" => cfg.show_cycle_glass = b,
+                "show_zly_settings" => cfg.show_zly_settings = b,
+                "show_personalize" => cfg.show_personalize = b,
+                "show_refresh" => cfg.show_refresh = b,
+                "show_item_terminal" => cfg.show_item_terminal = b,
+                "show_item_reveal" => cfg.show_item_reveal = b,
+                "show_item_copy_path" => cfg.show_item_copy_path = b,
+                "show_item_properties" => cfg.show_item_properties = b,
+                _ => {}
+            }
+        }
+    }
+    cfg
+}
+
+pub fn save_desktop_menu_config(cfg: &DesktopMenuConfig) {
+    let dir = config_dir();
+    let _ = fs::create_dir_all(&dir);
+    let b = |v: bool| if v { 1 } else { 0 };
+    let mut out = format!(
+        "show_new_folder={}\nshow_new_text_file={}\nshow_spotlight={}\nshow_terminal={}\nshow_desktop_folder={}\nshow_cycle_glass={}\nshow_zly_settings={}\nshow_personalize={}\nshow_refresh={}\nshow_item_terminal={}\nshow_item_reveal={}\nshow_item_copy_path={}\nshow_item_properties={}\n",
+        b(cfg.show_new_folder),
+        b(cfg.show_new_text_file),
+        b(cfg.show_spotlight),
+        b(cfg.show_terminal),
+        b(cfg.show_desktop_folder),
+        b(cfg.show_cycle_glass),
+        b(cfg.show_zly_settings),
+        b(cfg.show_personalize),
+        b(cfg.show_refresh),
+        b(cfg.show_item_terminal),
+        b(cfg.show_item_reveal),
+        b(cfg.show_item_copy_path),
+        b(cfg.show_item_properties),
+    );
+    for item in &cfg.custom_items {
+        let lbl = item.label.replace('|', " ");
+        let cmd = item.command.replace('|', "");
+        let args = item.args.replace('|', " ");
+        out.push_str(&format!(
+            "custom={}|{}|{}|{}\n",
+            item.scope.as_u8(),
+            lbl,
+            cmd,
+            args
+        ));
+    }
+    let _ = fs::write(dir.join("context_menu.txt"), out);
 }
 
 pub fn save_settings(s: &UserSettings) {
@@ -330,8 +446,13 @@ pub fn save_settings(s: &UserSettings) {
         b(s.show_net_stutters),
         b(s.show_net_ip),
     ));
+    let dock_order_joined = s.dock_pinned_order.join("|");
+    let pop_theme_val = s
+        .popover_theme
+        .map(|th| th.as_u8().to_string())
+        .unwrap_or_else(|| "match".to_owned());
     body.push_str(&format!(
-        "show_health_footer={}\nshow_fps_footer={}\nshow_net_footer={}\nshow_cc_footer={}\ndock_icon_spacing={}\nsuppress_windows_native_toasts={}\nnotif_show_banners={}\nnotif_show_app_icon={}\nnotif_glass_percent={}\nnotif_compact_mode={}\nnotif_duration_secs={}\nnotif_max_banners={}\nsync_popover_with_topbar={}\npopover_style={}\nrim_optics_preset={}\nrim_optics_scope={}\nrim_refract_pct={}\nrim_bevel_pct={}\nrim_specular_pct={}\nrim_depth_pct={}\ngpu_preference={}\n",
+        "show_health_footer={}\nshow_fps_footer={}\nshow_net_footer={}\nshow_cc_footer={}\ndock_icon_spacing={}\nsuppress_windows_native_toasts={}\nnotif_show_banners={}\nnotif_show_app_icon={}\nnotif_glass_percent={}\nnotif_compact_mode={}\nnotif_duration_secs={}\nnotif_max_banners={}\nsync_popover_with_topbar={}\npopover_style={}\nrim_optics_preset={}\nrim_optics_scope={}\nrim_refract_pct={}\nrim_bevel_pct={}\nrim_specular_pct={}\nrim_depth_pct={}\ngpu_preference={}\ndock_pinned_order={}\npopover_theme={}\ntopbar_overflow_style={}\ntopbar_shortcuts_icon_only={}\ndock_harmony_opacity={}\ndock_harmony_blur={}\n",
         b(s.show_health_footer),
         b(s.show_fps_footer),
         b(s.show_net_footer),
@@ -353,29 +474,50 @@ pub fn save_settings(s: &UserSettings) {
         s.rim_specular_pct,
         s.rim_depth_pct,
         s.gpu_preference.as_u8(),
+        dock_order_joined,
+        pop_theme_val,
+        s.topbar_overflow_style.as_u8(),
+        b(s.topbar_shortcuts_icon_only),
+        s.dock_harmony_opacity,
+        b(s.dock_harmony_blur),
     ));
     let _ = fs::write(dir.join("settings.txt"), body);
 }
 pub fn load_app_slots() -> Vec<CustomAppSlot> {
-    let mut slots = default_app_slots();
     let path = config_dir().join("app_slots.txt");
     let Ok(content) = fs::read_to_string(path) else {
-        return slots;
+        return default_app_slots();
     };
-    for (idx, line) in content.lines().enumerate() {
-        if idx >= slots.len() {
-            break;
+    let mut slots = Vec::new();
+    for line in content.lines() {
+        if line.trim().is_empty() {
+            continue;
         }
         let parts: Vec<&str> = line.split('|').collect();
         if parts.len() >= 3 {
-            slots[idx] = CustomAppSlot {
+            let custom_icon = parts
+                .get(3)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let icon_only = match parts.get(4).map(|s| s.trim()) {
+                Some("1") => Some(true),
+                Some("0") => Some(false),
+                _ => None,
+            };
+            slots.push(CustomAppSlot {
                 show_in_topbar: parts[0].trim() == "1",
                 label: parts[1].trim().to_owned(),
                 command: parts[2].trim().to_owned(),
-            };
+                custom_icon,
+                icon_only,
+            });
         }
     }
-    slots
+    if slots.is_empty() {
+        default_app_slots()
+    } else {
+        slots
+    }
 }
 
 pub fn save_app_slots(slots: &[CustomAppSlot]) {
@@ -383,11 +525,25 @@ pub fn save_app_slots(slots: &[CustomAppSlot]) {
     let _ = fs::create_dir_all(&dir);
     let mut out = String::new();
     for sl in slots {
+        let lbl = sl.label.replace('|', " ");
+        let cmd = sl.command.replace('|', "");
+        let ico = sl
+            .custom_icon
+            .as_deref()
+            .unwrap_or("")
+            .replace('|', "");
+        let ico_only = match sl.icon_only {
+            Some(true) => "1",
+            Some(false) => "0",
+            None => "",
+        };
         out.push_str(&format!(
-            "{}|{}|{}\n",
+            "{}|{}|{}|{}|{}\n",
             if sl.show_in_topbar { 1 } else { 0 },
-            sl.label,
-            sl.command
+            lbl,
+            cmd,
+            ico,
+            ico_only,
         ));
     }
     let _ = fs::write(dir.join("app_slots.txt"), out);
@@ -411,8 +567,11 @@ pub fn load_hotkeys() -> Vec<HotkeyBinding> {
     for line in content.lines() {
         if let Some((k, v)) = line.split_once('=') {
             let k = k.trim();
-            if let Some(b) = bindings.iter_mut().find(|b| b.action.key_name() == k) {
-                b.chord = KeyChord::deserialize(v.trim());
+            let chord = KeyChord::deserialize(v.trim());
+            if let Some(b) = bindings.iter_mut().find(|b| b.action.key_name().as_ref() == k) {
+                b.chord = chord;
+            } else if let Some(action) = HotkeyActionId::from_key_name(k) {
+                bindings.push(HotkeyBinding { action, chord });
             }
         }
     }

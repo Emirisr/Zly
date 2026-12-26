@@ -26,6 +26,8 @@ pub struct CliOptions {
     pub screenshot_fps: Option<PathBuf>,
     pub screenshot_clipboard: Option<PathBuf>,
     pub screenshot_power: Option<PathBuf>,
+    pub screenshot_overflow: Option<PathBuf>,
+    pub overflow_style_override: Option<crate::storage::TopBarOverflowStyle>,
     pub screenshot_genie: Option<PathBuf>,
     pub genie_progress_override: f32,
     pub harmony_preview: bool,
@@ -39,6 +41,7 @@ pub struct CliOptions {
     pub settings_tab_override: Option<SettingsTab>,
     pub safe_preview: bool,
     pub diag_trace: bool,
+    pub bench_notifs: u32,
     pub glass_override: Option<GlassMode>,
     pub liquid_override: Option<u8>,
     pub mag_override: Option<u8>,
@@ -120,6 +123,18 @@ impl CliOptions {
                     opts.screenshot_power = Some(PathBuf::from(&args[i + 1]));
                     i += 2;
                 }
+                "--screenshot-overflow" if i + 1 < args.len() => {
+                    opts.screenshot_overflow = Some(PathBuf::from(&args[i + 1]));
+                    i += 2;
+                }
+                "--overflow-style" if i + 1 < args.len() => {
+                    opts.overflow_style_override = Some(match args[i + 1].as_str() {
+                        "list" | "1" => crate::storage::TopBarOverflowStyle::DropdownList,
+                        "pager" | "2" => crate::storage::TopBarOverflowStyle::InlinePager,
+                        _ => crate::storage::TopBarOverflowStyle::TrayGrid,
+                    });
+                    i += 2;
+                }
                 "--screenshot-genie" if i + 1 < args.len() => {
                     opts.screenshot_genie = Some(PathBuf::from(&args[i + 1]));
                     i += 2;
@@ -162,6 +177,10 @@ impl CliOptions {
                 "--section" if i + 1 < args.len() => {
                     opts.settings_section_override = match args[i + 1].as_str() {
                         "rim" | "optics" => Some(SettingsSection::RimOptics),
+                        "popovers" | "popover" => Some(SettingsSection::PopoverAppearance),
+                        "context-menu" | "rclick" | "menu" => {
+                            Some(SettingsSection::DesktopMenuCustomize)
+                        }
                         "dock" | "1" => Some(SettingsSection::Dock),
                         "notifications" | "notif" => Some(SettingsSection::Notifications),
                         "modules" | "topbar" | "2" => Some(SettingsSection::ModulesHub),
@@ -233,6 +252,13 @@ impl CliOptions {
                     opts.diag_trace = true;
                     i += 1;
                 }
+                "--bench-notifs" if i + 1 < args.len() => {
+                    if let Ok(n) = args[i + 1].parse::<u32>() {
+                        opts.bench_notifs = n;
+                        opts.diag_trace = true;
+                    }
+                    i += 2;
+                }
                 _ => i += 1,
             }
         }
@@ -245,6 +271,12 @@ impl CliOptions {
             settings.block_windows_snap_bar = false;
             settings.reserve_dock_work_area = false;
             settings.enable_zly_notifications = false;
+        }
+        if self.bench_notifs > 0 {
+            settings.hide_native_taskbar = false;
+            settings.reserve_dock_work_area = false;
+            settings.enable_zly_notifications = true;
+            settings.notif_show_banners = true;
         }
         if let Some(g) = self.glass_override {
             settings.glass_mode = g;

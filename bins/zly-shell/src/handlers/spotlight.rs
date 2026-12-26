@@ -124,11 +124,14 @@ impl ZlyApp {
                 let ly = position.y as f32 / sf;
                 self.state.cursor_px = [lx, ly];
 
-                // Drag-to-reorder sidebar Places smoothly!
+                // Drag-to-reorder sidebar Places smoothly (scroll-aware)!
                 if let Some(drag_idx) = self.state.dragging_place
                     && lx <= SIDEBAR_W
                 {
-                    let target = (((ly - 82.0) / 33.0).floor() as isize)
+                    let rel = ((ly - crate::spotlight::PLACES_TOP_Y)
+                        / crate::spotlight::PLACE_ROW_STEP)
+                        .floor() as isize;
+                    let target = (self.state.places_scroll as isize + rel)
                         .clamp(1, (self.state.places.len().saturating_sub(1)) as isize)
                         as usize;
                     if target != drag_idx && drag_idx > 0 {
@@ -303,6 +306,19 @@ impl ZlyApp {
                         HitAction::MovePlaceDown(pi) => self.state.move_place(pi, 1),
                         HitAction::RemovePlace(pi) => self.state.remove_place(pi),
                         HitAction::PinCurrentFolder => self.state.pin_current_folder(),
+                        HitAction::AddPlaceFolder(_) => {
+                            let proxy = self.event_proxy.clone();
+                            std::thread::spawn(move || {
+                                if let Some(path) = Win32Extras::pick_folder_dialog(
+                                    "Add Folder to Spotlight Places",
+                                ) {
+                                    let _ = proxy.send_event(ZlyUserEvent::FilePicked {
+                                        target: crate::window_host::FilePickerTarget::AddSpotlightPlace,
+                                        path,
+                                    });
+                                }
+                            });
+                        }
                         HitAction::OpenSettings => {
                             if self.state.mode == ViewMode::Settings {
                                 self.state.navigate_back();
@@ -639,13 +655,18 @@ impl ZlyApp {
                             self.state.settings.enable_zly_notifications =
                                 !self.state.settings.enable_zly_notifications;
                             save_settings(&self.state.settings);
+                            self.wpn_watcher.set_enabled(
+                                !self.game_yield_active
+                                    && self.state.settings.enable_zly_notifications,
+                            );
                             if self.state.settings.enable_zly_notifications
                                 && self.state.settings.suppress_windows_native_toasts
                             {
                                 self.guard.track_windows_toasts();
                                 Win32Shell::set_windows_toasts_enabled(true);
-                                Win32Shell::suppress_native_windows_toast_host();
+                                self.wpn_watcher.set_suppress_native(true);
                             } else {
+                                self.wpn_watcher.set_suppress_native(false);
                                 self.guard.restore_windows_toasts_now();
                             }
                             self.state.dirty = true;
@@ -655,12 +676,13 @@ impl ZlyApp {
                                 .map(|k| ("WhatsApp", Some(k)))
                                 .or_else(|| Win32Shell::resolve_app_icon_key("Chrome").map(|k| ("Chrome", Some(k))))
                                 .unwrap_or(("Explorer", Win32Shell::resolve_app_icon_key("Explorer")));
-                            self.push_zly_notification(CapturedNotification {
-                                app_name: sample_app.to_owned(),
-                                title: "Sample Notification".to_owned(),
-                                body: "Calm Liquid Glass with native app icon.".to_owned(),
-                                icon_key: sample_icon,
-                            });
+                            self.push_zly_notification(CapturedNotification::local(
+                                sample_app,
+                                "Sample Notification",
+                                "Calm Liquid Glass with native app icon.",
+                                sample_icon,
+                                None,
+                            ));
                         }
                         HitAction::ToggleStartupSetting => {
                             let next = !Win32Shell::is_launch_at_startup_enabled();
@@ -674,9 +696,7 @@ impl ZlyApp {
                             self.state.dirty = true;
                         }
                         HitAction::ResetPlacesSetting => {
-                            self.state.places = default_places();
-                            save_places(&self.state.places);
-                            self.state.show_toast("Restored default Places");
+                            self.state.reset_places_to_default();
                         }
                     }
                     return;
@@ -746,11 +766,25 @@ impl ZlyApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let px = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => -y * ROW_H * 2.2,
-                    MouseScrollDelta::PixelDelta(p) => -(p.y as f32),
-                };
-                self.state.scroll_by(px);
+                if self.state.cursor_px[0] < SIDEBAR_W {
+                    let rows = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => {
+                            if y > 0.0 { -1 } else if y < 0.0 { 1 } else { 0 }
+                        }
+                        MouseScrollDelta::PixelDelta(p) => {
+                            if p.y > 4.0 { -1 } else if p.y < -4.0 { 1 } else { 0 }
+                        }
+                    };
+                    if rows != 0 {
+                        self.state.scroll_places_by(rows);
+                    }
+                } else {
+                    let px = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => -y * ROW_H * 2.2,
+                        MouseScrollDelta::PixelDelta(p) => -(p.y as f32),
+                    };
+                    self.state.scroll_by(px);
+                }
             }
             WindowEvent::KeyboardInput {
                 event:

@@ -84,6 +84,9 @@ use crate::ZlyApp;
 
 impl ZlyApp {
     pub(crate) fn handle_user_event(&mut self, event_loop: &ActiveEventLoop, event: ZlyUserEvent) {
+        if self.is_quitting || event_loop.exiting() {
+            return;
+        }
         match event {
             ZlyUserEvent::ChordAction(act) => match act {
                 HotkeyActionId::ToggleSpotlight => self.toggle_spotlight(),
@@ -103,12 +106,13 @@ impl ZlyApp {
                 HotkeyActionId::CopyLocalIp => {
                     let ip = local_ipv4_address();
                     let _ = Win32Platform::copy_text_to_clipboard(&ip);
-                    self.push_zly_notification(CapturedNotification {
-                        app_name: "Zly Network".to_owned(),
-                        title: format!("Copied Local IP: {ip}"),
-                        body: "LAN IPv4 address copied to clipboard.".to_owned(),
-                        icon_key: None,
-                    });
+                    self.push_zly_notification(CapturedNotification::local(
+                        "Zly Network",
+                        format!("Copied Local IP: {ip}"),
+                        "LAN IPv4 address copied to clipboard.",
+                        None,
+                        None,
+                    ));
                 }
                 HotkeyActionId::ToggleAudioPopover => self.toggle_audio_popover(),
                 HotkeyActionId::MediaPlayPause => Win32Extras::send_media_key(1),
@@ -164,12 +168,7 @@ impl ZlyApp {
                         Win32Shell::snap_window(self.last_external_fg_hwnd, WindowSnapMode::Maximize, 8);
                     }
                 }
-                HotkeyActionId::LaunchAppSlot1 => self.launch_app_slot(0),
-                HotkeyActionId::LaunchAppSlot2 => self.launch_app_slot(1),
-                HotkeyActionId::LaunchAppSlot3 => self.launch_app_slot(2),
-                HotkeyActionId::LaunchAppSlot4 => self.launch_app_slot(3),
-                HotkeyActionId::LaunchAppSlot5 => self.launch_app_slot(4),
-                HotkeyActionId::LaunchAppSlot6 => self.launch_app_slot(5),
+                HotkeyActionId::LaunchAppSlot(idx) => self.launch_app_slot(idx as usize),
             },
             ZlyUserEvent::ChordPreview(chord) => {
                 if self.settings_win_state.recording_hotkey.is_some() {
@@ -194,6 +193,89 @@ impl ZlyApp {
             ZlyUserEvent::DesktopRightClick(px, py) => {
                 if self.state.settings.enable_desktop_context_menu && !self.game_yield_active {
                     self.open_desktop_context_menu(px, py);
+                }
+            }
+            ZlyUserEvent::FilePicked { target, path } => {
+                use crate::window_host::FilePickerTarget;
+                let auto_label = path
+                    .file_stem()
+                    .or_else(|| path.file_name())
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Shortcut".to_owned());
+                let path_str = path.to_string_lossy().into_owned();
+                match target {
+                    FilePickerTarget::DesktopMenuCustomItem => {
+                        let scope = if path.is_dir() {
+                            crate::storage::ContextMenuScope::EmptyDesktop
+                        } else {
+                            crate::storage::ContextMenuScope::Both
+                        };
+                        self.state.settings.desktop_menu.custom_items.push(
+                            crate::storage::CustomContextMenuItem {
+                                label: auto_label,
+                                command: path_str,
+                                args: String::new(),
+                                scope,
+                            },
+                        );
+                        crate::storage::save_desktop_menu_config(
+                            &self.state.settings.desktop_menu,
+                        );
+                        self.mark_all_dirty();
+                    }
+                    FilePickerTarget::AddAppSlotFile | FilePickerTarget::AddAppSlotFolder => {
+                        self.state.icon_loader.request_icon(&path_str);
+                        self.app_slots.push(crate::storage::CustomAppSlot {
+                            show_in_topbar: true,
+                            label: auto_label,
+                            command: path_str,
+                            custom_icon: None,
+                            icon_only: None,
+                        });
+                        save_app_slots(&self.app_slots);
+                        self.topbar_state.app_slots = self.app_slots.clone();
+                        self.settings_win_state.app_slots_scroll =
+                            self.app_slots.len().saturating_sub(6);
+                        self.mark_all_dirty();
+                    }
+                    FilePickerTarget::ReplaceAppSlotTarget(idx) => {
+                        if let Some(sl) = self.app_slots.get_mut(idx) {
+                            sl.command = path_str.clone();
+                            sl.label = auto_label;
+                            if let Some(key) = sl.effective_icon_key() {
+                                self.state.icon_loader.invalidate_icon(&key);
+                                self.state.icon_loader.request_icon(&key);
+                            }
+                            save_app_slots(&self.app_slots);
+                            self.topbar_state.app_slots = self.app_slots.clone();
+                            self.mark_all_dirty();
+                        }
+                    }
+                    FilePickerTarget::PickAppSlotCustomLogo(idx) => {
+                        if let Some(sl) = self.app_slots.get_mut(idx) {
+                            self.state.icon_loader.invalidate_icon(&path_str);
+                            self.state.icon_loader.request_icon(&path_str);
+                            sl.custom_icon = Some(path_str);
+                            save_app_slots(&self.app_slots);
+                            self.topbar_state.app_slots = self.app_slots.clone();
+                            self.mark_all_dirty();
+                        }
+                    }
+                    FilePickerTarget::AddSpotlightPlace => {
+                        self.state.add_place_folder(path);
+                        if let Some(spot) = &self.spotlight
+                            && spot.visible
+                        {
+                            spot.window.focus_window();
+                            spot.window.request_redraw();
+                        }
+                    }
+                }
+            }
+            ZlyUserEvent::CapturedNotification(captured) => {
+                if !self.game_yield_active && self.state.settings.enable_zly_notifications {
+                    self.push_zly_notification(captured);
                 }
             }
         }
@@ -238,6 +320,12 @@ impl ZlyApp {
     }
 
     pub(crate) fn handle_about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Hard shutdown barrier: winit 0.30 dispatches one final `about_to_wait` after
+        // `event_loop.exit()` — NEVER let the 65ms taskbar-hide guard, toast suppressor,
+        // or DWM styler re-hide the just-restored Windows Taskbar!
+        if self.is_quitting || event_loop.exiting() {
+            return;
+        }
         // 0.0 Non-blocking quiescence-verified Desktop Icon Restore pass:
         //     Polls Explorer every 85ms (up to 1200ms) until 3 consecutive 0-drift checks confirm
         //     Explorer has truly finished reflowing desktop icons (never relies on a blind sleep!).
@@ -360,11 +448,25 @@ impl ZlyApp {
             let left_down = Win32Platform::is_left_mouse_down();
             let on_dock = self.dock_state.is_cursor_over_visible_dock(lx, ly);
 
+            let is_dock_dragging = self.dock_state.is_dragging();
             if !left_down {
                 self.external_drag_lock = false;
-                // Only clear `pressed_idx` if the user dragged OFF the Dock and released outside
-                // (never while `on_dock`, where `WindowEvent::MouseInput::Released` is in flight!).
-                if !on_dock && self.dock_state.pressed_idx.take().is_some() {
+                if is_dock_dragging {
+                    // User released mouse button outside Dock window while reordering -> finalize cleanly!
+                    let (_, order_changed) = self.dock_state.finish_drag(&mut self.state.settings);
+                    if order_changed {
+                        save_settings(&self.state.settings);
+                    }
+                    self.dock_dirty = true;
+                } else if !on_dock && self.dock_state.pressed_idx.take().is_some() {
+                    // Only clear `pressed_idx` if the user dragged OFF the Dock and released outside
+                    // (never while `on_dock`, where `WindowEvent::MouseInput::Released` is in flight!).
+                    self.dock_dirty = true;
+                }
+            } else if self.dock_state.is_pressing_or_dragging() {
+                // Keep horizontal drag-to-reorder alive even if cursor drifts vertically outside pill!
+                self.external_drag_lock = false;
+                if self.dock_state.update_drag(lx, &self.state.settings) {
                     self.dock_dirty = true;
                 }
             } else if !on_dock && !self.dock_state.hovered {
@@ -373,7 +475,7 @@ impl ZlyApp {
                 self.external_drag_lock = true;
             }
 
-            if on_dock && !self.external_drag_lock {
+            if (on_dock || self.dock_state.is_dragging()) && !self.external_drag_lock {
                 let moved = (lx - self.dock_state.cursor_log[0]).abs() > 0.25
                     || (ly - self.dock_state.cursor_log[1]).abs() > 0.25;
                 self.dock_state.cursor_log = [lx, ly];
@@ -390,10 +492,13 @@ impl ZlyApp {
             // CRITICAL: NEVER set `[0, 0, 0, 0]` during `external_drag_lock` because `SetWindowRgn`
             // also clips visuals — keeping `idle_hit_region_phys` keeps the Dock 100% visible while
             // every single pixel above/beside the pill remains 100% click-through & drag-through!
-            let scales_active = self.dock_state.scales.iter().any(|&v| v > 0.002)
+            let scales_active = self.dock_state.is_dragging()
+                || self.dock_state.scales.iter().any(|&v| v > 0.002)
                 || self.dock_state.bounce_timers.iter().any(|&v| v > 0.001)
                 || self.dock_state.press_depths.iter().any(|&v| v > 0.003)
                 || self.dock_state.press_pops.iter().any(|&v| v > 0.001)
+                || self.dock_state.visual_offset_x.iter().any(|&v| v.abs() > 0.12)
+                || self.dock_state.is_presence_animating()
                 || self.dock_state.preview_timer > 0.001;
             let desired_rgn: Option<([i32; 4], i32)> = if !self.external_drag_lock
                 && (self.dock_state.hovered || scales_active)
@@ -417,22 +522,87 @@ impl ZlyApp {
             }
         }
 
-        // 0e. Real-Time Windows 11 Notification Watcher + Native Toast CoreWindow Suppressor:
-        //     - Suppresses Windows 11's native bottom-right `Yeni bildirim`/`New notification`
-        //       `CoreWindow` cleanly via `FindWindowExW` + empty `HRGN` + `SW_HIDE` (0ms flash, ZERO DWM mutation!)
-        //     - Reads newly delivered notifications from `wpndatabase.db` + `-wal` via `winsqlite3.dll`
-        //       with exact sender app name & native 256x256 icon!
-        if !self.game_yield_active && self.state.settings.enable_zly_notifications {
-            if self.state.settings.suppress_windows_native_toasts
-                && self.last_toast_hide_poll.elapsed() >= Duration::from_millis(120)
-            {
-                self.last_toast_hide_poll = Instant::now();
-                Win32Shell::suppress_native_windows_toast_host();
+        // 0e. N1 Asynchronous Notification Engine:
+        //     WPN database watching, SQLite JOINs, and native toast suppression all run 100% on
+        //     `AsyncWpnWatcher`'s dedicated `ReadDirectoryChangesW` background thread ->
+        //     0.00ms main UI thread I/O, 0.00% idle CPU, zero slider drag stalls!
+        if self.settings_win_state.dragging_slider.is_some()
+            && !Win32Platform::is_left_mouse_down()
+        {
+            self.settings_win_state.dragging_slider = None;
+            self.settings_saver.flush_now(&self.state.settings);
+            if self.pending_work_area_sync {
+                self.pending_work_area_sync = false;
+                self.sync_desktop_work_area();
             }
-            if self.last_notif_poll.elapsed() >= Duration::from_millis(140) {
-                self.last_notif_poll = Instant::now();
-                for captured in self.wpn_watcher.poll_new() {
-                    self.push_zly_notification(captured);
+        }
+
+        // Pure read-only bombardment benchmark driver (`--bench-notifs N`)
+        if self.bench_notifs_target > 0 {
+            let now_tick = Instant::now();
+            let gap_ms = (now_tick - self.bench_last_loop_tick).as_secs_f64() * 1000.0;
+            self.bench_last_loop_tick = now_tick;
+            if self.bench_started_at.is_none() {
+                if self.state.start_time.elapsed() >= Duration::from_millis(900) {
+                    self.bench_started_at = Some(now_tick);
+                    self.bench_last_push = now_tick - Duration::from_secs(1);
+                    self.bench_max_loop_gap_ms = 0.0;
+                    crate::diag::log_desktop_checkpoint("BENCH_BEFORE");
+                    if let Some(sw) = &self.settings_win {
+                        Win32Shell::restore_and_focus_window(sw.hwnd_raw);
+                        sw.window.focus_window();
+                        crate::diag::log(
+                            "BENCH_START",
+                            &format!(
+                                "target={} settings_hwnd={} fg_now={}",
+                                self.bench_notifs_target,
+                                sw.hwnd_raw,
+                                Win32Shell::foreground_hwnd_raw()
+                            ),
+                        );
+                    }
+                }
+            } else if let Some(t_start) = self.bench_started_at {
+                if gap_ms > self.bench_max_loop_gap_ms {
+                    self.bench_max_loop_gap_ms = gap_ms;
+                }
+                if self.bench_notifs_sent < self.bench_notifs_target
+                    && self.bench_last_push.elapsed() >= Duration::from_millis(120)
+                {
+                    self.bench_notifs_sent += 1;
+                    self.bench_last_push = Instant::now();
+                    let n = self.bench_notifs_sent;
+                    self.push_zly_notification(CapturedNotification::local(
+                        if n % 2 == 0 {
+                            "WhatsApp"
+                        } else {
+                            "Snipping Tool"
+                        },
+                        format!("Bombardment Message #{n}"),
+                        format!("Stress test burst payload #{n} — measuring main UI stall & focus."),
+                        None,
+                        None,
+                    ));
+                } else if self.bench_notifs_sent >= self.bench_notifs_target
+                    && t_start.elapsed() >= Duration::from_millis((self.bench_notifs_target as u64) * 120 + 1800)
+                {
+                    crate::diag::log(
+                        "BENCH_SUMMARY",
+                        &format!(
+                            "sent={} elapsed_ms={:.1} max_loop_gap_ms={:.2} rgn_calls={} swapchain_resizes={} focus_steals={} final_fg={}",
+                            self.bench_notifs_sent,
+                            t_start.elapsed().as_secs_f64() * 1000.0,
+                            self.bench_max_loop_gap_ms,
+                            self.bench_rgn_calls,
+                            self.bench_swapchain_resizes,
+                            self.bench_focus_steals,
+                            Win32Shell::foreground_hwnd_raw()
+                        ),
+                    );
+                    crate::diag::log_desktop_checkpoint("BENCH_AFTER");
+                    self.bench_notifs_target = 0;
+                    self.quit_shell(event_loop);
+                    return;
                 }
             }
         }
@@ -504,12 +674,16 @@ impl ZlyApp {
             if self.focus_remaining_secs == 0 {
                 self.focus_running = false;
                 self.topbar_state.focus_running = false;
-                self.push_zly_notification(CapturedNotification {
-                    app_name: "Focus Timer".to_owned(),
-                    title: "Focus Session Complete!".to_owned(),
-                    body: format!("{} minutes finished. Time for a short break.", self.state.settings.focus_timer_minutes),
-                    icon_key: None,
-                });
+                self.push_zly_notification(CapturedNotification::local(
+                    "Focus Timer",
+                    "Focus Session Complete!",
+                    format!(
+                        "{} minutes finished. Time for a short break.",
+                        self.state.settings.focus_timer_minutes
+                    ),
+                    None,
+                    None,
+                ));
             }
         }
         // 0f4. Interactive Drag-to-Pick & Click-to-Pick Live Eyedropper Color Picker
@@ -645,6 +819,8 @@ impl ZlyApp {
             let fs_game = Win32Shell::is_external_fullscreen_3d(&hwnds);
             if fs_game != self.game_yield_active {
                 self.game_yield_active = fs_game;
+                self.wpn_watcher
+                    .set_enabled(!self.game_yield_active && self.state.settings.enable_zly_notifications);
                 self.sync_shell_visibility();
             }
 
@@ -658,7 +834,8 @@ impl ZlyApp {
                     || vol_pct != self.topbar_state.volume_pct
                     || muted != self.topbar_state.volume_muted
                 {
-                    self.topbar_state.active_app = fg_name;
+                    let now_sec = self.state.start_time.elapsed().as_secs_f32();
+                    self.topbar_state.set_active_app(fg_name, now_sec);
                     self.topbar_state.status = sys_st;
                     self.topbar_state.volume_pct = vol_pct;
                     self.topbar_state.volume_muted = muted;
@@ -673,7 +850,13 @@ impl ZlyApp {
                         self.last_window_rects.insert(app.hwnd, r);
                     }
                 }
-                if self.state.settings.show_dock {
+                if self.state.settings.show_dock && !self.dock_state.is_dragging() {
+                    let fg_now = Win32Shell::foreground_hwnd_raw();
+                    self.dock_state.settings_running = self
+                        .settings_win
+                        .as_ref()
+                        .filter(|sw| sw.visible)
+                        .map(|sw| (sw.hwnd_raw, fg_now == sw.hwnd_raw));
                     let prev_len = self.dock_state.items.len();
                     self.dock_state
                         .sync_running_apps(&running, &self.state.settings);
@@ -707,6 +890,8 @@ impl ZlyApp {
             uploaded_icons = self.state.pump_icons(&mut core.renderer, &core.queue);
             if uploaded_icons {
                 self.dock_dirty = true;
+                self.topbar_dirty = true;
+                self.settings_win_dirty = true;
                 self.switcher_dirty = true;
                 self.audio_pop_dirty = true;
                 self.notif_dirty = true;
@@ -823,18 +1008,14 @@ impl ZlyApp {
             let changed = self.notif_state.tick(dock_dt);
             if !self.notif_state.should_be_visible() {
                 if let Some(nw) = &mut self.notif {
-                    nw.set_shown(false);
+                    Win32Shell::set_overlay_no_activate(nw.hwnd_raw, true);
+                    nw.set_shown_no_activate(false);
                 }
+                self.notif_hit_region = None;
                 false
             } else {
                 if changed {
-                    if let Some(nw) = &self.notif {
-                        let sf = nw.window.scale_factor() as f32;
-                        Win32Shell::set_window_hit_region(
-                            nw.hwnd_raw,
-                            self.notif_state.hit_region_phys(sf, &self.state.settings),
-                        );
-                    }
+                    self.sync_notif_hit_region();
                     self.notif_dirty = true;
                 }
                 changed
@@ -1067,6 +1248,30 @@ impl ZlyApp {
                 w.window.request_redraw();
             }
         }
+        if self.overflow_pop.as_ref().is_some_and(|w| w.visible) {
+            if self.overflow_pop_scale.step(dock_dt) | self.overflow_pop_opacity.step(dock_dt) {
+                self.overflow_pop_dirty = true;
+                extra_anim = true;
+            }
+            if uploaded_icons {
+                self.overflow_pop_dirty = true;
+            }
+            if self.overflow_pop_dirty
+                && let Some(w) = &self.overflow_pop
+            {
+                w.window.request_redraw();
+            }
+        }
+        let now_sec_tb = self.state.start_time.elapsed().as_secs_f32();
+        if self.topbar.as_ref().is_some_and(|w| w.visible)
+            && self.topbar_state.is_animating(now_sec_tb)
+        {
+            self.topbar_dirty = true;
+            extra_anim = true;
+            if let Some(tb) = &self.topbar {
+                tb.window.request_redraw();
+            }
+        }
         let live_glass_running = self.state.settings.any_live_glass()
             && (spot_visible
                 || self.topbar.as_ref().is_some_and(|w| w.visible)
@@ -1082,7 +1287,8 @@ impl ZlyApp {
                 || self.health_pop.as_ref().is_some_and(|w| w.visible)
                 || self.power_menu.as_ref().is_some_and(|w| w.visible)
                 || self.fps_pop.as_ref().is_some_and(|w| w.visible)
-                || self.clip_pop.as_ref().is_some_and(|w| w.visible));
+                || self.clip_pop.as_ref().is_some_and(|w| w.visible)
+                || self.overflow_pop.as_ref().is_some_and(|w| w.visible));
         let is_dragging = self.state.dragging_window_offset.is_some()
             || self.state.dragging_settings_slider.is_some()
             || self.cc_state.dragging_slider.is_some()

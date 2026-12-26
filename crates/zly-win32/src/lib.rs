@@ -27,14 +27,14 @@ pub use capture::LiveBackdropCapturer;
 pub use recovery::SafeRecoveryGuard;
 pub use recorder::ScreenRecorder;
 pub use shell::{
-    CapturedNotification, DesktopHitTarget, DesktopRightClickHook, GlobalMinimizeHook,
-    MonitorMetrics, RunningAppInfo, SystemStatus, Win32Shell, WindowSnapMode,
+    AsyncWpnWatcher, CapturedNotification, DesktopHitTarget, DesktopRightClickHook,
+    GlobalMinimizeHook, MonitorMetrics, RunningAppInfo, SystemStatus, Win32Shell, WindowSnapMode,
     WpnNotificationWatcher,
 };
 pub use telemetry::{
     ClipboardEntry, ClipboardHistory, DiskSpaceInfo, FpsMonitor, FpsTelemetry, GpuTelemetry,
     NvmlSampler, PickedColor, PingMonitor, PingTelemetry, local_ipv4_address,
-    pick_color_under_cursor, sample_system_disk,
+    pick_color_under_cursor, read_clipboard_text, sample_system_disk,
 };
 
 use windows::Win32::Foundation::{
@@ -294,6 +294,11 @@ impl Win32Platform {
     /// Returns true while the physical left mouse button is currently held down.
     pub fn is_left_mouse_down() -> bool {
         unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 }
+    }
+
+    /// Returns true while either physical Ctrl key is currently held down.
+    pub fn is_ctrl_down() -> bool {
+        unsafe { (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0 }
     }
 
     /// Synchronously cloaks and hides an HWND in DWM before DirectComposition/swapchain teardown

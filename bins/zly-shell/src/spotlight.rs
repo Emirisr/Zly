@@ -34,6 +34,10 @@ pub(crate) const FOOTER_H: f32 = 30.0;
 pub(crate) const ROW_H: f32 = 46.0;
 pub(crate) const LIST_PAD_Y: f32 = 8.0;
 pub(crate) const MAX_SEARCH_RESULTS: usize = 500;
+pub(crate) const PLACES_TOP_Y: f32 = 82.0;
+pub(crate) const PLACE_ROW_H: f32 = 30.0;
+pub(crate) const PLACE_ROW_STEP: f32 = 33.0;
+pub(crate) const SIDEBAR_BOTTOM_RESERVE: f32 = 72.0;
 
 // Exact AegisDL Matte Carbon 2-Tone Typography
 pub(crate) const TEXT_PRIMARY: [u8; 4] = [0xF4, 0xF4, 0xF5, 0xFF];
@@ -99,6 +103,7 @@ pub(crate) enum HitAction {
     MovePlaceDown(usize),
     RemovePlace(usize),
     PinCurrentFolder,
+    AddPlaceFolder(bool),
     #[allow(dead_code)]
     OpenSettings,
     SelectSettingsTab(SettingsTab),
@@ -171,6 +176,7 @@ pub(crate) struct AppState {
     pub(crate) backdrop_worker: LiveBackdropWorker,
 
     pub(crate) places: Vec<SavedPlace>,
+    pub(crate) places_scroll: usize,
     pub(crate) mode: ViewMode,
     pub(crate) settings_tab: SettingsTab,
     pub(crate) nav_history: Vec<ViewMode>,
@@ -259,6 +265,7 @@ impl AppState {
             icon_loader: AsyncIconLoader::spawn(),
             backdrop_worker: LiveBackdropWorker::spawn(),
             places,
+            places_scroll: 0,
             mode: ViewMode::Spotlight,
             settings_tab: SettingsTab::Appearance,
             nav_history: Vec::new(),
@@ -381,14 +388,43 @@ impl AppState {
         }
     }
 
+    pub(crate) fn places_visible_slots(&self) -> usize {
+        let avail = (self.win_h - SIDEBAR_BOTTOM_RESERVE - PLACES_TOP_Y).max(PLACE_ROW_STEP);
+        (avail / PLACE_ROW_STEP).floor().max(1.0) as usize
+    }
+
+    pub(crate) fn clamp_places_scroll(&mut self) {
+        let max_scroll = self.places.len().saturating_sub(self.places_visible_slots());
+        if self.places_scroll > max_scroll {
+            self.places_scroll = max_scroll;
+        }
+    }
+
+    pub(crate) fn scroll_places_by(&mut self, delta_rows: isize) {
+        let max_scroll = self.places.len().saturating_sub(self.places_visible_slots());
+        let next = (self.places_scroll as isize + delta_rows).clamp(0, max_scroll as isize) as usize;
+        if next != self.places_scroll {
+            self.places_scroll = next;
+            if let Some(ty) = self.sidebar_target_y() {
+                self.sidebar_pill_y.snap_to(ty);
+            }
+            self.dirty = true;
+        }
+    }
+
     pub(crate) fn sidebar_target_y(&self) -> Option<f32> {
         if self.mode == ViewMode::Settings {
             return Some(self.win_h - 44.0);
         }
-        self.places
+        let vis = self.places_visible_slots();
+        let pi = self
+            .places
             .iter()
-            .position(|p| self.mode.matches_place(&p.kind))
-            .map(|pi| 82.0 + pi as f32 * 33.0)
+            .position(|p| self.mode.matches_place(&p.kind))?;
+        if pi < self.places_scroll || pi >= self.places_scroll + vis {
+            return None;
+        }
+        Some(PLACES_TOP_Y + (pi - self.places_scroll) as f32 * PLACE_ROW_STEP)
     }
 
     pub(crate) fn navigate_to_animated(&mut self, next: ViewMode, push_history: bool, slide_from: f32) {
@@ -441,37 +477,39 @@ impl AppState {
     }
 
     pub(crate) fn pin_current_folder(&mut self) {
-        let ViewMode::Folder(dir) = &self.mode else {
+        let ViewMode::Folder(dir) = self.mode.clone() else {
             return;
         };
-        if self
-            .places
-            .iter()
-            .any(|p| matches!(&p.kind, PlaceKind::Folder(pb) if pb == dir))
-        {
+        if !self.add_place_folder(dir) {
             self.show_toast("Already pinned in Places");
-            return;
         }
-        let label = dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| dir.to_string_lossy().trim_end_matches('\\').to_owned());
-        self.places.push(SavedPlace {
-            label: label.clone(),
-            kind: PlaceKind::Folder(dir.clone()),
-            glyph_kind: 2,
-        });
+    }
+
+    pub(crate) fn add_place_folder(&mut self, dir: PathBuf) -> bool {
+        let Some(label) = insert_place_folder_unique(&mut self.places, dir) else {
+            self.show_toast("Folder is already in Places");
+            return false;
+        };
         save_places(&self.places);
-        self.show_toast(format!("Pinned \"{label}\" to Places"));
+        let vis = self.places_visible_slots();
+        if self.places.len() > vis {
+            self.places_scroll = self.places.len() - vis;
+        }
+        if let Some(ty) = self.sidebar_target_y() {
+            self.sidebar_pill_y.set_target(ty);
+        }
+        self.show_toast(format!("Added \"{label}\" to Places"));
+        true
     }
 
     pub(crate) fn is_current_folder_pinned(&self) -> bool {
         let ViewMode::Folder(dir) = &self.mode else {
             return true;
         };
+        let key = normalize_place_path_key(dir);
         self.places
             .iter()
-            .any(|p| matches!(&p.kind, PlaceKind::Folder(pb) if pb == dir))
+            .any(|p| matches!(&p.kind, PlaceKind::Folder(pb) if normalize_place_path_key(pb) == key))
     }
 
     pub(crate) fn move_place(&mut self, idx: usize, delta: isize) {
@@ -482,6 +520,9 @@ impl AppState {
         if target != idx {
             self.places.swap(idx, target);
             save_places(&self.places);
+            if let Some(ty) = self.sidebar_target_y() {
+                self.sidebar_pill_y.set_target(ty);
+            }
             self.dirty = true;
         }
     }
@@ -491,8 +532,22 @@ impl AppState {
             return;
         }
         let removed = self.places.remove(idx);
+        self.clamp_places_scroll();
         save_places(&self.places);
+        if let Some(ty) = self.sidebar_target_y() {
+            self.sidebar_pill_y.set_target(ty);
+        }
         self.show_toast(format!("Removed \"{}\"", removed.label));
+    }
+
+    pub(crate) fn reset_places_to_default(&mut self) {
+        self.places = crate::storage::default_places();
+        self.places_scroll = 0;
+        save_places(&self.places);
+        if let Some(ty) = self.sidebar_target_y() {
+            self.sidebar_pill_y.snap_to(ty);
+        }
+        self.show_toast("Restored default Places");
     }
 
     pub(crate) fn list_viewport_height(&self) -> f32 {
@@ -918,6 +973,7 @@ impl AppState {
             HitAction::MovePlaceDown(i) => 300 + *i as u32,
             HitAction::RemovePlace(i) => 400 + *i as u32,
             HitAction::PinCurrentFolder => 10,
+            HitAction::AddPlaceFolder(is_hdr) => if *is_hdr { 81 } else { 82 },
             HitAction::OpenSettings => 11,
             HitAction::SelectSettingsTab(t) => 60 + (*t as u32),
             HitAction::NavBack => 12,
@@ -1112,51 +1168,36 @@ impl AppState {
             0.0,
         ));
 
-        // macOS Traffic Lights WITH Crisp Real Symbols (x / - / +)
-        let tl_group = RectF {
-            x: 12.0,
-            y: 12.0,
-            w: 68.0,
-            h: 28.0,
-        };
-        let tl_hovered = tl_group.contains(self.cursor_px[0], self.cursor_px[1]);
-        let dots = [
-            (0xFFu8, 0x5Fu8, 0x56u8, 8u32, HitAction::CloseWindow),
-            (0xFF, 0xBD, 0x2E, 9u32, HitAction::MinimizeWindow),
-            (0x27, 0xC9, 0x3F, 10u32, HitAction::MaximizeWindow),
+        // Modern Flat Frameless Window Controls (W1 — matching TopBar's clean `×` family):
+        // Calm `#A1A1AA` at rest; per-button hover lights `×` red, `—` yellow, `+` green (zero dots!).
+        let controls = [
+            (0xEFu8, 0x44u8, 0x44u8, 8u32, HitAction::CloseWindow),
+            (0xF5u8, 0x9Eu8, 0x0Bu8, 9u32, HitAction::MinimizeWindow),
+            (0x22u8, 0xC5u8, 0x5Eu8, 10u32, HitAction::MaximizeWindow),
         ];
-        for (di, (r, g, b, sym_kind, act)) in dots.into_iter().enumerate() {
-            let dx = ox + (18.0 + di as f32 * 20.0) * s;
-            let dy = oy + 21.0 * s;
-            let dsz = 12.5 * s;
-            scene.quads.push(UiQuad::squircle(
-                dx,
-                dy,
-                dsz,
-                dsz,
-                6.25 * s,
-                srgb_rgba(r, g, b, if tl_hovered { 1.0 } else { 0.88 }),
-                srgb_rgba(0x00, 0x00, 0x00, 0.22),
-                0.6 * s,
-                0.0,
-            ));
-            // Real crisp symbol inside each traffic-light button (subtle at rest, crisp on hover!)
+        for (di, (hr, hg, hb, sym_kind, act)) in controls.into_iter().enumerate() {
+            let hit_rect = RectF {
+                x: 13.0 + di as f32 * 22.0,
+                y: 15.0,
+                w: 22.0,
+                h: 22.0,
+            };
+            let btn_hov = hit_rect.contains(self.cursor_px[0], self.cursor_px[1]);
+            let gsz = 11.5f32;
+            let gx = ox + (hit_rect.x + (hit_rect.w - gsz) * 0.5) * s;
+            let gy = oy + (hit_rect.y + (hit_rect.h - gsz) * 0.5) * s;
             scene.quads.push(UiQuad::glyph(
-                dx + 2.75 * s,
-                dy + 2.75 * s,
-                7.0 * s,
+                gx,
+                gy,
+                gsz * s,
                 sym_kind,
-                srgb_rgba(0x26, 0x10, 0x0A, if tl_hovered { 0.90 } else { 0.52 }),
-            ));
-            self.hit_boxes.push((
-                RectF {
-                    x: 16.0 + di as f32 * 20.0,
-                    y: 17.0,
-                    w: 16.0,
-                    h: 20.0,
+                if btn_hov {
+                    srgb_rgba(hr, hg, hb, 1.0)
+                } else {
+                    srgb_rgba(0xA1, 0xA1, 0xAA, 0.92)
                 },
-                act,
             ));
+            self.hit_boxes.push((hit_rect, act));
         }
 
         scene.texts.push(UiTextRun::single_line(
@@ -1169,27 +1210,62 @@ impl AppState {
             TEXT_PRIMARY,
         ));
 
-        // Sidebar "PLACES" header + editable/reorderable Places list
+        // Sidebar "PLACES" header + always-visible "+" Add Folder button (+ contextual "Pin" when in an unpinned folder)
         scene.texts.push(UiTextRun::single_line(
             "PLACES".to_owned(),
             ox + 18.0 * s,
             oy + 60.0 * s,
-            sidebar_w - 56.0 * s,
+            sidebar_w - 88.0 * s,
             10.5 * s,
             14.0 * s,
             TEXT_SECONDARY,
         ));
 
-        // "+" Pin button right next to PLACES when browsing an unpinned folder
         if matches!(self.mode, ViewMode::Folder(_)) && !self.is_current_folder_pinned() {
+            let pin_r = RectF {
+                x: SIDEBAR_W - 68.0,
+                y: 56.0,
+                w: 32.0,
+                h: 20.0,
+            };
+            let ph = pin_r.contains(self.cursor_px[0], self.cursor_px[1]);
+            let t = self.hover_t(10, ph);
+            scene.quads.push(UiQuad::squircle(
+                ox + pin_r.x * s,
+                oy + pin_r.y * s,
+                pin_r.w * s,
+                pin_r.h * s,
+                5.0 * s,
+                lerp_srgb_rgba([0x18, 0x18, 0x1C], [0x22, 0x22, 0x27], t, 1.0),
+                lerp_srgb_rgba([0x1E, 0x1E, 0x23], [0x2D, 0x2D, 0x34], t, 1.0),
+                1.0 * s,
+                0.0,
+            ));
+            scene.texts.push(
+                UiTextRun::single_line(
+                    "Pin".to_owned(),
+                    ox + pin_r.x * s,
+                    oy + (pin_r.y + 3.0) * s,
+                    pin_r.w * s,
+                    10.5 * s,
+                    14.0 * s,
+                    TEXT_PRIMARY,
+                )
+                .centered(),
+            );
+            self.hit_boxes.push((pin_r, HitAction::PinCurrentFolder));
+        }
+
+        // Always-visible "+" button right next to PLACES -> opens Win32 folder picker
+        {
             let add_r = RectF {
-                x: SIDEBAR_W - 34.0,
+                x: SIDEBAR_W - 32.0,
                 y: 56.0,
                 w: 22.0,
                 h: 20.0,
             };
             let ah = add_r.contains(self.cursor_px[0], self.cursor_px[1]);
-            let t = self.hover_t(10, ah);
+            let t = self.hover_t(81, ah);
             scene.quads.push(UiQuad::squircle(
                 ox + add_r.x * s,
                 oy + add_r.y * s,
@@ -1208,15 +1284,29 @@ impl AppState {
                 10,
                 srgb_rgba(0xF4, 0xF4, 0xF5, 0.90),
             ));
-            self.hit_boxes.push((add_r, HitAction::PinCurrentFolder));
+            self.hit_boxes.push((add_r, HitAction::AddPlaceFolder(true)));
         }
 
-        // Smooth macOS sliding active pill in Sidebar (glides between Places & Settings!)
+        // Clamp sidebar scroll before drawing active pill & rows
+        self.clamp_places_scroll();
+        let vis_slots = self.places_visible_slots();
+        let place_count = self.places.len();
+        let start_pi = self.places_scroll;
+        let end_pi = (start_pi + vis_slots).min(place_count);
+
+        // Smooth macOS sliding active pill in Sidebar (glides between visible Places)
         if self.sidebar_target_y().is_some() {
-            let pill_h = if self.mode == ViewMode::Settings { 32.0 } else { 30.0 };
+            let pill_h = if self.mode == ViewMode::Settings { 32.0 } else { PLACE_ROW_H };
+            let min_pill_y = PLACES_TOP_Y;
+            let max_pill_y = (self.win_h - SIDEBAR_BOTTOM_RESERVE - pill_h).max(min_pill_y);
+            let clamped_pill_y = if self.mode == ViewMode::Settings {
+                self.sidebar_pill_y.value
+            } else {
+                self.sidebar_pill_y.value.clamp(min_pill_y, max_pill_y)
+            };
             scene.quads.push(UiQuad::squircle(
                 ox + 10.0 * s,
-                oy + self.sidebar_pill_y.value * s,
+                oy + clamped_pill_y * s,
                 sidebar_w - 20.0 * s,
                 pill_h * s,
                 8.0 * s,
@@ -1227,13 +1317,9 @@ impl AppState {
             ));
         }
 
-        let max_places_y = self.win_h - 60.0;
-        let place_count = self.places.len();
-        for pi in 0..place_count {
-            let py_log = 82.0 + pi as f32 * 33.0;
-            if py_log + 30.0 > max_places_y {
-                break;
-            }
+        for pi in start_pi..end_pi {
+            let vis_row = pi - start_pi;
+            let py_log = PLACES_TOP_Y + vis_row as f32 * PLACE_ROW_STEP;
             let py = oy + py_log * s;
             let active = self.mode.matches_place(&self.places[pi].kind);
             let glyph_kind = self.places[pi].glyph_kind;
@@ -1242,7 +1328,7 @@ impl AppState {
                 x: 10.0,
                 y: py_log,
                 w: SIDEBAR_W - 20.0,
-                h: 30.0,
+                h: PLACE_ROW_H,
             };
             let hovered = row_rect.contains(self.cursor_px[0], self.cursor_px[1]);
             let t = self.hover_t(100 + pi as u32, hovered);
@@ -1253,7 +1339,7 @@ impl AppState {
                     ox + 10.0 * s,
                     py,
                     sidebar_w - 20.0 * s,
-                    30.0 * s,
+                    PLACE_ROW_H * s,
                     8.0 * s,
                     srgb_rgba(0x18, 0x18, 0x1C, 1.0),
                     srgb_rgba(0x1E, 0x1E, 0x23, 1.0),
@@ -1265,7 +1351,7 @@ impl AppState {
                     ox + 10.0 * s,
                     py,
                     sidebar_w - 20.0 * s,
-                    30.0 * s,
+                    PLACE_ROW_H * s,
                     8.0 * s,
                     srgb_rgba(0x14, 0x14, 0x18, t),
                     [0.0; 4],
@@ -1311,33 +1397,48 @@ impl AppState {
 
                 if pi > 1 {
                     let ur = RectF { x: bx_up, y: py_log + 6.0, w: 16.0, h: 18.0 };
+                    let uh = ur.contains(self.cursor_px[0], self.cursor_px[1]);
                     scene.quads.push(UiQuad::glyph(
                         ox + (bx_up + 3.0) * s,
                         py + 10.0 * s,
                         10.0 * s,
                         13,
-                        srgb_rgba(0x84, 0x84, 0x8E, 0.90),
+                        if uh {
+                            srgb_rgba(0xF4, 0xF4, 0xF5, 1.0)
+                        } else {
+                            srgb_rgba(0x84, 0x84, 0x8E, 0.90)
+                        },
                     ));
                     self.hit_boxes.push((ur, HitAction::MovePlaceUp(pi)));
                 }
                 if pi + 1 < place_count {
                     let dr = RectF { x: bx_dn, y: py_log + 6.0, w: 16.0, h: 18.0 };
+                    let dh = dr.contains(self.cursor_px[0], self.cursor_px[1]);
                     scene.quads.push(UiQuad::glyph(
                         ox + (bx_dn + 3.0) * s,
                         py + 10.0 * s,
                         10.0 * s,
                         14,
-                        srgb_rgba(0x84, 0x84, 0x8E, 0.90),
+                        if dh {
+                            srgb_rgba(0xF4, 0xF4, 0xF5, 1.0)
+                        } else {
+                            srgb_rgba(0x84, 0x84, 0x8E, 0.90)
+                        },
                     ));
                     self.hit_boxes.push((dr, HitAction::MovePlaceDown(pi)));
                 }
                 let rr = RectF { x: bx_rm, y: py_log + 6.0, w: 16.0, h: 18.0 };
+                let rh = rr.contains(self.cursor_px[0], self.cursor_px[1]);
                 scene.quads.push(UiQuad::glyph(
                     ox + (bx_rm + 3.5) * s,
                     py + 10.5 * s,
                     9.0 * s,
                     8,
-                    srgb_rgba(0x84, 0x84, 0x8E, 0.90),
+                    if rh {
+                        srgb_rgba(0xEF, 0x44, 0x44, 1.0)
+                    } else {
+                        srgb_rgba(0x84, 0x84, 0x8E, 0.90)
+                    },
                 ));
                 self.hit_boxes.push((rr, HitAction::RemovePlace(pi)));
             }
@@ -1348,9 +1449,115 @@ impl AppState {
                 SIDEBAR_W - 20.0
             };
             self.hit_boxes.push((
-                RectF { x: 10.0, y: py_log, w: select_w, h: 30.0 },
+                RectF { x: 10.0, y: py_log, w: select_w, h: PLACE_ROW_H },
                 HitAction::SelectPlace(pi),
             ));
+        }
+
+        // Subtle sidebar scrollbar thumb when user pins more places than fit vertically
+        if place_count > vis_slots {
+            let track_y = PLACES_TOP_Y;
+            let track_h = (vis_slots as f32 * PLACE_ROW_STEP - 3.0).max(30.0);
+            let thumb_h = (track_h * (vis_slots as f32 / place_count as f32)).clamp(24.0, track_h);
+            let max_s = (place_count - vis_slots).max(1) as f32;
+            let frac = self.places_scroll as f32 / max_s;
+            let thumb_y = track_y + frac * (track_h - thumb_h);
+            scene.quads.push(UiQuad::squircle(
+                ox + (SIDEBAR_W - 5.0) * s,
+                oy + thumb_y * s,
+                2.5 * s,
+                thumb_h * s,
+                1.25 * s,
+                srgb_rgba(0x52, 0x52, 0x5B, 0.72),
+                [0.0; 4],
+                0.0,
+                0.0,
+            ));
+        }
+
+        // Sidebar Bottom Action Area: "+ Add Folder..." button + aligned Footer (count + "Reset")
+        {
+            let add_btn = RectF {
+                x: 10.0,
+                y: self.win_h - FOOTER_H - 34.0,
+                w: SIDEBAR_W - 20.0,
+                h: 26.0,
+            };
+            let ab_hov = add_btn.contains(self.cursor_px[0], self.cursor_px[1]);
+            let t = self.hover_t(82, ab_hov);
+            scene.quads.push(UiQuad::squircle(
+                ox + add_btn.x * s,
+                oy + add_btn.y * s,
+                add_btn.w * s,
+                add_btn.h * s,
+                7.0 * s,
+                lerp_srgb_rgba([0x18, 0x18, 0x1C], [0x22, 0x22, 0x27], t, card_a),
+                lerp_srgb_rgba([0x1E, 0x1E, 0x23], [0x2D, 0x2D, 0x34], t, 1.0),
+                1.0 * s,
+                0.0,
+            ));
+            scene.quads.push(UiQuad::glyph(
+                ox + (add_btn.x + 11.0) * s,
+                oy + (add_btn.y + 7.5) * s,
+                11.0 * s,
+                10,
+                srgb_rgba(0xF4, 0xF4, 0xF5, 0.90),
+            ));
+            scene.texts.push(UiTextRun::single_line(
+                "Add Folder...".to_owned(),
+                ox + (add_btn.x + 28.0) * s,
+                oy + (add_btn.y + 5.5) * s,
+                (add_btn.w - 36.0) * s,
+                12.0 * s,
+                15.0 * s,
+                TEXT_PRIMARY,
+            ));
+            self.hit_boxes.push((add_btn, HitAction::AddPlaceFolder(false)));
+
+            // Continuous bottom hairline matching main panel FOOTER_H
+            let sf_y = oy + h - footer_h;
+            scene.quads.push(UiQuad::squircle(
+                ox + 1.0 * s,
+                sf_y,
+                sidebar_w - 1.0 * s,
+                1.0 * s,
+                0.0,
+                srgb_rgba(pal.border[0], pal.border[1], pal.border[2], 1.0),
+                [0.0; 4],
+                0.0,
+                0.0,
+            ));
+
+            scene.texts.push(UiTextRun::single_line(
+                format!("{place_count} places"),
+                ox + 16.0 * s,
+                sf_y + 7.5 * s,
+                96.0 * s,
+                11.5 * s,
+                15.0 * s,
+                TEXT_SECONDARY,
+            ));
+
+            let rst_r = RectF {
+                x: SIDEBAR_W - 56.0,
+                y: self.win_h - FOOTER_H + 3.0,
+                w: 44.0,
+                h: FOOTER_H - 6.0,
+            };
+            let rh = rst_r.contains(self.cursor_px[0], self.cursor_px[1]);
+            scene.texts.push(
+                UiTextRun::single_line(
+                    "Reset".to_owned(),
+                    ox + rst_r.x * s,
+                    sf_y + 7.5 * s,
+                    rst_r.w * s,
+                    11.5 * s,
+                    15.0 * s,
+                    if rh { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                )
+                .right(),
+            );
+            self.hit_boxes.push((rst_r, HitAction::ResetPlacesSetting));
         }
 
         // 3. Top Header Bar (themed hairline) — Spotlight is 100% pure Search & Files (Settings lives in its own dedicated window!)
@@ -2391,8 +2598,9 @@ impl AppState {
                         )
                         .right(),
                     );
-                    let sw_gap = 6.0f32;
-                    let sw_w = (half_w - 24.0 - sw_gap * 5.0) / 6.0;
+                    let sw_gap = 4.0f32;
+                    let sw_n = SurfaceTheme::ALL.len() as f32;
+                    let sw_w = (half_w - 24.0 - sw_gap * (sw_n - 1.0)) / sw_n;
                     let sw_y = cur_y_log + 30.0;
                     for (i, theme) in SurfaceTheme::ALL.into_iter().enumerate() {
                         let sw_x = sx + 12.0 + i as f32 * (sw_w + sw_gap);
@@ -2863,6 +3071,90 @@ impl AppState {
                 TEXT_SECONDARY
             },
         ));
+    }
+}
+
+/// Normalizes a Windows folder path for case- and trailing-slash-insensitive deduplication.
+pub(crate) fn normalize_place_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let trimmed = raw.trim_end_matches('\\');
+    if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        format!("{}\\", trimmed.to_ascii_lowercase())
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+/// Inserts a folder into `places` if not already present (case-insensitive on Windows).
+/// Returns `Some(label)` when added, or `None` if a matching folder already exists.
+pub(crate) fn insert_place_folder_unique(
+    places: &mut Vec<SavedPlace>,
+    dir: PathBuf,
+) -> Option<String> {
+    let key = normalize_place_path_key(&dir);
+    if places
+        .iter()
+        .any(|p| matches!(&p.kind, PlaceKind::Folder(pb) if normalize_place_path_key(pb) == key))
+    {
+        return None;
+    }
+    let is_drive_root = dir.file_name().is_none();
+    let raw_label = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| dir.to_string_lossy().trim_end_matches(['\\', '/']).to_owned());
+    let label = raw_label.replace('|', "-");
+    let label = if label.is_empty() {
+        "Folder".to_owned()
+    } else {
+        label
+    };
+    places.push(SavedPlace {
+        label: label.clone(),
+        kind: PlaceKind::Folder(dir),
+        glyph_kind: if is_drive_root { 6 } else { 2 },
+    });
+    Some(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insert_place_folder_deduplicates_case_and_slashes() {
+        let mut places = vec![SavedPlace {
+            label: "Spotlight".to_owned(),
+            kind: PlaceKind::Spotlight,
+            glyph_kind: 0,
+        }];
+        let added = insert_place_folder_unique(&mut places, PathBuf::from(r"C:\Projects\MyApp"));
+        assert_eq!(added.as_deref(), Some("MyApp"));
+        assert_eq!(places.len(), 2);
+        assert_eq!(places[1].glyph_kind, 2);
+
+        // Same folder with different casing and trailing slash must be deduplicated
+        let dup = insert_place_folder_unique(&mut places, PathBuf::from(r"c:\projects\myapp\"));
+        assert!(dup.is_none());
+        assert_eq!(places.len(), 2);
+    }
+
+    #[test]
+    fn insert_place_drive_root_uses_drive_glyph_and_clean_label() {
+        let mut places = Vec::new();
+        let added = insert_place_folder_unique(&mut places, PathBuf::from(r"D:\"));
+        assert_eq!(added.as_deref(), Some("D:"));
+        assert_eq!(places[0].glyph_kind, 6);
+
+        let dup = insert_place_folder_unique(&mut places, PathBuf::from(r"d:"));
+        assert!(dup.is_none());
+    }
+
+    #[test]
+    fn insert_place_sanitizes_pipe_delimiter_for_persistence() {
+        let mut places = Vec::new();
+        let added = insert_place_folder_unique(&mut places, PathBuf::from(r"C:\Work|Alpha"));
+        assert_eq!(added.as_deref(), Some("Work-Alpha"));
     }
 }
 

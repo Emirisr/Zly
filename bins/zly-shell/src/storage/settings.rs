@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use super::persistence::save_settings;
 use super::theme::{
     DockStyle, GlassMode, GpuPreference, PopoverStyleMode, RimOpticsPreset, RimOpticsScope,
-    SurfaceTheme, ThemePalette,
+    SurfaceTheme, ThemePalette, TopBarOverflowStyle,
 };
 
 #[derive(Debug, Clone)]
@@ -39,6 +39,11 @@ pub struct UserSettings {
     /// SINGLE unified Theme Color applied across EVERY Zly window, Top Bar, Dock, Popovers, Menus,
     /// Notifications, AND external app DWM titlebars/borders!
     pub surface_theme: SurfaceTheme,
+    /// Optional independent theme override for Top Bar Popovers, Notifications, Desktop Right-Click
+    /// Menu, and Dock Menu (`None` = match `surface_theme`).
+    pub popover_theme: Option<SurfaceTheme>,
+    /// Customizable Desktop Right-Click Menu item visibility & custom user commands (`context_menu.txt`).
+    pub desktop_menu: DesktopMenuConfig,
     /// Mirrors `surface_theme` (kept in sync for backwards compatibility with saved configs).
     pub dock_theme: SurfaceTheme,
     /// 3-mode Dock layout: Floating Pill | Full-Width Glass Retina | Full-Width Flat Bar.
@@ -47,6 +52,12 @@ pub struct UserSettings {
     /// blends a seamless app-color-matched Liquid Glass shelf at the bottom so bright wallpaper
     /// never clashes under dark apps!
     pub dock_app_harmony: bool,
+    /// Customizable opacity (`0..=100`, default `94`) for the Adaptive App Harmony shelf:
+    /// `100` = solid matte (zero wallpaper bleed), `50` = soft wallpaper peek, `0` = shelf hidden.
+    pub dock_harmony_opacity: u8,
+    /// When `true` (H2), samples live Dual-Kawase blurred wallpaper behind the Harmony shelf when
+    /// opacity < 100%; when `false` (H1 default), uses pure clean alpha transparency.
+    pub dock_harmony_blur: bool,
     /// Bottom air gap between Dock and monitor bottom edge in logical px (`0..=40`, default `2`).
     pub dock_bottom_gap: u8,
     /// Horizontal gap between Dock icons in logical px (`0..=28`, default `8`).
@@ -73,8 +84,14 @@ pub struct UserSettings {
     pub reserve_dock_work_area: bool,
     /// Lowercase labels/paths of pinned Dock apps hidden/removed by the user.
     pub hidden_pinned_apps: Vec<String>,
+    /// Custom user-defined ordering of pinned Dock items (`stable_id` keys persisted across restarts).
+    pub dock_pinned_order: Vec<String>,
     /// Dedicated calm Top Menu Bar glass translucency (`0..=100`, default `24`).
     pub topbar_glass_percent: u8,
+    /// Presentation style when Top Bar modules overflow horizontal space (`TrayGrid` | `DropdownList` | `InlinePager`).
+    pub topbar_overflow_style: TopBarOverflowStyle,
+    /// Global default for custom Top Bar shortcut pills: `true` = compact icon-only, `false` = icon + label.
+    pub topbar_shortcuts_icon_only: bool,
     pub show_topbar_battery: bool,
     pub show_topbar_date: bool,
     /// Modular Top Bar widgets (ALL individually customizable in Zly Settings!):
@@ -193,9 +210,13 @@ impl Default for UserSettings {
             rim_specular_pct: 72,
             rim_depth_pct: 22,
             surface_theme: SurfaceTheme::AegisCarbon,
+            popover_theme: None,
+            desktop_menu: DesktopMenuConfig::default(),
             dock_theme: SurfaceTheme::AegisCarbon,
             dock_style: DockStyle::FloatingPill,
             dock_app_harmony: true,
+            dock_harmony_opacity: 94,
+            dock_harmony_blur: false,
             dock_bottom_gap: 2,
             dock_icon_spacing: 8,
             dock_capsule_height: 54,
@@ -211,7 +232,10 @@ impl Default for UserSettings {
             // invisible full-width horizontal wall! Full-Width modes automatically reserve exact bar height!
             reserve_dock_work_area: false,
             hidden_pinned_apps: Vec::new(),
+            dock_pinned_order: Vec::new(),
             topbar_glass_percent: 24,
+            topbar_overflow_style: TopBarOverflowStyle::TrayGrid,
+            topbar_shortcuts_icon_only: false,
             show_topbar_battery: true,
             show_topbar_date: true,
             show_topbar_health: true,
@@ -411,6 +435,108 @@ impl UserSettings {
     pub fn palette(&self) -> ThemePalette {
         self.surface_theme.palette()
     }
+
+    #[inline]
+    pub fn popover_palette(&self) -> ThemePalette {
+        self.popover_theme.unwrap_or(self.surface_theme).palette()
+    }
+}
+
+/// Where a custom user-defined Desktop Right-Click Menu item appears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextMenuScope {
+    EmptyDesktop = 0,
+    FileOrFolder = 1,
+    Both = 2,
+}
+
+impl ContextMenuScope {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::FileOrFolder,
+            2 => Self::Both,
+            _ => Self::EmptyDesktop,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn cycle_next(self) -> Self {
+        match self {
+            Self::EmptyDesktop => Self::FileOrFolder,
+            Self::FileOrFolder => Self::Both,
+            Self::Both => Self::EmptyDesktop,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::EmptyDesktop => "Desktop",
+            Self::FileOrFolder => "Files",
+            Self::Both => "Both",
+        }
+    }
+
+    #[inline]
+    pub fn matches_empty(self) -> bool {
+        matches!(self, Self::EmptyDesktop | Self::Both)
+    }
+
+    #[inline]
+    pub fn matches_item(self) -> bool {
+        matches!(self, Self::FileOrFolder | Self::Both)
+    }
+}
+
+/// Custom user-added Desktop Right-Click Menu action (executable, script, folder, or file).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomContextMenuItem {
+    pub label: String,
+    pub command: String,
+    pub args: String,
+    pub scope: ContextMenuScope,
+}
+
+/// Full customization config for Zly's Liquid Glass Desktop Right-Click Menu (`context_menu.txt`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopMenuConfig {
+    pub show_new_folder: bool,
+    pub show_new_text_file: bool,
+    pub show_spotlight: bool,
+    pub show_terminal: bool,
+    pub show_desktop_folder: bool,
+    pub show_cycle_glass: bool,
+    pub show_zly_settings: bool,
+    pub show_personalize: bool,
+    pub show_refresh: bool,
+    pub show_item_terminal: bool,
+    pub show_item_reveal: bool,
+    pub show_item_copy_path: bool,
+    pub show_item_properties: bool,
+    pub custom_items: Vec<CustomContextMenuItem>,
+}
+
+impl Default for DesktopMenuConfig {
+    fn default() -> Self {
+        Self {
+            show_new_folder: true,
+            show_new_text_file: true,
+            show_spotlight: true,
+            show_terminal: true,
+            show_desktop_folder: true,
+            show_cycle_glass: true,
+            show_zly_settings: true,
+            show_personalize: true,
+            show_refresh: true,
+            show_item_terminal: true,
+            show_item_reveal: true,
+            show_item_copy_path: true,
+            show_item_properties: true,
+            custom_items: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -428,11 +554,75 @@ pub struct SavedPlace {
 }
 
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustomAppSlot {
     pub show_in_topbar: bool,
     pub label: String,
     pub command: String,
+    /// Optional user-selected custom logo image/icon path (PNG/JPG/WEBP/BMP/ICO/EXE).
+    /// When `None`, Zly automatically extracts the native file/exe/folder icon or website favicon!
+    pub custom_icon: Option<String>,
+    /// Optional per-shortcut override for Top Bar icon-only display:
+    /// `None` inherits `settings.topbar_shortcuts_icon_only`, `Some(true)` = icon only, `Some(false)` = icon + label.
+    pub icon_only: Option<bool>,
+}
+
+impl CustomAppSlot {
+    /// Returns whether this shortcut should render as a compact icon-only button on the Top Bar.
+    #[inline]
+    pub fn effective_icon_only(&self, global_icon_only: bool) -> bool {
+        self.icon_only.unwrap_or(global_icon_only)
+    }
+
+    /// Returns the active icon lookup key for `GlassRenderer` / `AsyncIconLoader`:
+    /// user's manual custom logo override takes priority over auto-resolved `command` icon/favicon!
+    pub fn effective_icon_key(&self) -> Option<String> {
+        if let Some(ref custom) = self.custom_icon {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        let cmd = self.command.trim();
+        if cmd.is_empty() {
+            None
+        } else {
+            Some(cmd.to_owned())
+        }
+    }
+}
+
+/// Detects whether a shortcut target looks like a web URL or bare domain (e.g. `youtube.com`, `https://github.com`).
+/// Returns `Some(normalized_url)` with `https://` prefix if it's a web URL, else `None`.
+pub fn detect_web_url(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() || t.contains(' ') {
+        return None;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Some(t.to_owned());
+    }
+    if lower.starts_with("www.") {
+        return Some(format!("https://{t}"));
+    }
+    // Bare domain like `github.com`, `youtube.com/watch?...` — never confuse with `.exe`/`.lnk`/local paths!
+    if !t.contains('\\') && !t.contains(':') && !std::path::Path::new(t).exists() {
+        let host = t.split('/').next().unwrap_or("");
+        if let Some((_, tld)) = host.rsplit_once('.')
+            && tld.len() >= 2
+            && tld.len() <= 8
+            && tld.chars().all(|c| c.is_ascii_alphabetic())
+            && !matches!(
+                tld.to_ascii_lowercase().as_str(),
+                "exe" | "lnk" | "bat" | "cmd" | "msi" | "ps1" | "txt" | "pdf" | "png" | "jpg"
+                    | "jpeg" | "ico" | "webp" | "zip" | "rar" | "dll" | "rs" | "py" | "js" | "ts"
+            )
+        {
+            return Some(format!("https://{t}"));
+        }
+    }
+    None
 }
 
 pub const APP_SLOT_PRESETS: [(&str, &str); 10] = [
@@ -450,15 +640,14 @@ pub const APP_SLOT_PRESETS: [(&str, &str); 10] = [
 
 pub fn default_app_slots() -> Vec<CustomAppSlot> {
     vec![
-        CustomAppSlot { show_in_topbar: false, label: "Terminal".into(), command: "wt.exe".into() },
-        CustomAppSlot { show_in_topbar: false, label: "CMD".into(), command: "cmd.exe".into() },
-        CustomAppSlot { show_in_topbar: false, label: "Explorer".into(), command: "explorer.exe".into() },
-        CustomAppSlot { show_in_topbar: false, label: "Task Mgr".into(), command: "taskmgr.exe".into() },
-        CustomAppSlot { show_in_topbar: false, label: "Calc".into(), command: "calc.exe".into() },
-        CustomAppSlot { show_in_topbar: false, label: "Notepad".into(), command: "notepad.exe".into() },
+        CustomAppSlot { show_in_topbar: false, label: "Terminal".into(), command: "wt.exe".into(), custom_icon: None, icon_only: None },
+        CustomAppSlot { show_in_topbar: false, label: "CMD".into(), command: "cmd.exe".into(), custom_icon: None, icon_only: None },
+        CustomAppSlot { show_in_topbar: false, label: "Explorer".into(), command: "explorer.exe".into(), custom_icon: None, icon_only: None },
+        CustomAppSlot { show_in_topbar: false, label: "Task Mgr".into(), command: "taskmgr.exe".into(), custom_icon: None, icon_only: None },
+        CustomAppSlot { show_in_topbar: false, label: "Calc".into(), command: "calc.exe".into(), custom_icon: None, icon_only: None },
+        CustomAppSlot { show_in_topbar: false, label: "Notepad".into(), command: "notepad.exe".into(), custom_icon: None, icon_only: None },
     ]
 }
-
 
 pub fn cycle_app_slot_preset(slot: &mut CustomAppSlot) {
     let cur = APP_SLOT_PRESETS
@@ -468,6 +657,7 @@ pub fn cycle_app_slot_preset(slot: &mut CustomAppSlot) {
     let (lbl, cmd) = APP_SLOT_PRESETS[(cur + 1) % APP_SLOT_PRESETS.len()];
     slot.label = lbl.to_owned();
     slot.command = cmd.to_owned();
+    slot.custom_icon = None;
 }
 
 
@@ -574,5 +764,51 @@ mod tests {
         assert_eq!(s.popover_style, PopoverStyleMode::Monolith);
         assert_eq!(PopoverStyleMode::from_u8(1), PopoverStyleMode::FlatCards);
         assert_eq!(PopoverStyleMode::from_u8(0), PopoverStyleMode::Monolith);
+    }
+
+    #[test]
+    fn ultra_dark_themes_and_independent_popover_theme_work() {
+        assert_eq!(SurfaceTheme::ALL.len(), 10);
+        assert_eq!(SurfaceTheme::from_u8(8), SurfaceTheme::VoidOled);
+        assert_eq!(SurfaceTheme::from_u8(9), SurfaceTheme::PitchCarbon);
+        assert_eq!(SurfaceTheme::VoidOled.palette().canvas, [0, 0, 0]);
+        assert!(SurfaceTheme::PitchCarbon.palette().surface[0] < SurfaceTheme::AegisCarbon.palette().surface[0]);
+
+        let mut s = UserSettings::default();
+        assert_eq!(s.popover_palette().surface, s.palette().surface);
+        s.popover_theme = Some(SurfaceTheme::VoidOled);
+        assert_eq!(s.popover_palette().canvas, [0, 0, 0]);
+        assert_ne!(s.popover_palette().surface, s.palette().surface);
+    }
+
+    #[test]
+    fn url_detection_and_custom_slot_icon_priority_work() {
+        assert_eq!(
+            detect_web_url("https://github.com/Emirisr"),
+            Some("https://github.com/Emirisr".to_owned())
+        );
+        assert_eq!(
+            detect_web_url("youtube.com"),
+            Some("https://youtube.com".to_owned())
+        );
+        assert_eq!(detect_web_url("wt.exe"), None);
+        assert_eq!(detect_web_url(r"C:\Tools\app.exe"), None);
+
+        let mut sl = CustomAppSlot {
+            show_in_topbar: true,
+            label: "GitHub".into(),
+            command: "github.com".into(),
+            custom_icon: None,
+            icon_only: None,
+        };
+        assert_eq!(sl.effective_icon_key().as_deref(), Some("github.com"));
+        assert!(!sl.effective_icon_only(false));
+        assert!(sl.effective_icon_only(true));
+        sl.icon_only = Some(true);
+        assert!(sl.effective_icon_only(false));
+        sl.icon_only = Some(false);
+        assert!(!sl.effective_icon_only(true));
+        sl.custom_icon = Some(r"C:\icons\gh.png".into());
+        assert_eq!(sl.effective_icon_key().as_deref(), Some(r"C:\icons\gh.png"));
     }
 }

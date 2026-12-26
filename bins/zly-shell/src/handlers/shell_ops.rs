@@ -106,6 +106,7 @@ impl ZlyApp {
             &self.power_menu,
             &self.fps_pop,
             &self.clip_pop,
+            &self.overflow_pop,
         ] {
             if let Some(w) = opt {
                 out.push(w.hwnd_raw);
@@ -131,6 +132,7 @@ impl ZlyApp {
         self.power_menu_dirty = true;
         self.fps_pop_dirty = true;
         self.clip_pop_dirty = true;
+        self.overflow_pop_dirty = true;
         for opt in [
             &self.spotlight,
             &self.topbar,
@@ -147,6 +149,7 @@ impl ZlyApp {
             &self.power_menu,
             &self.fps_pop,
             &self.clip_pop,
+            &self.overflow_pop,
         ] {
             if let Some(w) = opt
                 && w.visible
@@ -194,13 +197,22 @@ impl ZlyApp {
         if let Some(w) = &mut self.clip_pop {
             w.set_shown(false);
         }
+        if let Some(w) = &mut self.overflow_pop {
+            w.set_shown(false);
+        }
+        if self.topbar_state.overflow_open {
+            self.topbar_state.overflow_open = false;
+            self.topbar_dirty = true;
+        }
         if self.notif_state.drawer_open {
             self.notif_state.close_drawer();
-            if let Some(nw) = &mut self.notif
-                && !self.notif_state.should_be_visible()
-            {
-                nw.set_shown(false);
+            if let Some(nw) = &mut self.notif {
+                Win32Shell::set_overlay_no_activate(nw.hwnd_raw, true);
+                if !self.notif_state.should_be_visible() {
+                    nw.set_shown_no_activate(false);
+                }
             }
+            self.sync_notif_hit_region();
         }
     }
 
@@ -210,22 +222,37 @@ impl ZlyApp {
             Win32Shell::is_recycle_bin_hidden(),
             Win32Shell::is_launch_at_startup_enabled(),
         );
-        self.settings_win_scale.snap_to(0.95);
-        self.settings_win_scale.set_target(1.0);
-        self.settings_win_opacity.snap_to(0.0);
-        self.settings_win_opacity.set_target(1.0);
+        let was_visible = self.settings_win.as_ref().is_some_and(|w| w.visible);
+        if !was_visible {
+            self.settings_win_scale.snap_to(0.95);
+            self.settings_win_scale.set_target(1.0);
+            self.settings_win_opacity.snap_to(0.0);
+            self.settings_win_opacity.set_target(1.0);
+        }
         self.settings_win_dirty = true;
         if let Some(sw) = &mut self.settings_win {
             sw.set_shown(true);
+            Win32Shell::restore_and_focus_window(sw.hwnd_raw);
             sw.window.focus_window();
             sw.window.request_redraw();
+            self.dock_state.settings_running = Some((sw.hwnd_raw, true));
         }
+        self.sync_settings_dock_presence();
         self.sync_backdrop_exclude_rects();
     }
 
     pub(crate) fn toggle_settings_window(&mut self) {
         let vis = self.settings_win.as_ref().is_some_and(|w| w.visible);
+        let sw_hwnd = self.settings_win.as_ref().map(|w| w.hwnd_raw).unwrap_or(0);
         if vis {
+            // Z2: If Settings is open behind Chrome/another app, bring it to the foreground
+            // instead of hiding it! Only close when it is already the active foreground window.
+            let is_fg = Win32Shell::foreground_hwnd_raw() == sw_hwnd
+                || self.last_fg_hwnd == sw_hwnd;
+            if !is_fg {
+                self.show_settings_window();
+                return;
+            }
             self.settings_win_state.recording_hotkey = None;
             self.chord_engine.set_recording(false);
             if let Some(sw) = &mut self.settings_win {
@@ -233,9 +260,28 @@ impl ZlyApp {
             }
             self.settings_win_state.dragging_slider = None;
             self.settings_win_state.dragging_window_offset = None;
+            self.dock_state.settings_running = None;
+            self.sync_settings_dock_presence();
             self.sync_backdrop_exclude_rects();
         } else {
             self.show_settings_window();
+        }
+    }
+
+    /// Refreshes Dock running items immediately when Zly Settings opens/closes so the Dock
+    /// triggers its smooth D1 enter/exit animation without waiting 450ms!
+    pub(crate) fn sync_settings_dock_presence(&mut self) {
+        if self.state.settings.show_dock && !self.dock_state.is_dragging() {
+            let hwnds = self.all_zly_hwnds();
+            let running = Win32Shell::list_running_apps(&hwnds);
+            self.dock_state
+                .sync_running_apps(&running, &self.state.settings);
+            self.dock_dirty = true;
+            if let Some(dk) = &self.dock
+                && dk.visible
+            {
+                dk.window.request_redraw();
+            }
         }
     }
 
@@ -437,12 +483,13 @@ impl ZlyApp {
         if commit && let Some(col) = pick_color_under_cursor() {
             let _ = Win32Platform::copy_text_to_clipboard(&col.hex);
             let _ = self.clipboard_history.poll();
-            self.push_zly_notification(CapturedNotification {
-                app_name: "Color Picker".to_owned(),
-                title: format!("Copied {}", col.hex),
-                body: format!("{}  ·  {}", col.rgb_str, col.hsl_str),
-                icon_key: None,
-            });
+            self.push_zly_notification(CapturedNotification::local(
+                "Color Picker",
+                format!("Copied {}", col.hex),
+                format!("{}  ·  {}", col.rgb_str, col.hsl_str),
+                None,
+                None,
+            ));
         }
     }
 
@@ -479,21 +526,21 @@ impl ZlyApp {
         let Some(slot) = self.app_slots.get(idx) else {
             return;
         };
-        let cmd = slot.command.trim();
-        if cmd.is_empty() {
+        let raw_cmd = slot.command.trim().to_owned();
+        if raw_cmd.is_empty() {
             return;
         }
-        if cmd.contains(':') && !cmd.contains('\\') {
-            let _ = std::process::Command::new("cmd.exe")
-                .args(["/C", "start", "", cmd])
-                .spawn();
-        } else {
-            let _ = std::process::Command::new(cmd).spawn().or_else(|_| {
-                std::process::Command::new("cmd.exe")
-                    .args(["/C", "start", "", cmd])
-                    .spawn()
-            });
-        }
+        let launch_target = crate::storage::detect_web_url(&raw_cmd).unwrap_or(raw_cmd);
+        std::thread::spawn(move || {
+            Win32Platform::init_com_thread();
+            if Win32Platform.open_path(Path::new(&launch_target)).is_err() {
+                let _ = std::process::Command::new(&launch_target).spawn().or_else(|_| {
+                    std::process::Command::new("cmd.exe")
+                        .args(["/C", "start", "", &launch_target])
+                        .spawn()
+                });
+            }
+        });
     }
 
     pub(crate) fn adjust_volume_step(&mut self, delta_sign: i8) {
@@ -521,7 +568,7 @@ impl ZlyApp {
     }
 
     pub(crate) fn toggle_screen_recorder(&mut self) {
-        let (active, status) = self.recorder.toggle_with_config(
+        let (active, status, saved_path) = self.recorder.toggle_with_config(
             self.state.settings.recorder_fps,
             self.state.settings.recorder_quality,
             self.state.settings.recorder_cursor,
@@ -535,16 +582,18 @@ impl ZlyApp {
             tb.window.request_redraw();
         }
         if self.state.settings.enable_zly_notifications {
-            self.push_zly_notification(CapturedNotification {
-                app_name: "Zly Recorder".to_owned(),
-                title: if active {
-                    "Screen Recording Started".to_owned()
+            let launch_arg = saved_path.map(|p| p.to_string_lossy().into_owned());
+            self.push_zly_notification(CapturedNotification::local(
+                "Zly Recorder",
+                if active {
+                    "Screen Recording Started"
                 } else {
-                    "Screen Recording Saved".to_owned()
+                    "Screen Recording Saved"
                 },
-                body: status,
-                icon_key: None,
-            });
+                status,
+                None,
+                launch_arg,
+            ));
         }
     }
 
@@ -586,6 +635,45 @@ impl ZlyApp {
         self.sync_backdrop_exclude_rects();
     }
 
+    pub(crate) fn toggle_overflow_popover(&mut self, anchor_x_log: f32) {
+        let was_open = self.overflow_pop.as_ref().is_some_and(|w| w.visible);
+        self.close_all_top_popovers();
+        if !was_open && !self.topbar_state.overflow_items.is_empty() {
+            self.overflow_pop_state.items = self.topbar_state.overflow_items.clone();
+            let (want_w, want_h) = self
+                .overflow_pop_state
+                .preferred_size_log(self.state.settings.topbar_overflow_style);
+            Self::sync_popover_bounds(&self.gpu_core, &mut self.overflow_pop, want_w, want_h, None);
+            let metrics = Win32Shell::primary_monitor_metrics();
+            if let Some(ov) = &mut self.overflow_pop {
+                let sf = (ov.window.scale_factor() as f32).max(1.0);
+                let tb_h = (TOPBAR_H_LOGICAL * sf).round() as i32;
+                let ow = ov.size_phys[0] as i32;
+                let edge_pad = (8.0 * sf).round() as i32;
+                // Center popover cleanly under the `⌄` chevron button!
+                let anchor_center_px =
+                    metrics.mon_x + ((anchor_x_log + 13.0) * sf).round() as i32;
+                let max_x = (metrics.mon_x + metrics.mon_w as i32 - ow - edge_pad)
+                    .max(metrics.mon_x + edge_pad);
+                let px = (anchor_center_px - ow / 2).clamp(metrics.mon_x + edge_pad, max_x);
+                let py = metrics.mon_y + tb_h + (6.0 * sf).round() as i32;
+                ov.window.set_outer_position(PhysicalPosition::new(px, py));
+                ov.pos_phys = [px, py];
+                self.overflow_pop_scale.snap_to(0.94);
+                self.overflow_pop_scale.set_target(1.0);
+                self.overflow_pop_opacity.snap_to(0.0);
+                self.overflow_pop_opacity.set_target(1.0);
+                self.overflow_pop_dirty = true;
+                self.topbar_state.overflow_open = true;
+                self.topbar_dirty = true;
+                ov.set_shown(true);
+                ov.window.focus_window();
+                ov.window.request_redraw();
+            }
+        }
+        self.sync_backdrop_exclude_rects();
+    }
+
     /// Publishes all visible Zly window rectangles to `LiveBackdropWorker` so it cleanly
     /// inpaints them from surrounding live screen + wallpaper (ZERO mirror feedback AND
     /// ZERO `WDA_EXCLUDEFROMCAPTURE`, keeping Zly 100% visible in screenshots & recordings!).
@@ -607,6 +695,7 @@ impl ZlyApp {
             &self.power_menu,
             &self.fps_pop,
             &self.clip_pop,
+            &self.overflow_pop,
         ] {
             if let Some(w) = opt
                 && w.visible
@@ -742,6 +831,16 @@ impl ZlyApp {
         self.last_desktop_rclick_phys = [px, py];
         let target = Win32Shell::inspect_desktop_item_at(px, py);
         self.desktop_menu_state.set_target(target);
+        let want_h_log = self
+            .desktop_menu_state
+            .preferred_height_log(&self.state.settings);
+        Self::sync_popover_bounds(
+            &self.gpu_core,
+            &mut self.desktop_menu,
+            CTX_MENU_W_LOGICAL,
+            want_h_log,
+            None,
+        );
 
         let metrics = Win32Shell::primary_monitor_metrics();
         if let Some(dm) = &mut self.desktop_menu {
@@ -775,7 +874,29 @@ impl ZlyApp {
         self.sync_backdrop_exclude_rects();
     }
 
+    /// State-cached `SetWindowRgn` update for `Zly Notifications` (N1):
+    /// Only invokes Win32 `SetWindowRgn` when the bounding box ACTUALLY changes (drops ~107 calls/s -> ~1-3 total!).
+    pub(crate) fn sync_notif_hit_region(&mut self) {
+        let Some(nw) = &self.notif else {
+            return;
+        };
+        let sf = nw.window.scale_factor() as f32;
+        let desired = self.notif_state.hit_region_phys(sf, &self.state.settings);
+        if self.notif_hit_region != Some(desired) {
+            Win32Shell::set_window_hit_region(nw.hwnd_raw, desired);
+            self.notif_hit_region = Some(desired);
+            self.bench_rgn_calls += 1;
+        }
+    }
+
     pub(crate) fn push_zly_notification(&mut self, notif: CapturedNotification) {
+        let t_push = Instant::now();
+        let fg_before = if crate::diag::is_enabled() {
+            Win32Shell::foreground_hwnd_raw()
+        } else {
+            0
+        };
+        let old_notif_sz = self.notif.as_ref().map(|n| n.size_phys);
         let time_label = if self.topbar_state.status.time_str.is_empty() {
             Win32Shell::system_status().time_str
         } else {
@@ -792,16 +913,36 @@ impl ZlyApp {
             self.topbar_state.unread_notifs = self.notif_state.unread_count;
             self.topbar_dirty = true;
             self.notif_dirty = true;
-            let want_h = self.notif_state.preferred_window_height_log(&self.state.settings);
-            Self::sync_popover_bounds(&self.gpu_core, &mut self.notif, NOTIF_W_LOGICAL, want_h, Some(0.0));
+            // N1: Fixed full-ceiling swapchain -> ZERO swapchain resizes, ZERO focus steals!
+            self.sync_notif_hit_region();
+            let resized = self.notif.as_ref().map(|n| n.size_phys) != old_notif_sz;
+            if resized {
+                self.bench_swapchain_resizes += 1;
+            }
             if let Some(nw) = &mut self.notif {
-                let sf = nw.window.scale_factor() as f32;
-                Win32Shell::set_window_hit_region(
-                    nw.hwnd_raw,
-                    self.notif_state.hit_region_phys(sf, &self.state.settings),
-                );
-                nw.set_shown(true);
+                if self.notif_state.drawer_open {
+                    nw.set_shown(true);
+                } else {
+                    Win32Shell::set_overlay_no_activate(nw.hwnd_raw, true);
+                    nw.set_shown_no_activate(true);
+                }
                 nw.window.request_redraw();
+            }
+            if crate::diag::is_enabled() {
+                let fg_after = Win32Shell::foreground_hwnd_raw();
+                let notif_hwnd = self.notif.as_ref().map(|n| n.hwnd_raw).unwrap_or(0);
+                let focus_stolen = fg_after != fg_before && fg_after == notif_hwnd;
+                if focus_stolen {
+                    self.bench_focus_steals += 1;
+                }
+                crate::diag::log(
+                    "NOTIF_T2_PUSH",
+                    &format!(
+                        "push_ms={:.3} resized={resized} fg_before={fg_before} fg_after={fg_after} notif_hwnd={notif_hwnd} focus_stolen={focus_stolen} active_banners={}",
+                        t_push.elapsed().as_secs_f64() * 1000.0,
+                        self.notif_state.items.len()
+                    ),
+                );
             }
         } else {
             self.topbar_state.unread_notifs = self.notif_state.unread_count;
@@ -814,33 +955,25 @@ impl ZlyApp {
         self.close_all_top_popovers();
         if was_open {
             self.notif_dirty = true;
-            let want_h = self.notif_state.preferred_window_height_log(&self.state.settings);
-            Self::sync_popover_bounds(&self.gpu_core, &mut self.notif, NOTIF_W_LOGICAL, want_h, Some(0.0));
             if let Some(nw) = &mut self.notif {
-                let sf = nw.window.scale_factor() as f32;
-                Win32Shell::set_window_hit_region(
-                    nw.hwnd_raw,
-                    self.notif_state.hit_region_phys(sf, &self.state.settings),
-                );
+                Win32Shell::set_overlay_no_activate(nw.hwnd_raw, true);
                 if !self.notif_state.should_be_visible() {
-                    nw.set_shown(false);
+                    nw.set_shown_no_activate(false);
                 } else {
                     nw.window.request_redraw();
                 }
             }
+            self.sync_notif_hit_region();
         } else {
             self.notif_state.open_drawer();
             self.topbar_state.unread_notifs = 0;
             self.topbar_dirty = true;
             self.notif_dirty = true;
-            let want_h = self.notif_state.preferred_window_height_log(&self.state.settings);
-            Self::sync_popover_bounds(&self.gpu_core, &mut self.notif, NOTIF_W_LOGICAL, want_h, Some(0.0));
+            self.sync_notif_hit_region();
             if let Some(nw) = &mut self.notif {
-                let sf = nw.window.scale_factor() as f32;
-                Win32Shell::set_window_hit_region(
-                    nw.hwnd_raw,
-                    self.notif_state.hit_region_phys(sf, &self.state.settings),
-                );
+                // Intentionally allow focus ONLY while Notification Center drawer is open
+                // so Esc and click-outside (`Focused(false)`) dismiss cleanly!
+                Win32Shell::set_overlay_no_activate(nw.hwnd_raw, false);
                 nw.set_shown(true);
                 nw.window.focus_window();
                 nw.window.request_redraw();
@@ -901,6 +1034,10 @@ impl ZlyApp {
     }
 
     pub(crate) fn quit_shell(&mut self, event_loop: &ActiveEventLoop) {
+        if self.is_quitting {
+            return;
+        }
+        self.is_quitting = true;
         crate::diag::log_desktop_checkpoint("QUIT_BEFORE_CLEANUP");
         // 2A: Always restore the TRUE pre-Zly `startup_desktop_icons` baseline (NOT the
         // work-area-shifted positions while Zly's TopBar/Bottom AppBar were active!).
@@ -965,15 +1102,25 @@ impl ZlyApp {
         if let Some(w) = &mut self.clip_pop {
             w.set_shown(false);
         }
+        if let Some(w) = &mut self.overflow_pop {
+            w.set_shown(false);
+        }
+        if self.topbar_state.overflow_open {
+            self.topbar_state.overflow_open = false;
+            self.topbar_dirty = true;
+        }
         Win32Extras::set_caffeine(false);
         let hwnds = self.all_zly_hwnds();
         Win32Shell::reset_macos_dwm_style_on_apps(&hwnds);
+        // Restore work area BEFORE native taskbar so Explorer's `SW_SHOW -> ABM_SETSTATE -> StuckRects3`
+        // sequence owns the final authoritative work area matching the user's true taskbar preference!
+        self.guard.restore_work_area_now();
+        crate::diag::log_desktop_checkpoint("QUIT_AFTER_RESTORE_WORKAREA");
         self.guard.restore_taskbar_now();
         crate::diag::log_desktop_checkpoint("QUIT_AFTER_RESTORE_TASKBAR");
         self.guard.restore_win_arranging_now();
         self.guard.restore_windows_toasts_now();
-        self.guard.restore_work_area_now();
-        crate::diag::log_desktop_checkpoint("QUIT_AFTER_RESTORE_WORKAREA");
+        self.guard.restore_min_animate_now();
         // 2A: Quiescence-verified restore (waits until Explorer proves 3 consecutive 0-drift checks, max 650ms).
         if !quit_desktop_icons.is_empty() {
             let (total_restored, checks) =
@@ -1198,8 +1345,8 @@ impl ZlyApp {
             }
             self.sync_desktop_work_area();
         } else {
-            self.guard.restore_taskbar_now();
             self.guard.restore_work_area_now();
+            self.guard.restore_taskbar_now();
             if self.state.settings.show_topbar
                 && let Some(tb) = &mut self.topbar
             {

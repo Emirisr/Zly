@@ -28,7 +28,7 @@ use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, I
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{
-    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_SZ, RegCloseKey,
+    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_SZ, RegCloseKey,
     RegCreateKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -56,11 +56,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ANIMATIONINFO, CallNextHookEx, EVENT_SYSTEM_MINIMIZESTART, EnumWindows, FindWindowExW,
     FindWindowW, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW,
     GetForegroundWindow, GetMessageW, GetParent, GetWindowLongW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, HHOOK, HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, MSG,
+    GetWindowThreadProcessId, HHOOK, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, MSG,
     MSLLHOOKSTRUCT, PostMessageW, PostThreadMessageW, SPI_GETANIMATION, SPI_SETANIMATION,
     SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
     SW_SHOWNA, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow,
     SetWindowLongW, SetWindowPos, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
     UnhookWindowsHookEx, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE,
     WM_COMMAND, WM_HOTKEY, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WS_CAPTION,
@@ -103,6 +103,94 @@ impl Win32Shell {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
 
+            Self::apply_frameless_dwm_chrome(hwnd);
+        }
+    }
+
+    /// Toggles `WS_EX_NOACTIVATE` on an overlay HWND without disturbing Z-order or focus.
+    /// Used by `Zly Notifications` so floating banners NEVER steal focus (`no_activate = true`),
+    /// while intentionally opening Notification Center allows clean `Esc` / click-outside focus.
+    pub fn set_overlay_no_activate(hwnd_raw: isize, no_activate: bool) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_raw as *mut _);
+        unsafe {
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            let new_ex = if no_activate {
+                ex | (WS_EX_NOACTIVATE.0 as i32)
+            } else {
+                ex & !(WS_EX_NOACTIVATE.0 as i32)
+            };
+            if new_ex != ex {
+                let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+
+    /// Shows a topmost overlay window strictly WITHOUT activating it or stealing OS foreground
+    /// focus from Settings sliders, browsers, IDEs, or fullscreen apps (`SW_SHOWNA`).
+    pub fn show_window_no_activate(hwnd_raw: isize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        crate::Win32Platform::uncloak_window(hwnd_raw);
+        let hwnd = HWND(hwnd_raw as *mut _);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+
+    /// Configures a normal non-topmost Zly app window (e.g. Zly Settings — Z2):
+    /// - Uses `HWND_NOTOPMOST` so Chrome, Antigravity, or any other app naturally opens IN FRONT!
+    /// - Uses `WS_EX_APPWINDOW` (removing `WS_EX_TOOLWINDOW`) so it appears cleanly in `Alt+Tab`.
+    /// - Applies the exact same frameless, shadowless DWM chrome as Zly shell surfaces.
+    pub fn configure_normal_app_window(hwnd_raw: isize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_raw as *mut _);
+        unsafe {
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            let new_ex = (ex | (WS_EX_APPWINDOW.0 as i32))
+                & !(WS_EX_TOOLWINDOW.0 as i32)
+                & !(WS_EX_NOACTIVATE.0 as i32);
+            let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex);
+
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+
+            Self::apply_frameless_dwm_chrome(hwnd);
+        }
+    }
+
+    unsafe fn apply_frameless_dwm_chrome(hwnd: HWND) {
+        unsafe {
             let dark: BOOL = BOOL(1);
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -241,12 +329,124 @@ impl Win32Shell {
 
     /// Reads the Windows taskbar's current AppBar state (e.g. `ABS_AUTOHIDE`).
     pub fn get_taskbar_autohide() -> bool {
+        let hwnd = unsafe { FindWindowW(w!("Shell_TrayWnd"), None).unwrap_or_default() };
         let mut abd = APPBARDATA {
             cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: hwnd,
             ..Default::default()
         };
         let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) } as u32;
         (state & ABS_AUTOHIDE) != 0
+    }
+
+    /// Reads the persistent Windows 11 Taskbar auto-hide bit (`StuckRects3\Settings[8] & 0x01`).
+    pub fn get_stuck_rects_autohide() -> Option<bool> {
+        unsafe {
+            let mut hkey = windows::Win32::System::Registry::HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3"),
+                Some(0),
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            )
+            .is_err()
+            {
+                return None;
+            }
+            let mut sz: u32 = 0;
+            if RegQueryValueExW(hkey, w!("Settings"), None, None, None, Some(&mut sz)).is_err()
+                || sz < 12
+                || sz > 4096
+            {
+                let _ = RegCloseKey(hkey);
+                return None;
+            }
+            let mut buf = vec![0u8; sz as usize];
+            let ok = RegQueryValueExW(
+                hkey,
+                w!("Settings"),
+                None,
+                None,
+                Some(buf.as_mut_ptr()),
+                Some(&mut sz),
+            )
+            .is_ok();
+            let _ = RegCloseKey(hkey);
+            if ok && buf.len() > 8 {
+                Some((buf[8] & 0x01) != 0)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Synchronizes bit 0 (`0x01`) of `HKCU\...\Explorer\StuckRects3\Settings[8]` to match the
+    /// exact target `autohide` preference and broadcasts `WM_SETTINGCHANGE("TraySettings")`.
+    /// Fixes the Windows 11 24H2 issue where `ABM_SETSTATE(0)` leaves `StuckRects3[8] = 3` stuck!
+    pub fn set_stuck_rects_autohide(autohide: bool) -> bool {
+        unsafe {
+            let mut hkey = windows::Win32::System::Registry::HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3"),
+                Some(0),
+                KEY_QUERY_VALUE | KEY_SET_VALUE,
+                &mut hkey,
+            )
+            .is_err()
+            {
+                return false;
+            }
+            let mut sz: u32 = 0;
+            if RegQueryValueExW(hkey, w!("Settings"), None, None, None, Some(&mut sz)).is_err()
+                || sz < 12
+                || sz > 4096
+            {
+                let _ = RegCloseKey(hkey);
+                return false;
+            }
+            let mut buf = vec![0u8; sz as usize];
+            let read_ok = RegQueryValueExW(
+                hkey,
+                w!("Settings"),
+                None,
+                None,
+                Some(buf.as_mut_ptr()),
+                Some(&mut sz),
+            )
+            .is_ok();
+            if !read_ok || buf.len() <= 8 {
+                let _ = RegCloseKey(hkey);
+                return false;
+            }
+            let next_byte = apply_stuck_rects_autohide_bit(buf[8], autohide);
+            let mut wrote = true;
+            if next_byte != buf[8] {
+                buf[8] = next_byte;
+                wrote = RegSetValueExW(
+                    hkey,
+                    w!("Settings"),
+                    Some(0),
+                    REG_BINARY,
+                    Some(&buf),
+                )
+                .is_ok();
+            }
+            let _ = RegCloseKey(hkey);
+            if wrote {
+                let _ = SendMessageTimeoutW(
+                    HWND_BROADCAST,
+                    WM_SETTINGCHANGE,
+                    WPARAM(0),
+                    LPARAM(w!("TraySettings").as_ptr() as isize),
+                    SMTO_ABORTIFHUNG,
+                    150,
+                    None,
+                );
+            }
+            wrote
+        }
     }
 
     /// Sets Windows taskbar's `ABS_AUTOHIDE` state via official `SHAppBarMessage(ABM_SETSTATE)`.
@@ -262,6 +462,55 @@ impl Win32Shell {
         };
         unsafe {
             let _ = SHAppBarMessage(ABM_SETSTATE, &mut abd);
+        }
+    }
+
+    /// Canonical Windows 11 Taskbar restoration sequence:
+    /// 1. Shows `Shell_TrayWnd` FIRST (never send `ABM_SETSTATE` to a hidden taskbar HWND!)
+    /// 2. Restores `SHAppBarMessage(ABM_SETSTATE, orig_autohide)`
+    /// 3. Synchronizes `StuckRects3[8]` bit `0x01` + broadcasts `WM_SETTINGCHANGE("TraySettings")`
+    /// 4. Re-asserts `SW_SHOW` if `!orig_autohide` so Explorer draws the bar cleanly immediately.
+    pub fn restore_native_taskbar_state(orig_autohide: bool) {
+        Self::set_native_taskbar_visible(true);
+        Self::set_taskbar_autohide(orig_autohide);
+        let _ = Self::set_stuck_rects_autohide(orig_autohide);
+        if !orig_autohide {
+            Self::set_native_taskbar_visible(true);
+        }
+    }
+
+    /// Persists the user's true pre-Zly Taskbar auto-hide preference to `%LOCALAPPDATA%\Zly\taskbar_state_backup.txt`
+    /// so even after a hard kill / crash / power loss, Zly's next launch NEVER mistakes its own
+    /// leftover `ABS_AUTOHIDE = true` for the user's original preference!
+    pub fn write_taskbar_autohide_backup(orig_autohide: bool) {
+        let Some(path) = taskbar_state_backup_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let val = if orig_autohide { "autohide=1\n" } else { "autohide=0\n" };
+        let _ = std::fs::write(path, val);
+    }
+
+    /// Reads any persisted pre-Zly Taskbar auto-hide backup file (present after an unclean shutdown).
+    pub fn read_taskbar_autohide_backup() -> Option<bool> {
+        let path = taskbar_state_backup_path()?;
+        let content = std::fs::read_to_string(path).ok()?;
+        for line in content.lines() {
+            if let Some((k, v)) = line.split_once('=')
+                && k.trim() == "autohide"
+            {
+                return Some(v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"));
+            }
+        }
+        None
+    }
+
+    /// Removes the crash-recovery Taskbar backup file once native taskbar state is cleanly restored.
+    pub fn clear_taskbar_autohide_backup() {
+        if let Some(path) = taskbar_state_backup_path() {
+            let _ = std::fs::remove_file(path);
         }
     }
 
@@ -857,4 +1106,21 @@ impl Win32Shell {
             is_charging,
         }
     }
+}
+
+/// Sets or clears bit 0 (`0x01`, `ABS_AUTOHIDE`) of `StuckRects3\Settings[8]` while preserving
+/// all other taskbar flags (such as bit 1 `0x02` = AlwaysOnTop).
+#[inline]
+pub(super) fn apply_stuck_rects_autohide_bit(byte8: u8, autohide: bool) -> u8 {
+    if autohide {
+        byte8 | 0x01
+    } else {
+        byte8 & !0x01
+    }
+}
+
+fn taskbar_state_backup_path() -> Option<PathBuf> {
+    std::env::var("LOCALAPPDATA")
+        .ok()
+        .map(|local| PathBuf::from(local).join("Zly").join("taskbar_state_backup.txt"))
 }
