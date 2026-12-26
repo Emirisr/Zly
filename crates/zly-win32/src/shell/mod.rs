@@ -141,4 +141,13 @@ mod tests {
         let decoded = String::from_utf16_lossy(&batch);
         assert_eq!(decoded, "C:\\a.txt\0C:\\b.txt\0\0");
     }
+
+    #[test]
+    fn stuck_rects_autohide_bit_preserves_other_taskbar_flags() {
+        // Default Windows 11 AlwaysShow is 0x02; AutoHide is 0x03 (bit 0 = autohide, bit 1 = ontop)
+        assert_eq!(taskbar::apply_stuck_rects_autohide_bit(0x02, true), 0x03);
+        assert_eq!(taskbar::apply_stuck_rects_autohide_bit(0x03, false), 0x02);
+        assert_eq!(taskbar::apply_stuck_rects_autohide_bit(0x02, false), 0x02);
+        assert_eq!(taskbar::apply_stuck_rects_autohide_bit(0x03, true), 0x03);
+    }
 }

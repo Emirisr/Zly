@@ -978,12 +978,15 @@ impl ZlyApp {
         Win32Extras::set_caffeine(false);
         let hwnds = self.all_zly_hwnds();
         Win32Shell::reset_macos_dwm_style_on_apps(&hwnds);
+        // Restore work area BEFORE native taskbar so Explorer's `SW_SHOW -> ABM_SETSTATE -> StuckRects3`
+        // sequence owns the final authoritative work area matching the user's true taskbar preference!
+        self.guard.restore_work_area_now();
+        crate::diag::log_desktop_checkpoint("QUIT_AFTER_RESTORE_WORKAREA");
         self.guard.restore_taskbar_now();
         crate::diag::log_desktop_checkpoint("QUIT_AFTER_RESTORE_TASKBAR");
         self.guard.restore_win_arranging_now();
         self.guard.restore_windows_toasts_now();
-        self.guard.restore_work_area_now();
-        crate::diag::log_desktop_checkpoint("QUIT_AFTER_RESTORE_WORKAREA");
+        self.guard.restore_min_animate_now();
         // 2A: Quiescence-verified restore (waits until Explorer proves 3 consecutive 0-drift checks, max 650ms).
         if !quit_desktop_icons.is_empty() {
             let (total_restored, checks) =
@@ -1208,8 +1211,8 @@ impl ZlyApp {
             }
             self.sync_desktop_work_area();
         } else {
-            self.guard.restore_taskbar_now();
             self.guard.restore_work_area_now();
+            self.guard.restore_taskbar_now();
             if self.state.settings.show_topbar
                 && let Some(tb) = &mut self.topbar
             {
