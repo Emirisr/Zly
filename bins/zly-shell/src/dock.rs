@@ -327,6 +327,9 @@ pub struct DockState {
     /// Becomes `true` after Frame 1 renders so startup icons appear instantly while subsequent
     /// app spawns/exits glide smoothly in and out!
     has_rendered_once: bool,
+    /// Tracks Zly Settings window `(hwnd, is_focused)` while open so Settings appears cleanly in the
+    /// Dock (Z2) with smooth D1 spawn/exit and can be refocused from behind other apps!
+    pub settings_running: Option<(isize, bool)>,
     pub hit_rects: Vec<DockHitRect>,
     pinned_templates: Vec<(String, String)>,
     /// Preserves stable slot order for unpinned running apps across Z-order changes!
@@ -365,6 +368,7 @@ impl DockState {
             presence: Vec::with_capacity(24),
             exiting: Vec::with_capacity(24),
             has_rendered_once: false,
+            settings_running: None,
             hit_rects: Vec::with_capacity(24),
             pinned_templates,
             running_order: Vec::with_capacity(16),
@@ -864,14 +868,30 @@ impl DockState {
         }
 
         if settings.show_dock_settings {
+            let (sw_hwnd, sw_focused) = match self.settings_running {
+                Some((h, f)) => (Some(h), f),
+                None => (None, false),
+            };
             next.push(DockItem {
-                label: "Settings".to_owned(),
+                label: "Zly Settings".to_owned(),
                 kind: DockItemKind::Settings,
-                running_hwnd: None,
-                is_focused: false,
+                running_hwnd: sw_hwnd,
+                is_focused: sw_focused,
                 icon_key: None,
                 glyph_kind: 11,
                 is_separator_before: !next.is_empty(),
+            });
+        } else if let Some((sw_hwnd, sw_focused)) = self.settings_running {
+            // Z2: When Settings is open as a normal app window, show it cleanly in the Dock
+            // (with running dot + smooth D1 enter/exit!) so users can bring it back from behind Chrome!
+            next.push(DockItem {
+                label: "Zly Settings".to_owned(),
+                kind: DockItemKind::Settings,
+                running_hwnd: Some(sw_hwnd),
+                is_focused: sw_focused,
+                icon_key: None,
+                glyph_kind: 11,
+                is_separator_before: !added_sep && !next.is_empty(),
             });
         }
 

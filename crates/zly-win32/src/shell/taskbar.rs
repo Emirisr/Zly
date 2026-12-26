@@ -56,7 +56,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ANIMATIONINFO, CallNextHookEx, EVENT_SYSTEM_MINIMIZESTART, EnumWindows, FindWindowExW,
     FindWindowW, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW,
     GetForegroundWindow, GetMessageW, GetParent, GetWindowLongW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, HHOOK, HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, MSG,
+    GetWindowThreadProcessId, HHOOK, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, MSG,
     MSLLHOOKSTRUCT, PostMessageW, PostThreadMessageW, SPI_GETANIMATION, SPI_SETANIMATION,
     SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
     SW_SHOWNA, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
@@ -103,6 +103,42 @@ impl Win32Shell {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
 
+            Self::apply_frameless_dwm_chrome(hwnd);
+        }
+    }
+
+    /// Configures a normal non-topmost Zly app window (e.g. Zly Settings — Z2):
+    /// - Uses `HWND_NOTOPMOST` so Chrome, Antigravity, or any other app naturally opens IN FRONT!
+    /// - Uses `WS_EX_APPWINDOW` (removing `WS_EX_TOOLWINDOW`) so it appears cleanly in `Alt+Tab`.
+    /// - Applies the exact same frameless, shadowless DWM chrome as Zly shell surfaces.
+    pub fn configure_normal_app_window(hwnd_raw: isize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_raw as *mut _);
+        unsafe {
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            let new_ex = (ex | (WS_EX_APPWINDOW.0 as i32))
+                & !(WS_EX_TOOLWINDOW.0 as i32)
+                & !(WS_EX_NOACTIVATE.0 as i32);
+            let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex);
+
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+
+            Self::apply_frameless_dwm_chrome(hwnd);
+        }
+    }
+
+    unsafe fn apply_frameless_dwm_chrome(hwnd: HWND) {
+        unsafe {
             let dark: BOOL = BOOL(1);
             let _ = DwmSetWindowAttribute(
                 hwnd,

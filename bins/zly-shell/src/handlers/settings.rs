@@ -386,9 +386,14 @@ impl ZlyApp {
                             self.settings_win_state.recording_hotkey = None;
                             self.settings_win_state.recording_preview = None;
                             self.chord_engine.set_recording(false);
+                            self.settings_win_state.dragging_slider = None;
+                            self.settings_win_state.dragging_window_offset = None;
                             if let Some(sw) = &mut self.settings_win {
                                 sw.set_shown(false);
                             }
+                            self.dock_state.settings_running = None;
+                            self.sync_settings_dock_presence();
+                            self.sync_backdrop_exclude_rects();
                         }
                         SettingsWinAction::NavBack => {
                             if self.settings_win_state.go_back() {
@@ -1459,6 +1464,11 @@ impl ZlyApp {
                         self.settings_win_dirty = true;
                     } else if let Some(sw) = &mut self.settings_win {
                         sw.set_shown(false);
+                        self.settings_win_state.dragging_slider = None;
+                        self.settings_win_state.dragging_window_offset = None;
+                        self.dock_state.settings_running = None;
+                        self.sync_settings_dock_presence();
+                        self.sync_backdrop_exclude_rects();
                     }
                 } else if self.settings_win_state.recording_hotkey.is_some() {
                     if let PhysicalKey::Code(code) = physical_key

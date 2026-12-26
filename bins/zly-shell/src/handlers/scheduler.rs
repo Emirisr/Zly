@@ -508,11 +508,25 @@ impl ZlyApp {
         }
 
         // 0e. Real-Time Windows 11 Notification Watcher + Native Toast CoreWindow Suppressor:
-        //     - Suppresses Windows 11's native bottom-right `Yeni bildirim`/`New notification`
-        //       `CoreWindow` cleanly via `FindWindowExW` + empty `HRGN` + `SW_HIDE` (0ms flash, ZERO DWM mutation!)
-        //     - Reads newly delivered notifications from `wpndatabase.db` + `-wal` via `winsqlite3.dll`
-        //       with exact sender app name & native 256x256 icon!
-        if !self.game_yield_active && self.state.settings.enable_zly_notifications {
+        //     Paused while dragging any Settings slider or window so heavy notification bursts NEVER
+        //     stall the main UI thread or drop mouse-release events mid-drag!
+        let dragging_ui_now = self.settings_win_state.dragging_slider.is_some()
+            || self.settings_win_state.dragging_window_offset.is_some()
+            || self.cc_state.dragging_slider.is_some()
+            || self.audio_pop_state.dragging.is_some()
+            || self.state.dragging_window_offset.is_some()
+            || self.state.dragging_settings_slider.is_some();
+        if self.settings_win_state.dragging_slider.is_some()
+            && !Win32Platform::is_left_mouse_down()
+        {
+            self.settings_win_state.dragging_slider = None;
+            self.settings_saver.flush_now(&self.state.settings);
+            if self.pending_work_area_sync {
+                self.pending_work_area_sync = false;
+                self.sync_desktop_work_area();
+            }
+        }
+        if !self.game_yield_active && !dragging_ui_now && self.state.settings.enable_zly_notifications {
             if self.state.settings.suppress_windows_native_toasts
                 && self.last_toast_hide_poll.elapsed() >= Duration::from_millis(120)
             {
@@ -765,6 +779,12 @@ impl ZlyApp {
                     }
                 }
                 if self.state.settings.show_dock && !self.dock_state.is_dragging() {
+                    let fg_now = Win32Shell::foreground_hwnd_raw();
+                    self.dock_state.settings_running = self
+                        .settings_win
+                        .as_ref()
+                        .filter(|sw| sw.visible)
+                        .map(|sw| (sw.hwnd_raw, fg_now == sw.hwnd_raw));
                     let prev_len = self.dock_state.items.len();
                     self.dock_state
                         .sync_running_apps(&running, &self.state.settings);

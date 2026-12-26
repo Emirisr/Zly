@@ -220,22 +220,37 @@ impl ZlyApp {
             Win32Shell::is_recycle_bin_hidden(),
             Win32Shell::is_launch_at_startup_enabled(),
         );
-        self.settings_win_scale.snap_to(0.95);
-        self.settings_win_scale.set_target(1.0);
-        self.settings_win_opacity.snap_to(0.0);
-        self.settings_win_opacity.set_target(1.0);
+        let was_visible = self.settings_win.as_ref().is_some_and(|w| w.visible);
+        if !was_visible {
+            self.settings_win_scale.snap_to(0.95);
+            self.settings_win_scale.set_target(1.0);
+            self.settings_win_opacity.snap_to(0.0);
+            self.settings_win_opacity.set_target(1.0);
+        }
         self.settings_win_dirty = true;
         if let Some(sw) = &mut self.settings_win {
             sw.set_shown(true);
+            Win32Shell::restore_and_focus_window(sw.hwnd_raw);
             sw.window.focus_window();
             sw.window.request_redraw();
+            self.dock_state.settings_running = Some((sw.hwnd_raw, true));
         }
+        self.sync_settings_dock_presence();
         self.sync_backdrop_exclude_rects();
     }
 
     pub(crate) fn toggle_settings_window(&mut self) {
         let vis = self.settings_win.as_ref().is_some_and(|w| w.visible);
+        let sw_hwnd = self.settings_win.as_ref().map(|w| w.hwnd_raw).unwrap_or(0);
         if vis {
+            // Z2: If Settings is open behind Chrome/another app, bring it to the foreground
+            // instead of hiding it! Only close when it is already the active foreground window.
+            let is_fg = Win32Shell::foreground_hwnd_raw() == sw_hwnd
+                || self.last_fg_hwnd == sw_hwnd;
+            if !is_fg {
+                self.show_settings_window();
+                return;
+            }
             self.settings_win_state.recording_hotkey = None;
             self.chord_engine.set_recording(false);
             if let Some(sw) = &mut self.settings_win {
@@ -243,9 +258,28 @@ impl ZlyApp {
             }
             self.settings_win_state.dragging_slider = None;
             self.settings_win_state.dragging_window_offset = None;
+            self.dock_state.settings_running = None;
+            self.sync_settings_dock_presence();
             self.sync_backdrop_exclude_rects();
         } else {
             self.show_settings_window();
+        }
+    }
+
+    /// Refreshes Dock running items immediately when Zly Settings opens/closes so the Dock
+    /// triggers its smooth D1 enter/exit animation without waiting 450ms!
+    pub(crate) fn sync_settings_dock_presence(&mut self) {
+        if self.state.settings.show_dock && !self.dock_state.is_dragging() {
+            let hwnds = self.all_zly_hwnds();
+            let running = Win32Shell::list_running_apps(&hwnds);
+            self.dock_state
+                .sync_running_apps(&running, &self.state.settings);
+            self.dock_dirty = true;
+            if let Some(dk) = &self.dock
+                && dk.visible
+            {
+                dk.window.request_redraw();
+            }
         }
     }
 

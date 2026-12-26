@@ -33,8 +33,8 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
-    GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
+    GetCurrentProcessId, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey,
@@ -54,8 +54,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     ANIMATIONINFO, CallNextHookEx, EVENT_SYSTEM_MINIMIZESTART, EnumWindows, FindWindowExW,
-    FindWindowW, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW,
-    GetForegroundWindow, GetMessageW, GetParent, GetWindowLongW, GetWindowRect, GetWindowTextW,
+    FindWindowW, GA_ROOTOWNER, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW,
+    GetForegroundWindow, GetMessageW, GetParent, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, HHOOK, HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, MSG,
     MSLLHOOKSTRUCT, PostMessageW, PostThreadMessageW, SPI_GETANIMATION, SPI_SETANIMATION,
     SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
@@ -201,6 +201,21 @@ impl Win32Shell {
             }
             let ex = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
             if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+                return BOOL(1);
+            }
+            // Official Windows Taskbar rule (E1): skip owned modal dialogs (e.g. `#32770` File Open/Save
+            // dialogs spawned by Chrome/VS Code/Settings) unless they explicitly set `WS_EX_APPWINDOW`.
+            let owner = unsafe { GetWindow(hwnd, GW_OWNER) }.unwrap_or_default();
+            if !owner.is_invalid() && (ex & WS_EX_APPWINDOW.0) == 0 {
+                return BOOL(1);
+            }
+            // Skip any window belonging to our own Zly process (e.g. `IFileOpenDialog` modal pickers
+            // hosted on a Zly COM worker thread) so they NEVER spawn a phantom `zly-shell` Dock icon!
+            let mut win_pid: u32 = 0;
+            unsafe {
+                GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+            }
+            if win_pid == unsafe { GetCurrentProcessId() } {
                 return BOOL(1);
             }
             // Skip DWM-cloaked background UWP / suspended windows

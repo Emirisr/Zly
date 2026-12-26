@@ -566,41 +566,33 @@ impl SettingsWindowState {
             0.0,
         ));
 
-        // Close Traffic Light Dot + Window Title
+        // Flat TopBar-Matched Close Button ("×") — zero red dot, zero surrounding box;
+        // calm `#A1A1AA` at rest, crisp `#EF4444` red ONLY on hover (W1)!
         let close_hit = SettingsHit {
-            x: 14.0,
-            y: 14.0,
-            w: 18.0,
-            h: 18.0,
+            x: 12.0,
+            y: 11.0,
+            w: 24.0,
+            h: 24.0,
             action: SettingsWinAction::CloseWindow,
         };
         let close_hov = self.hovered && close_hit.contains(self.cursor_log[0], self.cursor_log[1]);
-        scene.quads.push(UiQuad::squircle(
-            16.0 * s,
-            16.0 * s,
-            13.0 * s,
-            13.0 * s,
-            6.5 * s,
-            srgb_rgba(0xFF, 0x5F, 0x56, if close_hov { 1.0 } else { 0.88 }),
-            srgb_rgba(0x00, 0x00, 0x00, 0.25),
-            0.6 * s,
-            0.0,
+        scene.quads.push(UiQuad::glyph(
+            (close_hit.x + 6.0) * s,
+            (close_hit.y + 6.0) * s,
+            12.0 * s,
+            8,
+            if close_hov {
+                srgb_rgba(0xEF, 0x44, 0x44, 1.0)
+            } else {
+                srgb_rgba(0xA1, 0xA1, 0xAA, 0.92)
+            },
         ));
-        if close_hov {
-            scene.quads.push(UiQuad::glyph(
-                19.0 * s,
-                19.0 * s,
-                7.0 * s,
-                8,
-                srgb_rgba(0x28, 0x0E, 0x0A, 0.92),
-            ));
-        }
         self.hits.push(close_hit);
 
         scene.texts.push(
             UiTextRun::single_line(
                 "Zly Settings".to_owned(),
-                38.0 * s,
+                40.0 * s,
                 14.5 * s,
                 132.0 * s,
                 14.0 * s,

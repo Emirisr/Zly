@@ -1112,51 +1112,36 @@ impl AppState {
             0.0,
         ));
 
-        // macOS Traffic Lights WITH Crisp Real Symbols (x / - / +)
-        let tl_group = RectF {
-            x: 12.0,
-            y: 12.0,
-            w: 68.0,
-            h: 28.0,
-        };
-        let tl_hovered = tl_group.contains(self.cursor_px[0], self.cursor_px[1]);
-        let dots = [
-            (0xFFu8, 0x5Fu8, 0x56u8, 8u32, HitAction::CloseWindow),
-            (0xFF, 0xBD, 0x2E, 9u32, HitAction::MinimizeWindow),
-            (0x27, 0xC9, 0x3F, 10u32, HitAction::MaximizeWindow),
+        // Modern Flat Frameless Window Controls (W1 — matching TopBar's clean `×` family):
+        // Calm `#A1A1AA` at rest; per-button hover lights `×` red, `—` yellow, `+` green (zero dots!).
+        let controls = [
+            (0xEFu8, 0x44u8, 0x44u8, 8u32, HitAction::CloseWindow),
+            (0xF5u8, 0x9Eu8, 0x0Bu8, 9u32, HitAction::MinimizeWindow),
+            (0x22u8, 0xC5u8, 0x5Eu8, 10u32, HitAction::MaximizeWindow),
         ];
-        for (di, (r, g, b, sym_kind, act)) in dots.into_iter().enumerate() {
-            let dx = ox + (18.0 + di as f32 * 20.0) * s;
-            let dy = oy + 21.0 * s;
-            let dsz = 12.5 * s;
-            scene.quads.push(UiQuad::squircle(
-                dx,
-                dy,
-                dsz,
-                dsz,
-                6.25 * s,
-                srgb_rgba(r, g, b, if tl_hovered { 1.0 } else { 0.88 }),
-                srgb_rgba(0x00, 0x00, 0x00, 0.22),
-                0.6 * s,
-                0.0,
-            ));
-            // Real crisp symbol inside each traffic-light button (subtle at rest, crisp on hover!)
+        for (di, (hr, hg, hb, sym_kind, act)) in controls.into_iter().enumerate() {
+            let hit_rect = RectF {
+                x: 13.0 + di as f32 * 22.0,
+                y: 15.0,
+                w: 22.0,
+                h: 22.0,
+            };
+            let btn_hov = hit_rect.contains(self.cursor_px[0], self.cursor_px[1]);
+            let gsz = 11.5f32;
+            let gx = ox + (hit_rect.x + (hit_rect.w - gsz) * 0.5) * s;
+            let gy = oy + (hit_rect.y + (hit_rect.h - gsz) * 0.5) * s;
             scene.quads.push(UiQuad::glyph(
-                dx + 2.75 * s,
-                dy + 2.75 * s,
-                7.0 * s,
+                gx,
+                gy,
+                gsz * s,
                 sym_kind,
-                srgb_rgba(0x26, 0x10, 0x0A, if tl_hovered { 0.90 } else { 0.52 }),
-            ));
-            self.hit_boxes.push((
-                RectF {
-                    x: 16.0 + di as f32 * 20.0,
-                    y: 17.0,
-                    w: 16.0,
-                    h: 20.0,
+                if btn_hov {
+                    srgb_rgba(hr, hg, hb, 1.0)
+                } else {
+                    srgb_rgba(0xA1, 0xA1, 0xAA, 0.92)
                 },
-                act,
             ));
+            self.hit_boxes.push((hit_rect, act));
         }
 
         scene.texts.push(UiTextRun::single_line(

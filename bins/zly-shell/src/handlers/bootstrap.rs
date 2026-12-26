@@ -471,14 +471,13 @@ impl ZlyApp {
                         .with_transparent(true)
                         .with_visible(false)
                         .with_resizable(false)
-                        .with_skip_taskbar(true)
                         .with_no_redirection_bitmap(true),
                 )
                 .expect("create settings window"),
         );
         swin_win.set_outer_position(PhysicalPosition::new(swin_x, swin_y));
         let swin_hwnd = extract_hwnd(&swin_win);
-        Win32Shell::configure_shell_overlay_window(swin_hwnd, false);
+        Win32Shell::configure_normal_app_window(swin_hwnd);
         let swin_bundle = create_window_surface(&core, WindowSlot::Settings.index(), swin_win, swin_hwnd, [swin_x, swin_y]);
 
         // 4i. Dedicated Wi-Fi & Bluetooth Popover (slot 11)
